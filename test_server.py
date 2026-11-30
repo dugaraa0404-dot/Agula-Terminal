@@ -1,0 +1,240 @@
+"""Server endpoint tests with fake data providers (no network)."""
+import sys, os, pathlib
+import numpy as np
+import pandas as pd
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+os.environ.setdefault("AGULA_DATA_DIR", "/tmp/agula_test_data")
+import agula_server as S  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+
+def _frame(rows, cols):
+    return pd.DataFrame(rows, index=list(rows.keys()), columns=cols) if False else pd.DataFrame({c: {k: v[i] for k, v in rows.items()} for i, c in enumerate(cols)})
+
+
+Q = [pd.Timestamp(d) for d in ("2024-12-31", "2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31")]
+INCOME = _frame({"Total Revenue": [100, 110, 120, 130, 140], "Net Income": [10, 11, 12, 13, 14], "Diluted EPS": [1.0, 1.1, 1.2, 1.3, 1.4], "Diluted Average Shares": [10] * 5, "Gross Profit": [40, 44, 48, 52, 56]}, Q)
+BAL = _frame({"Total Assets": [500, 510, 520, 530, 540], "Stockholders Equity": [200, 205, 210, 215, 220]}, Q)
+CF = _frame({"Operating Cash Flow": [15, 16, 17, 18, 19], "Free Cash Flow": [10, 11, 12, 13, 14], "End Cash Position": [50, 52, 54, 56, 58]}, Q)
+
+
+class FakeTicker:
+    def __init__(self, sym):
+        self.sym = sym
+        self.financials = INCOME
+        self.quarterly_financials = INCOME
+        self.balance_sheet = BAL
+        self.quarterly_balance_sheet = BAL
+        self.cashflow = CF
+        self.quarterly_cashflow = CF
+        idx = pd.bdate_range("2019-01-01", "2025-12-31")
+        px = 100 * np.exp(np.cumsum(np.random.default_rng(1).normal(0, 0.01, len(idx))))
+        self._hist = pd.DataFrame({"Close": px}, index=idx)
+        self.dividends = pd.Series([0.2, 0.22], index=pd.to_datetime(["2025-02-01", "2025-08-01"]))
+        self.splits = pd.Series([], dtype=float)
+        self.institutional_holders = pd.DataFrame({"Date Reported": [pd.Timestamp("2025-09-30")], "Holder": ["Big Fund"], "pctHeld": [0.08], "Shares": [1000], "Value": [123456.0], "pctChange": [0.01]})
+        self.mutualfund_holders = pd.DataFrame()
+        self.insider_transactions = pd.DataFrame({"Shares": [100], "Value": [np.nan], "Text": ["Sale"], "Insider": ["Jane"], "Position": ["CEO"], "Start Date": [pd.Timestamp("2025-10-01")], "Ownership": ["D"]})
+        self.insider_roster_holders = pd.DataFrame()
+        self.major_holders = pd.DataFrame({"Value": [0.01, 0.6]}, index=["insidersPercentHeld", "institutionsPercentHeld"])
+
+    def history(self, period="max", interval="1d", auto_adjust=True):
+        return self._hist
+
+
+@pytest.fixture(autouse=True)
+def fake(monkeypatch):
+    monkeypatch.setattr(S.yf, "Ticker", FakeTicker)
+    monkeypatch.setattr(S, "get_info", lambda sym: {"currency": "USD", "longName": "Fake Co", "dividendRate": 0.84})
+    S.CACHE.clear() if hasattr(S, "CACHE") else None
+    yield
+
+
+@pytest.fixture
+def client():
+    return TestClient(S.app)
+
+
+def test_statements_annual(client):
+    r = client.get("/api/statements", params={"symbol": "FAKE", "freq": "annual"})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["periods"][-1] == "2025-12-31"
+    keys = {x["key"] for x in j["statements"]["income"]}
+    assert {"rev", "ni", "gp", "epsd"} <= keys
+    rev = next(x for x in j["statements"]["income"] if x["key"] == "rev")
+    assert rev["values"][-1] == 140
+
+
+def test_statements_quarterly_ttm(client):
+    j = client.get("/api/statements", params={"symbol": "FAKE", "freq": "quarterly"}).json()
+    assert j["ttm"]["rev"] == 110 + 120 + 130 + 140
+    assert j["ttm"]["endcash"] == 58
+    assert j["ttm"]["shd"] == 10
+
+
+def test_statements_bad_freq(client):
+    assert client.get("/api/statements", params={"symbol": "FAKE", "freq": "weekly"}).status_code == 400
+
+
+def test_statements_empty_404(client, monkeypatch):
+    class Empty(FakeTicker):
+        def __init__(self, s):
+            super().__init__(s)
+            for a in ("financials", "balance_sheet", "cashflow"):
+                setattr(self, a, pd.DataFrame())
+    monkeypatch.setattr(S.yf, "Ticker", Empty)
+    assert client.get("/api/statements", params={"symbol": "SPY", "freq": "annual"}).status_code == 404
+
+
+def test_event_study(client):
+    r = client.get("/api/events/study", params={"symbols": "SPX1,^VIX", "dates": "2022-02-24,2020-03-11,1990-01-01,bad", "pre": 5, "post": 20})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    ev = j["results"]["2022-02-24"]["SPX1"]
+    assert ev["base"] > 0 and len(ev["path"]) == 5 + 21
+    assert ev["start"] == -5 and abs(ev["path"][5 - 0 + 0 - 0] if False else ev["path"][5]) < 30
+    assert j["results"]["1990-01-01"]["SPX1"] is None          # before history starts
+    assert "bad" not in j["results"]
+    vix = j["results"]["2022-02-24"]["^VIX"]
+    assert vix["level"] is True
+
+
+def test_event_study_validation(client):
+    assert client.get("/api/events/study", params={"symbols": "SPX1", "dates": "nope"}).status_code == 400
+
+
+def test_country_parse():
+    ok = [{"page": 1}, [{"countryiso3code": "MNG", "country": {"value": "Mongolia"}, "date": "2023", "value": 5.0}, {"countryiso3code": "MNG", "country": {"value": "Mongolia"}, "date": "2022", "value": None}, {"date": "2021", "value": 3.0}]]
+    series, meta = S.wb_parse(ok)
+    assert series == [(2021, 3.0), (2023, 5.0)] and meta["name"] == "Mongolia"
+    with pytest.raises(S.SourceError):
+        S.wb_parse([{"message": [{"id": "120", "key": "Invalid value", "value": "The provided parameter value is not valid"}]}])
+
+
+def test_country_endpoint(client, monkeypatch):
+    class R:
+        def json(self):
+            return [{"page": 1}, [{"countryiso3code": "MNG", "country": {"value": "Mongolia"}, "date": str(y), "value": float(y - 2000)} for y in range(2015, 2024)]]
+    monkeypatch.setattr(S, "http_get", lambda *a, **k: R())
+    j = client.get("/api/country", params={"code": "mng"}).json()
+    assert j["name"] == "Mongolia" and len(j["indicators"]) == len(S.WB_INDICATORS)
+    gdp = j["indicators"]["NY.GDP.MKTP.CD"]["series"]
+    assert gdp[0][0] == 2015 and gdp[-1][0] == 2023
+    assert client.get("/api/country", params={"code": "x1!"}).status_code == 400
+
+
+def test_holders_and_dividends(client):
+    h = client.get("/api/holders", params={"symbol": "FAKE"}).json()
+    assert h["institutions"][0]["holder"] == "Big Fund" and h["institutions"][0]["pct"] == 0.08
+    assert h["transactions"][0]["value"] is None and h["transactions"][0]["date"] == "2025-10-01"
+    assert {m["label"] for m in h["major"]} >= {"Held by insiders", "Held by institutions"}
+    d = client.get("/api/dividends", params={"symbol": "FAKE"}).json()
+    assert len(d["dividends"]) == 2 and d["splits"] == [] and d["info"]["dividendRate"] == 0.84
+
+
+def test_fut_contract_months():
+    cs = S.fut_contracts("GC", today=S.date(2026, 11, 29), n=4)
+    assert [c["code"] for c in cs] == ["Z26", "G27", "J27", "M27"] and cs[0]["sym"] == "GCZ26.CMX"
+    assert [c["mi"] for c in cs] == sorted(c["mi"] for c in cs)
+    cl = S.fut_contracts("CL", today=S.date(2026, 12, 3), n=3)
+    assert [c["code"] for c in cl] == ["Z26", "F27", "G27"]
+
+
+def test_futures_curve_endpoint(client, monkeypatch):
+    def dl(syms, period="10d", interval="1d", **k):
+        idx = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=60)
+        frames = {}
+        for i, s in enumerate(syms):
+            f = pd.DataFrame({"Close": [70.0 + i + 0.01 * j for j in range(60)]}, index=idx)
+            if i == 0:                      # an expiring front month: stopped trading 5 days before the others
+                f = f.iloc[:-5]
+            frames[s] = f
+        return pd.concat(frames, axis=1)
+    monkeypatch.setattr(S, "_download", dl)
+    S._CACHE.clear()
+    j = client.get("/api/futures/curve", params={"root": "cl"}).json()
+    assert j["root"] == "CL" and len(j["contracts"]) == 12
+    assert j["contracts"][0]["code"] != S.fut_contracts("CL", n=1)[0]["code"], "a contract that stopped trading days before the others is dropped"
+    assert len(j["contracts"][0]["hist"]) == 60 and j["contracts"][1]["price"] > j["contracts"][0]["price"]
+    assert client.get("/api/futures/curve", params={"root": "XX"}).status_code == 400
+    assert len(client.get("/api/futures/roots").json()["roots"]) >= 15
+
+
+def test_futures_scan(client, monkeypatch):
+    def dl(syms, period="10d", interval="1d", **k):
+        n = 250 if period == "1y" else 8
+        idx = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=n)
+        return pd.concat({s: pd.DataFrame({"Close": [50.0 + i + 0.1 * j for j in range(n)]}, index=idx) for i, s in enumerate(syms) if not s.startswith("ETH")}, axis=1)
+    monkeypatch.setattr(S, "_download", dl)
+    S._CACHE.clear()
+    j = client.get("/api/futures/scan").json()
+    cl = next(m for m in j["markets"] if m["root"] == "CL")
+    assert cl["front"]["price"] and cl["next"]["price"] and cl["months"] >= 1 and len(cl["cont"]) == 250
+    assert "ETH" in j["missing"]
+
+
+def test_cot_parse_and_endpoint(client, monkeypatch):
+    raw = [{"report_date_as_yyyy_mm_dd": f"2026-0{m}-0{d}T00:00:00.000", "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE", "open_interest_all": "1000",
+            "noncomm_positions_long_all": str(300 + m * 10 + d), "noncomm_positions_short_all": "200", "noncomm_postions_spread_all": "50",
+            "comm_positions_long_all": "400", "comm_positions_short_all": "450", "nonrept_positions_long_all": "60", "nonrept_positions_short_all": "40"} for m in range(1, 4) for d in range(1, 5)]
+    rows = S.cot_parse(raw + [{"report_date_as_yyyy_mm_dd": "bad"}])
+    assert len(rows) == 12 and rows[0]["date"] < rows[-1]["date"] and rows[0]["ncSpread"] == 50
+    class R:
+        def json(self):
+            return raw
+    monkeypatch.setattr(S, "http_get", lambda *a, **k: R())
+    S._CACHE.clear()
+    j = client.get("/api/futures/cot", params={"root": "CL"}).json()
+    assert j["code"] == "067651" and j["market"].startswith("WTI") and len(j["rows"]) == 12
+    assert client.get("/api/futures/cot", params={"root": "XX"}).status_code == 400
+
+
+def test_crypto_derivs_fallback(client, monkeypatch):
+    def jget(url, params=None, timeout=8):
+        if "binance" in url:
+            raise S.SourceError("fapi.binance.com refused this server (HTTP 451)")
+        if url.endswith("/tickers"):
+            return {"result": {"list": [{"markPrice": "100", "indexPrice": "99.9", "fundingRate": "0.0001", "openInterest": "5000", "nextFundingTime": "0"}]}}
+        if url.endswith("/funding/history"):
+            return {"result": {"list": [{"fundingRateTimestamp": str(1700000000000 + i * 28800000), "fundingRate": "0.0001"} for i in range(5)]}}
+        if url.endswith("/open-interest"):
+            return {"result": {"list": [{"timestamp": "1700000000000", "openInterest": "4000"}]}}
+        return {"result": {"list": [{"timestamp": "1700000000000", "buyRatio": "0.6", "sellRatio": "0.4"}]}}
+    monkeypatch.setattr(S, "_jget", jget)
+    j = client.get("/api/crypto/derivs", params={"symbol": "ZZZ-USD"}).json()
+    assert j["source"].startswith("Bybit") and j["mark"] == 100 and len(j["fundingHist"]) == 5 and abs(j["lsRatio"][0][1] - 1.5) < 1e-9
+    assert client.get("/api/crypto/derivs", params={"symbol": "AAPL"}).status_code == 400
+
+
+def test_geo_radar(client, monkeypatch):
+    calls = []
+    def gn(q, n=20):
+        calls.append(q)
+        return [{"title": f"Headline about {q[:20]}", "url": "https://x", "site": "X", "ts": 1700000000000 + len(calls)}]
+    monkeypatch.setattr(S, "google_news", gn)
+    S._CACHE.clear()
+    j = client.get("/api/geo/radar").json()
+    assert len(calls) == len(S.RADAR_QUERIES) and len(j["items"]) == len(S.RADAR_QUERIES) and j["refresh"] == 600
+
+
+def test_radar_archive_and_history(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(S, "RADAR_FILE", tmp_path / "radar.json")
+    monkeypatch.setattr(S, "BOT_DIR", tmp_path)
+    S._RADAR_ARCHIVE.clear(); S._RADAR_STATE["loaded"] = True
+    now = int(S.time.time() * 1000)
+    items = [{"title": "Houthi attack in Red Sea", "url": "u1", "site": "A", "ts": now - 3600_000, "q": "redsea"},
+             {"title": "Houthi attack in Red Sea!", "url": "u1b", "site": "B", "ts": now - 3500_000, "q": "redsea"},   # same headline once normalised
+             {"title": "Old story", "url": "u2", "site": "A", "ts": now - 40 * 86400_000, "q": "geo"},
+             {"title": "No timestamp", "url": "u3", "site": "C", "ts": None, "q": "geo"}]
+    assert S.radar_archive_add(items, now) == 2                  # the 40-day-old story is never stored
+    assert S.radar_archive_add(items, now) == 0                  # nothing new the second time
+    assert "Old story" not in {v["title"] for v in S._RADAR_ARCHIVE.values()}   # pruned: older than the keep window
+    assert (tmp_path / "radar.json").exists()
+    j = client.get("/api/geo/radar/history", params={"days": 7}).json()
+    assert j["count"] == 2 and j["items"][0]["title"] == "Houthi attack in Red Sea" and j["items"][1]["first"] == now
+    S._RADAR_ARCHIVE.clear(); S._RADAR_STATE["loaded"] = False
+    assert len(S.radar_history(7)) == 2                          # reloaded from disk
+    assert client.get("/api/geo/radar/history", params={"days": 99}).status_code == 422
