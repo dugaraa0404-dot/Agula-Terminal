@@ -4,14 +4,29 @@
    ========================================================================== */
 'use strict';
 
+// In Node (tests, engines loaded with require) U is not a global yet: load it. In the browser util.js is already in the bundle.
+if (typeof U === 'undefined' && typeof require !== 'undefined') globalThis.U = require('./util.js');
+
 const Q = (() => {
   const { mean, std, ncdf, npdf, ninv, quantile, isNum } = U;
 
   // ======================= technical indicators =======================
   function sma(x, n) { const o = new Array(x.length).fill(null); let s = 0; for (let i = 0; i < x.length; i++) { s += x[i]; if (i >= n) s -= x[i - n]; if (i >= n - 1) o[i] = s / n; } return o; }
-  function ema(x, n) { const o = new Array(x.length).fill(null), k = 2 / (n + 1); let e = null; for (let i = 0; i < x.length; i++) { if (x[i] == null) continue; e = e == null ? x[i] : x[i] * k + e * (1 - k); if (i >= n - 1) o[i] = e; } return o; }
+  // ONE definition of each indicator for the whole terminal (CHART, DESK, LAB, DAY, screener…). Conventions follow TA-Lib and
+  // the server's Python bots: EMA starts from the simple average of its first n values; RSI and ATR use Wilder's smoothing;
+  // ATR's first value is the mean true range of bars 1..n; Bollinger bands use the population standard deviation.
+  // Leading nulls (e.g. the MACD line before it exists) are skipped; the EMA starts once n real values have arrived.
+  function ema(x, n) {
+    const o = new Array(x.length).fill(null), k = 2 / (n + 1); let e = null, s = 0, cnt = 0;
+    for (let i = 0; i < x.length; i++) {
+      if (x[i] == null || !isFinite(x[i])) continue;
+      if (e == null) { s += x[i]; if (++cnt === n) { e = s / n; o[i] = e; } }
+      else { e = x[i] * k + e * (1 - k); o[i] = e; }
+    }
+    return o;
+  }
   function wilder(x, n) { const o = new Array(x.length).fill(null); let s = 0, e = null; for (let i = 0; i < x.length; i++) { if (e == null) { s += x[i]; if (i === n - 1) { e = s / n; o[i] = e; } } else { e = (e * (n - 1) + x[i]) / n; o[i] = e; } } return o; }
-  function rollingStd(x, n) { const o = new Array(x.length).fill(null); for (let i = n - 1; i < x.length; i++) o[i] = std(x.slice(i - n + 1, i + 1), 0); return o; }
+  function rollingStd(x, n, ddof = 0) { const o = new Array(x.length).fill(null); for (let i = n - 1; i < x.length; i++) { let s = 0, s2 = 0; for (let k = i - n + 1; k <= i; k++) { s += x[k]; s2 += x[k] * x[k]; } const m = s / n; o[i] = Math.sqrt(Math.max(s2 / n - m * m, 0) * n / (n - ddof)); } return o; }
   function bbands(c, n = 20, k = 2) { const m = sma(c, n), s = rollingStd(c, n); return { mid: m, up: m.map((v, i) => v == null ? null : v + k * s[i]), lo: m.map((v, i) => v == null ? null : v - k * s[i]) }; }
   function rsi(c, n = 14) {
     const g = [0], l = [0]; for (let i = 1; i < c.length; i++) { const d = c[i] - c[i - 1]; g.push(Math.max(d, 0)); l.push(Math.max(-d, 0)); }
@@ -25,7 +40,7 @@ const Q = (() => {
     return { line, signal: sl, hist: line.map((v, i) => v == null || sl[i] == null ? null : v - sl[i]) };
   }
   function trueRange(b) { return b.map((x, i) => i === 0 ? x.h - x.l : Math.max(x.h - x.l, Math.abs(x.h - b[i - 1].c), Math.abs(x.l - b[i - 1].c))); }
-  const atr = (b, n = 14) => wilder(trueRange(b), n);
+  const atr = (b, n = 14) => [null, ...wilder(trueRange(b).slice(1), n)];   // TR needs the prior close, so bar 0 has none
   function stoch(b, n = 14, d = 3) {
     const k = b.map((x, i) => { if (i < n - 1) return null; let hh = -Infinity, ll = Infinity; for (let j = i - n + 1; j <= i; j++) { hh = Math.max(hh, b[j].h); ll = Math.min(ll, b[j].l); } return hh === ll ? 50 : 100 * (x.c - ll) / (hh - ll); });
     const ks = k.map((v, i) => i < n - 1 + 2 ? null : (k[i] + k[i - 1] + k[i - 2]) / 3);
@@ -36,6 +51,156 @@ const Q = (() => {
   function vwapRolling(b, n = 20) { return b.map((_, i) => { if (i < n - 1) return null; let pv = 0, v = 0; for (let j = i - n + 1; j <= i; j++) { const tp = (b[j].h + b[j].l + b[j].c) / 3; pv += tp * b[j].v; v += b[j].v; } return v ? pv / v : null; }); }
   function keltner(b, n = 20, m = 2) { const c = b.map(x => x.c), e = ema(c, n), a = atr(b, n); return { mid: e, up: e.map((v, i) => v == null || a[i] == null ? null : v + m * a[i]), lo: e.map((v, i) => v == null || a[i] == null ? null : v - m * a[i]) }; }
   function donchian(b, n = 20) { return { up: b.map((_, i) => i < n - 1 ? null : Math.max(...b.slice(i - n + 1, i + 1).map(x => x.h))), lo: b.map((_, i) => i < n - 1 ? null : Math.min(...b.slice(i - n + 1, i + 1).map(x => x.l))) }; }
+
+  // highest high / lowest low of the n bars BEFORE bar i: a breakout is a close beyond a level that was known at the time
+  const priorHigh = (b, i, n) => { let m = -Infinity; for (let j = Math.max(0, i - n); j < i; j++) m = Math.max(m, b[j].h ?? b[j]); return m; };
+  const priorLow = (b, i, n) => { let m = Infinity; for (let j = Math.max(0, i - n); j < i; j++) m = Math.min(m, b[j].l ?? b[j]); return m; };
+  // rolling standard deviation of daily log returns over n bars (not annualised)
+  function rollVol(c, n) { const r = c.map((x, i) => i ? Math.log(x / c[i - 1]) : 0), o = new Array(c.length).fill(null); for (let i = n; i < c.length; i++) o[i] = std(r.slice(i - n + 1, i + 1)); return o; }
+
+  // ----- more oscillators and trend tools (used by CHART's technical-analysis panels and the DESK analyst)
+  function adx(b, n = 14) {   // Wilder's directional movement: +DI, −DI and ADX
+    const len = b.length, pdm = [0], ndm = [0];
+    for (let i = 1; i < len; i++) { const up = b[i].h - b[i - 1].h, dn = b[i - 1].l - b[i].l; pdm.push(up > dn && up > 0 ? up : 0); ndm.push(dn > up && dn > 0 ? dn : 0); }
+    const tr = atr(b, n), sp = [null, ...wilder(pdm.slice(1), n)], sn = [null, ...wilder(ndm.slice(1), n)];
+    const pdi = b.map((_, i) => tr[i] ? 100 * sp[i] / tr[i] : null), ndi = b.map((_, i) => tr[i] ? 100 * sn[i] / tr[i] : null);
+    const dx = b.map((_, i) => pdi[i] == null ? null : (pdi[i] + ndi[i]) ? 100 * Math.abs(pdi[i] - ndi[i]) / (pdi[i] + ndi[i]) : 0);
+    const first = dx.findIndex(v => v != null), a = new Array(len).fill(null);
+    if (first >= 0) wilder(dx.slice(first), n).forEach((v, j) => { a[first + j] = v; });
+    return { adx: a, pdi, ndi };
+  }
+  function cci(b, n = 20) {
+    const tp = b.map(x => (x.h + x.l + x.c) / 3), m = sma(tp, n);
+    return tp.map((v, i) => { if (m[i] == null) return null; let md = 0; for (let k = i - n + 1; k <= i; k++) md += Math.abs(tp[k] - m[i]); md /= n; return md ? (v - m[i]) / (0.015 * md) : 0; });
+  }
+  function williamsR(b, n = 14) { return b.map((x, i) => { if (i < n - 1) return null; let hh = -Infinity, ll = Infinity; for (let j = i - n + 1; j <= i; j++) { hh = Math.max(hh, b[j].h); ll = Math.min(ll, b[j].l); } return hh === ll ? -50 : -100 * (hh - x.c) / (hh - ll); }); }
+  function mfi(b, n = 14) {
+    const tp = b.map(x => (x.h + x.l + x.c) / 3);
+    return b.map((_, i) => { if (i < n) return null; let p = 0, q = 0; for (let k = i - n + 1; k <= i; k++) { const f = tp[k] * (b[k].v || 0); if (tp[k] > tp[k - 1]) p += f; else if (tp[k] < tp[k - 1]) q += f; } return p + q === 0 ? null : q === 0 ? 100 : 100 - 100 / (1 + p / q); });
+  }
+  function roc(c, n = 12) { return c.map((v, i) => i >= n && c[i - n] ? (v / c[i - n] - 1) * 100 : null); }
+  function ichimoku(b, t = 9, k = 26, s = 52) {
+    const mid = (i, n) => { if (i < n - 1) return null; let hh = -Infinity, ll = Infinity; for (let j = i - n + 1; j <= i; j++) { hh = Math.max(hh, b[j].h); ll = Math.min(ll, b[j].l); } return (hh + ll) / 2; };
+    const tenkan = b.map((_, i) => mid(i, t)), kijun = b.map((_, i) => mid(i, k));
+    // the cloud is plotted k bars ahead; spanA[i] / spanB[i] here are the values that sit UNDER bar i (computed k bars earlier)
+    const spanA = b.map((_, i) => i >= k && tenkan[i - k] != null && kijun[i - k] != null ? (tenkan[i - k] + kijun[i - k]) / 2 : null), spanB = b.map((_, i) => i >= k ? mid(i - k, s) : null);
+    return { tenkan, kijun, spanA, spanB };
+  }
+  function supertrend(b, n = 10, m = 3) {
+    const a = atr(b, n), dir = new Array(b.length).fill(null), line = new Array(b.length).fill(null); let up = null, dn = null, d = 1;
+    for (let i = 0; i < b.length; i++) {
+      if (a[i] == null) continue; const hl2 = (b[i].h + b[i].l) / 2, bu = hl2 + m * a[i], bl = hl2 - m * a[i], pc = b[i - 1] ? b[i - 1].c : b[i].c;
+      up = up == null || bu < up || pc > up ? bu : up; dn = dn == null || bl > dn || pc < dn ? bl : dn;
+      if (d === 1 && b[i].c < dn) d = -1; else if (d === -1 && b[i].c > up) d = 1;
+      dir[i] = d; line[i] = d === 1 ? dn : up;
+    }
+    return { line, dir };
+  }
+  function psar(b, step = 0.02, max = 0.2) {
+    const o = new Array(b.length).fill(null); if (b.length < 3) return o;
+    let up = b[1].c >= b[0].c, sar = up ? b[0].l : b[0].h, ep = up ? b[1].h : b[1].l, af = step;
+    for (let i = 1; i < b.length; i++) {
+      sar = sar + af * (ep - sar);
+      if (up) { sar = Math.min(sar, b[i - 1].l, b[Math.max(0, i - 2)].l); if (b[i].l < sar) { up = false; sar = ep; ep = b[i].l; af = step; } else if (b[i].h > ep) { ep = b[i].h; af = Math.min(af + step, max); } }
+      else { sar = Math.max(sar, b[i - 1].h, b[Math.max(0, i - 2)].h); if (b[i].h > sar) { up = true; sar = ep; ep = b[i].h; af = step; } else if (b[i].l < ep) { ep = b[i].l; af = Math.min(af + step, max); } }
+      o[i] = sar;
+    }
+    return o;
+  }
+  // floor-trader pivots from one completed bar (yesterday for intraday, last week / month for daily)
+  function pivots(bar) {
+    const { h, l, c } = bar, p = (h + l + c) / 3, r = h - l;
+    return {
+      classic: { R3: h + 2 * (p - l), R2: p + r, R1: 2 * p - l, P: p, S1: 2 * p - h, S2: p - r, S3: l - 2 * (h - p) },
+      fibonacci: { R3: p + r, R2: p + 0.618 * r, R1: p + 0.382 * r, P: p, S1: p - 0.382 * r, S2: p - 0.618 * r, S3: p - r },
+      camarilla: { R4: c + r * 1.1 / 2, R3: c + r * 1.1 / 4, R2: c + r * 1.1 / 6, R1: c + r * 1.1 / 12, P: p, S1: c - r * 1.1 / 12, S2: c - r * 1.1 / 6, S3: c - r * 1.1 / 4, S4: c - r * 1.1 / 2 },
+    };
+  }
+  // swing points: bar i is a swing high if its high is the highest of the k bars on each side
+  function swings(b, k = 5) {
+    const out = [];
+    for (let i = k; i < b.length - k; i++) {
+      let hi = true, lo = true; for (let j = i - k; j <= i + k; j++) { if (j === i) continue; if (b[j].h >= b[i].h) hi = false; if (b[j].l <= b[i].l) lo = false; }
+      if (hi) out.push({ i, t: b[i].t, type: 'H', p: b[i].h }); if (lo) out.push({ i, t: b[i].t, type: 'L', p: b[i].l });
+    }
+    return out;
+  }
+  // support and resistance: swing points grouped into zones (within tol × ATR); stronger = more touches, more recent
+  function srLevels(b, k = 5, tolAtr = 0.6, maxN = 8) {
+    const a = atr(b, 14), A = a[a.length - 1] || (b[b.length - 1].c * 0.02), px = b[b.length - 1].c, sw = swings(b, k), zones = [];
+    for (const s of sw) { const z = zones.find(z => Math.abs(z.p - s.p) <= tolAtr * A); if (z) { z.n++; z.p = (z.p * (z.n - 1) + s.p) / z.n; z.last = Math.max(z.last, s.i); } else zones.push({ p: s.p, n: 1, last: s.i }); }
+    return zones.map(z => ({ ...z, kind: z.p >= px ? 'resistance' : 'support', score: z.n + 2 * z.last / b.length, dist: z.p / px - 1 }))
+      .sort((x, y) => y.score - x.score).slice(0, maxN).sort((x, y) => y.p - x.p);
+  }
+  // Fibonacci retracements of the biggest swing in the window (from its low to its high, or the other way round)
+  function fibLevels(b, lookback = 252) {
+    const w = b.slice(-lookback); let hi = 0, lo = 0; w.forEach((x, i) => { if (x.h > w[hi].h) hi = i; if (x.l < w[lo].l) lo = i; });
+    const H = w[hi].h, L = w[lo].l, upMove = lo < hi;   // the move ran low → high: retracements are measured down from the high
+    return { from: upMove ? L : H, to: upMove ? H : L, up: upMove, levels: [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1].map(f => ({ f, p: upMove ? H - f * (H - L) : L + f * (H - L) })) };
+  }
+  // candlestick patterns on the last `look` bars; each has a direction and a short meaning
+  function candles(b, look = 10) {
+    const out = [], a = atr(b, 14), n = b.length;
+    for (let i = Math.max(2, n - look); i < n; i++) {
+      const x = b[i], p = b[i - 1], body = Math.abs(x.c - x.o), rng = x.h - x.l || 1e-12, up = x.h - Math.max(x.o, x.c), dn = Math.min(x.o, x.c) - x.l, A = a[i] || rng;
+      const trendDown = b[i - 1].c < (b[i - 6] || b[0]).c, trendUp = b[i - 1].c > (b[i - 6] || b[0]).c, add = (name, dir, why) => out.push({ i, t: x.t, name, dir, why });
+      if (body <= 0.1 * rng) add('Doji', 0, 'Open and close almost equal: indecision');
+      if (dn >= 2 * body && up <= 0.3 * body + 0.05 * rng && body > 0.05 * rng) { if (trendDown) add('Hammer', 1, 'Long lower shadow after a decline: buyers rejected lower prices'); else if (trendUp) add('Hanging man', -1, 'Long lower shadow after a rise: selling showed up'); }
+      if (up >= 2 * body && dn <= 0.3 * body + 0.05 * rng && body > 0.05 * rng) { if (trendUp) add('Shooting star', -1, 'Long upper shadow after a rise: sellers rejected higher prices'); else if (trendDown) add('Inverted hammer', 1, 'Long upper shadow after a decline'); }
+      const pb = Math.abs(p.c - p.o);
+      if (x.c > x.o && p.c < p.o && x.c >= p.o && x.o <= p.c && body > pb) add('Bullish engulfing', 1, 'A rising candle swallows the prior falling one');
+      if (x.c < x.o && p.c > p.o && x.o >= p.c && x.c <= p.o && body > pb) add('Bearish engulfing', -1, 'A falling candle swallows the prior rising one');
+      if (body > 1.5 * A && x.c > x.o && up < 0.1 * rng && dn < 0.1 * rng) add('Bullish marubozu', 1, 'Big rising candle with no shadows: strong buying');
+      if (body > 1.5 * A && x.c < x.o && up < 0.1 * rng && dn < 0.1 * rng) add('Bearish marubozu', -1, 'Big falling candle with no shadows: strong selling');
+      const pp = b[i - 2];
+      if (pp && pp.c < pp.o && Math.abs(p.c - p.o) < 0.3 * Math.abs(pp.c - pp.o) && x.c > x.o && x.c > (pp.o + pp.c) / 2) add('Morning star', 1, 'Fall, small pause, strong rise: a three-candle bottom');
+      if (pp && pp.c > pp.o && Math.abs(p.c - p.o) < 0.3 * Math.abs(pp.c - pp.o) && x.c < x.o && x.c < (pp.o + pp.c) / 2) add('Evening star', -1, 'Rise, small pause, strong fall: a three-candle top');
+      if (x.h < p.h && x.l > p.l) add('Inside bar', 0, 'Range inside the prior bar: volatility contracting, a breakout often follows');
+    }
+    return out;
+  }
+
+  // ----- technical summary: every indicator above read the conventional way, grouped like a trading-desk summary gauge.
+  // Each row: [group, name, vote (+1 buy / 0 neutral / −1 sell / null no data), reading]. Oscillators are read the classic
+  // contrarian way (oversold = buy); moving averages and trend tools the trend-following way.
+  function taSummary(b) {
+    const c = b.map(x => x.c), n = c.length, i = n - 1, px = c[i], L = a => a[i], rows = [], add = (g, name, v, txt) => rows.push([g, name, v, txt]);
+    const f = (v, d = 1) => v == null || !isFinite(v) ? '—' : v.toFixed(d), pct = v => v == null || !isFinite(v) ? '—' : (v >= 0 ? '+' : '−') + Math.abs(v * 100).toFixed(1) + '%';
+    for (const k of [10, 20, 50, 100, 200]) for (const [nm, fn] of [['SMA', sma], ['EMA', ema]]) { const m = L(fn(c, k)); add('Moving averages', `${nm} ${k}`, m == null ? null : px > m ? 1 : px < m ? -1 : 0, m == null ? 'not enough history' : `${pct(px / m - 1)} from it`); }
+    const r = L(rsi(c)); add('Oscillators', 'RSI 14', r == null ? null : r < 30 ? 1 : r > 70 ? -1 : 0, f(r) + (r < 30 ? ' oversold' : r > 70 ? ' overbought' : ''));
+    const st = stoch(b), k = L(st.k); add('Oscillators', 'Stochastic %K 14/3', k == null ? null : k < 20 ? 1 : k > 80 ? -1 : 0, f(k, 0));
+    const cc = L(cci(b)); add('Oscillators', 'CCI 20', cc == null ? null : cc < -100 ? 1 : cc > 100 ? -1 : 0, f(cc, 0));
+    const w = L(williamsR(b)); add('Oscillators', 'Williams %R 14', w == null ? null : w < -80 ? 1 : w > -20 ? -1 : 0, f(w, 0));
+    const mf = L(mfi(b)); add('Oscillators', 'Money flow 14', mf == null ? null : mf < 20 ? 1 : mf > 80 ? -1 : 0, mf == null ? 'no volume' : f(mf, 0));
+    const m = macd(c), mh = L(m.hist); add('Oscillators', 'MACD 12/26/9', mh == null ? null : mh > 0 ? 1 : -1, mh == null ? '—' : mh > 0 ? 'above its signal line' : 'below its signal line');
+    const ro = L(roc(c, 12)); add('Oscillators', 'Momentum (ROC 12)', ro == null ? null : ro > 0 ? 1 : -1, ro == null ? '—' : f(ro) + '%');
+    const bb = bbands(c), pb = L(bb.up) != null ? (px - L(bb.lo)) / (L(bb.up) - L(bb.lo)) : null; add('Oscillators', 'Bollinger %B', pb == null ? null : pb < 0 ? 1 : pb > 1 ? -1 : 0, f(pb, 2));
+    const ax = adx(b), a = L(ax.adx), pd = L(ax.pdi), nd = L(ax.ndi); add('Trend', 'ADX 14 (+DI / −DI)', a == null ? null : a < 20 ? 0 : pd > nd ? 1 : -1, a == null ? '—' : `${f(a, 0)} ${a < 20 ? 'no trend' : a > 40 ? 'strong trend' : 'trending'} · +DI ${f(pd, 0)} / −DI ${f(nd, 0)}`);
+    const su = supertrend(b), sd = L(su.dir); add('Trend', 'SuperTrend 10/3', sd == null ? null : sd, sd == null ? '—' : `${sd > 0 ? 'up' : 'down'}, flips at ${f(L(su.line), 2)}`);
+    const sar = L(psar(b)); add('Trend', 'Parabolic SAR', sar == null ? null : sar < px ? 1 : -1, sar == null ? '—' : `${sar < px ? 'below' : 'above'} price at ${f(sar, 2)}`);
+    const ic = ichimoku(b), A = L(ic.spanA), B = L(ic.spanB); add('Trend', 'Ichimoku cloud', A == null || B == null ? null : px > Math.max(A, B) ? 1 : px < Math.min(A, B) ? -1 : 0, A == null || B == null ? 'not enough history' : px > Math.max(A, B) ? 'price above the cloud' : px < Math.min(A, B) ? 'price below the cloud' : 'price inside the cloud');
+    const s50 = L(sma(c, 50)), s200 = L(sma(c, 200)); add('Trend', '50 / 200 average', s200 == null ? null : s50 > s200 ? 1 : -1, s200 == null ? 'not enough history' : s50 > s200 ? 'golden-cross regime' : 'death-cross regime');
+    const groups = {}; for (const [g, , v] of rows) { const G = groups[g] = groups[g] || { buy: 0, neutral: 0, sell: 0, n: 0 }; if (v == null) continue; G.n++; if (v > 0) G.buy++; else if (v < 0) G.sell++; else G.neutral++; }
+    const verdict = G => { if (!G || !G.n) return { score: 0, label: 'No data' }; const sc = (G.buy - G.sell) / G.n; return { score: sc, label: sc > 0.5 ? 'Strong buy' : sc > 0.1 ? 'Buy' : sc < -0.5 ? 'Strong sell' : sc < -0.1 ? 'Sell' : 'Neutral' }; };
+    for (const g of Object.keys(groups)) Object.assign(groups[g], verdict(groups[g]));
+    const all = Object.values(groups).reduce((t, G) => ({ buy: t.buy + G.buy, neutral: t.neutral + G.neutral, sell: t.sell + G.sell, n: t.n + G.n }), { buy: 0, neutral: 0, sell: 0, n: 0 });
+    return { rows, groups, overall: { ...all, ...verdict(all) } };
+  }
+  // the completed bar of the period before the current one, used for pivot points: the prior session for intraday charts,
+  // the prior week for daily charts, the prior month for weekly charts
+  function priorPeriod(b, tf) {
+    if (!b.length) return null;
+    const key = tf === '1D' ? t => { const d = new Date(t); const w = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - ((d.getUTCDay() + 6) % 7))); return w.toISOString().slice(0, 10); }
+      : tf === '1W' ? t => new Date(t).toISOString().slice(0, 7)
+      : null;
+    const groups = []; let cur = null;
+    for (let i = 0; i < b.length; i++) {
+      const k = key ? key(b[i].t) : (i === 0 || (b[i].t - b[i - 1].t) / 60e3 > 150 || new Date(b[i].t).getUTCDate() !== new Date(b[i - 1].t).getUTCDate() && (b[i].t - b[i - 1].t) / 60e3 > 30 ? b[i].t : cur.k);
+      if (!cur || cur.k !== k) { cur = { k, o: b[i].o, h: b[i].h, l: b[i].l, c: b[i].c, t: b[i].t }; groups.push(cur); } else { cur.h = Math.max(cur.h, b[i].h); cur.l = Math.min(cur.l, b[i].l); cur.c = b[i].c; }
+    }
+    const g = groups.length >= 2 ? groups[groups.length - 2] : null; if (!g) return null;
+    return { ...g, label: tf === '1D' ? 'last week' : tf === '1W' ? 'last month' : 'the prior session' };
+  }
 
   // ======================= performance & risk statistics =======================
   function perfStats(bars, benchBars, rf = 0.04, periodsPerYear = 252) {
@@ -400,7 +565,8 @@ const Q = (() => {
   }
 
   return {
-    sma, ema, bbands, rsi, macd, atr, stoch, obv, vwapRolling, keltner, donchian, trueRange,
+    sma, ema, wilder, rollingStd, bbands, rsi, macd, atr, stoch, obv, vwapRolling, keltner, donchian, trueRange, priorHigh, priorLow, rollVol,
+    adx, cci, williamsR, mfi, roc, ichimoku, supertrend, psar, pivots, swings, srLevels, fibLevels, candles, taSummary, priorPeriod,
     perfStats, realizedVol,
     bs, greeks, impliedVol, binomial, monteCarloOption, smileVol, strategyPayoff,
     nss, fitNSS, curveFromZeros, discount, parYield, forwardRate, bootstrapPar, bondAnalytics, keyRateDurations, dayCount,
@@ -408,3 +574,4 @@ const Q = (() => {
     compileExpr,
   };
 })();
+if (typeof module !== 'undefined' && module.exports) module.exports = Q;

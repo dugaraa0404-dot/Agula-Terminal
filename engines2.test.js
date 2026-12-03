@@ -1,8 +1,8 @@
 // node --test tests/engines2.test.js — derivatives, risk, strategy lab, news, desk analysts
 const test = require('node:test'), assert = require('node:assert/strict');
-global.DERIV = require('../deriv_engine.js');
-const D = DERIV, R = require('../risk_engine.js'), L = require('../lab_engine.js'), N = require('../news_engine.js');
-global.DeskEngine = require('../desk_engine.js'); const A = require('../desk_agents.js');
+global.DERIV = require('./deriv_engine.js');
+const D = DERIV, R = require('./risk_engine.js'), L = require('./lab_engine.js'), N = require('./news_engine.js');
+global.DeskEngine = require('./desk_engine.js'); const A = require('./desk_agents.js');
 
 function bars(n = 900, seed = 7, drift = 0.0004, vol = 0.012, start = Date.UTC(2021, 0, 4)) {
   let s = seed; const rnd = () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
@@ -69,4 +69,47 @@ test('journal grades a call from the bar it was based on', () => {
   const ev = A.evaluate([e], { X: b }, b[59].t + 864e5), r = ev.rows[0];
   assert.ok(Math.abs(r.fwd[1] - (b[30].c / b[29].c - 1)) < 1e-12, 'one-day grade starts at the decision bar');
   assert.ok(Math.abs(r.fwd[21] - (b[50].c / b[29].c - 1)) < 1e-12);
+});
+
+test('fundamental analyst: the same numbers score differently by sector, Damodaran overrides the table', () => {
+  const fin = (vals) => ({ last: k => vals[k], altman: { z: 3.5, fin: false }, piotroski: { score: 5, known: 9 }, g: { fcf: [1e9] } });
+  const f = fin({ roic: 0.12, roe: 0.16, nm: 0.12, revg: 0.06, fcfm: 0.10, de: 0.6, icov: 10 });
+  const tech = A.fundamental(f, { sector: 'Technology', trailingPE: 25, marketCap: 3e10 });
+  const groc = A.fundamental(f, { sector: 'Consumer Defensive', trailingPE: 25, marketCap: 3e10 });
+  assert.ok(groc.score > tech.score, '12% margin is ordinary for tech and strong for a staples company');
+  const cheapBank = A.fundamental(fin({ roe: 0.13, nm: 0.25, revg: 0.05 }), { sector: 'Financial Services', trailingPE: 10 });
+  assert.ok(cheapBank.ev.every(e => !/invested capital|Debt \/ equity|Free-cash-flow/.test(e.t)), 'bank: ROIC, FCF and leverage tests skipped');
+  assert.ok(cheapBank.score > 0);
+  const dam = { name: 'Software (System & Application)', row: { roc: 0.30, roe: 0.35, netMargin: 0.20, revGrowthHist: 0.12, wacc: 0.10 } };
+  const withDam = A.fundamental(f, { sector: 'Technology', trailingPE: 25 }, dam);
+  assert.ok(withDam.score < tech.score, 'against a richer industry benchmark the same company looks weaker');
+  assert.ok(withDam.ev[0].t.includes('Damodaran'));
+  assert.equal(A.benchmark('Nope', null).b.pe, 20);
+});
+
+test('fundamental point-in-time test: only past reports, graded vs the benchmark', () => {
+  const b = bars(1300), bench = bars(1300, 11, 0.0002), P = ['2021-12-31', '2022-12-31', '2023-12-31', '2024-12-31'];
+  const stm = { periods: P, statements: { income: [{ key: 'epsd', values: [5, 5.5, 6, 6.5] }, { key: 'shd', values: [1e9, 1e9, 1e9, 1e9] }, { key: 'rev', values: [10, 11, 12, 13] }] } };
+  const seen = [];
+  const ratiosFn = (sub, info) => { seen.push({ n: sub.periods.length, pe: info.trailingPE }); const nm = 0.1 * sub.periods.length; return { last: k => ({ nm, revg: 0.1, roe: 0.2 })[k] ?? null, altman: { z: null, z2: null, fin: false }, piotroski: null, g: { fcf: [] } }; };
+  const r = A.fundBacktest({ stm, ratiosFn, info: { sector: 'Technology' }, bars: b, bench });
+  assert.deepEqual(seen.map(x => x.n), [2, 3, 4], 'each replay sees only the reports published by then');
+  assert.ok(seen.every(x => x.pe > 0));
+  for (const row of r.rows) {
+    assert.ok(row.t >= Date.parse(row.period + 'T00:00:00Z') + 75 * 864e5, 'scored after the filing lag');
+    for (const h of [63, 126]) if (row.ex[h] != null) assert.ok(Math.abs(row.ex[h] - row.fwd[h]) < 1, 'excess is return minus the benchmark');
+  }
+  const g = A.gradeFund([{ score: 30, ex: { 63: 0.05 } }, { score: -30, ex: { 63: -0.02 } }, { score: 40, ex: { 63: -0.01 } }, { score: 5, ex: { 63: 0.2 } }], [63]);
+  assert.equal(g[63].n, 3); assert.ok(Math.abs(g[63].hit - 2 / 3) < 1e-9); assert.equal(g[63].nAll, 4);
+  assert.ok(Math.abs(A.spearman([1, 2, 3], [10, 20, 30]) - 1) < 1e-12);
+});
+
+test('journal: fundamental calls are graded on 3 months against the market, not next week', () => {
+  const b = bars(400), spx = bars(400, 11, 0.0002), t0 = b[100].t;
+  const entries = Array.from({ length: 12 }, (_, k) => ({ sym: 'X', t: b[100 + k].t, bar: b[100 + k].t, score: 30, analysts: { fund: 40, tech: 20 } }));
+  const ev = A.evaluate(entries, { X: b, '^GSPC': spx }, b[399].t + 864e5);
+  assert.equal(ev.byAnalyst.fund.own.h, 63); assert.ok(ev.byAnalyst.fund.own.ex);
+  assert.equal(ev.byAnalyst.fund.own.n, 12); assert.ok(ev.track.fund && ev.track.fund.h === 63);
+  assert.equal(ev.byAnalyst.tech.own.h, 5);
+  const r0 = ev.rows[0]; assert.ok(Math.abs(r0.ex[63] - (r0.fwd[63] - (spx[163].c / spx[100].c - 1))) < 1e-9);
 });

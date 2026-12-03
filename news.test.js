@@ -1,6 +1,6 @@
 // node --test tests/news.test.js — GSIM news heat history, jump alerts, emerging stories
 const test = require('node:test'), assert = require('node:assert/strict');
-const N = require('../news_engine.js');
+const N = require('./news_engine.js');
 const H = 3600e3, now = Date.UTC(2026, 10, 30, 12);
 const it = (title, hAgo, site = 'A') => ({ title, ts: now - hAgo * H, site, url: 'https://x/' + encodeURIComponent(title) });
 
@@ -30,4 +30,13 @@ test('emerging: unmatched headlines cluster by shared keyword across sources and
   assert.equal(e.length, 1); assert.ok(/Venezuela|Guyana/.test(e[0].label)); assert.equal(e[0].n, 3);
   assert.ok(e[0].ch.c_oil && e[0].ch.c_war, 'oil and conflict channels guessed');
   const sh = N.storyShock(e[0]); assert.ok(sh.ch.c_fear >= 4 && sh.sev >= 0.5 && sh.sev <= 1.6);
+});
+
+test('cluster groups one story across outlets; keywords summarise a theme', () => {
+  const now = Date.now(), it = (title, site, h) => ({ title, site, ts: now - h * 3600e3 });
+  const items = [it('Fed holds rates steady, signals two cuts this year - Reuters', 'Reuters', 1), it('Fed holds rates steady and signals two cuts in 2026 - CNBC', 'CNBC', 2),
+    it('Oil jumps as Red Sea attacks disrupt shipping - Bloomberg', 'Bloomberg', 3), it('Fed holds rates steady, signals cuts - WSJ', 'WSJ', 4)];
+  const g = N.cluster(items);
+  assert.equal(g[0].items.length, 3); assert.equal(g[0].sites, 3); assert.equal(g.length, 2);
+  const k = N.keywords(items); assert.ok(k[0].n >= 3 && ['fed', 'holds', 'rates', 'steady', 'signals'].includes(k[0].w));
 });

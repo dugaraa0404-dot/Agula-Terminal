@@ -68,7 +68,7 @@
   }
   async function faDraw(root, sym) {
     const top = $('#faTop'); top.innerHTML = '<div class="empty"><span class="spin"></span> Loading statements…</div>';
-    let j; try { j = await load(sym, FA.freq); } catch (e) { top.innerHTML = NODATA(sym, e); return; }
+    let j; try { j = await load(sym, FA.freq); if (!j || !j.statements || !j.periods) throw new Error('No financial statements came back for ' + sym + '.'); } catch (e) { top.innerHTML = NODATA(sym, e); return; }
     if (APP.state.screen !== 'FA' || APP.state.sym !== sym) return; FA.data = j;
     top.innerHTML = `<div class="row fatool"><div class="seg" id="faFreq"><button data-v="annual" class="${FA.freq === 'annual' ? 'on' : ''}">Annual</button><button data-v="quarterly" class="${FA.freq === 'quarterly' ? 'on' : ''}">Quarterly + TTM</button></div>
       <div class="seg" id="faStmt"><button data-v="income" class="${FA.stmt === 'income' ? 'on' : ''}">Income statement</button><button data-v="balance" class="${FA.stmt === 'balance' ? 'on' : ''}">Balance sheet</button><button data-v="cashflow" class="${FA.stmt === 'cashflow' ? 'on' : ''}">Cash flow</button></div>
@@ -84,6 +84,9 @@
     $('#faCsv').addEventListener('click', () => { const rows = j.statements[FA.stmt] || []; APP.saveFile(`${sym}-${FA.stmt}-${FA.freq}.csv`, ['line,' + j.periods.join(','), ...rows.map(r => '"' + r.label + '",' + r.values.map(v => v == null ? '' : v).join(','))].join('\n')); });
     faChart(j);
   }
+  // shared with DESK's fundamental analyst (and its point-in-time test): statements loader and ratio engine
+  globalThis.FINCALC = { load, ratios, line };
+
   APP.register('FA', { title: 'Financial statements', render(root, { sym }) { shell(root, 'fa'); return faDraw(root, sym); }, onSym() { APP.open('FA'); } });
 
   // ================================================================= ratio engine

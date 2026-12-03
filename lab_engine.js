@@ -15,19 +15,9 @@ const LABE = (() => {
   const quantile = (a, p) => { if (!a.length) return NaN; const s = a.slice().sort((x, y) => x - y), i = (s.length - 1) * p, lo = Math.floor(i), hi = Math.ceil(i); return s[lo] + (s[hi] - s[lo]) * (i - lo); };
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
-  // ------------------------------------------------------------- indicators (arrays aligned to bars; null until warmed up)
-  function sma(v, n) { const o = new Array(v.length).fill(null); let s = 0; for (let i = 0; i < v.length; i++) { s += v[i]; if (i >= n) s -= v[i - n]; if (i >= n - 1) o[i] = s / n; } return o; }
-  function ema(v, n) { const o = new Array(v.length).fill(null); if (v.length < n) return o; const k = 2 / (n + 1); let e = mean(v.slice(0, n)); o[n - 1] = e; for (let i = n; i < v.length; i++) { e = v[i] * k + e * (1 - k); o[i] = e; } return o; }
-  function rsi(c, n) {
-    const o = new Array(c.length).fill(null); if (c.length <= n) return o; let g = 0, l = 0;
-    for (let i = 1; i <= n; i++) { const d = c[i] - c[i - 1]; if (d > 0) g += d; else l -= d; } g /= n; l /= n; o[n] = l === 0 ? 100 : 100 - 100 / (1 + g / l);
-    for (let i = n + 1; i < c.length; i++) { const d = c[i] - c[i - 1]; g = (g * (n - 1) + Math.max(d, 0)) / n; l = (l * (n - 1) + Math.max(-d, 0)) / n; o[i] = l === 0 ? 100 : 100 - 100 / (1 + g / l); }
-    return o;
-  }
-  function rollStd(v, n) { const o = new Array(v.length).fill(null); for (let i = n - 1; i < v.length; i++) { let s = 0, s2 = 0; for (let k = i - n + 1; k <= i; k++) { s += v[k]; s2 += v[k] * v[k]; } const m = s / n; o[i] = Math.sqrt(Math.max(s2 / n - m * m, 0) * n / (n - 1)); } return o; }
-  function rollVol(c, n) { const r = c.map((x, i) => i ? Math.log(x / c[i - 1]) : 0); const o = new Array(c.length).fill(null); for (let i = n; i < c.length; i++) { const w = r.slice(i - n + 1, i + 1); o[i] = std(w); } return o; }
-  const highest = (h, i, n) => { let m = -Infinity; for (let k = Math.max(0, i - n); k < i; k++) m = Math.max(m, h[k]); return m; };
-  const lowest = (l, i, n) => { let m = Infinity; for (let k = Math.max(0, i - n); k < i; k++) m = Math.min(m, l[k]); return m; };
+  // ------------------------------------------------------------- indicators: the terminal's one shared set in quant.js
+  const QI = typeof Q !== 'undefined' ? Q : require('./quant.js');
+  const { sma, ema, rsi, rollVol, priorHigh: highest, priorLow: lowest } = QI, rollStd = (v, n) => QI.rollingStd(v, n);   // Bollinger convention: population SD
 
   // ------------------------------------------------------------- strategies
   // pos(bars, p) -> array: the position wanted AFTER the close of bar i (-1..1.5). Uses only data up to and including bar i.

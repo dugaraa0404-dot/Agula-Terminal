@@ -196,7 +196,30 @@ const NEWSE = (() => {
     return `${name}: ${h.n} headline${h.n > 1 ? 's' : ''}, tone ${tone} (${h.up} escalating, ${h.down} calming).`;
   }
 
-  return { scoreText, sentiment, scenarioHeat, heatSeries, jumps, emerging, storyShock, tilt, narrative, SCEN_IDS: Object.keys(SCEN), tsOf, POS, NEG };
+  // ------------------------------------------------------------- the same story from several outlets
+  // Google News titles end in " - Outlet"; strip that, keep the meaningful words, and group headlines whose word sets overlap
+  // by at least `min` (Jaccard). Returns groups, largest first: [{ key, items: [...], sites: n, first, last }].
+  const words = t => new Set(tok(String(t || '').replace(/\s[-–|]\s[^-–|]{2,40}$/, '')).filter(x => x.length > 2 && !STOP.has(x)));
+  function cluster(items, min = 0.5) {
+    const G = [];
+    for (const it of items) {
+      const w = words(it.title); if (!w.size) continue;
+      let best = null, bj = 0;
+      for (const g of G) { let inter = 0; for (const x of w) if (g.w.has(x)) inter++; const j = inter / (w.size + g.w.size - inter); if (j > bj) { bj = j; best = g; } }
+      if (best && bj >= min) { best.items.push(it); } else G.push({ w, items: [it] });
+    }
+    return G.map(g => {
+      const ts = g.items.map(tsOf).filter(isNum);
+      return { key: [...g.w].slice(0, 6).join(' '), items: g.items, sites: new Set(g.items.map(x => x.site || '')).size, first: ts.length ? Math.min(...ts) : NaN, last: ts.length ? Math.max(...ts) : NaN };
+    }).sort((a, b) => b.items.length - a.items.length);
+  }
+  // most frequent meaningful words in a set of headlines (what the theme is about right now)
+  function keywords(items, k = 8) {
+    const f = new Map(); for (const it of items) for (const x of words(it.title)) f.set(x, (f.get(x) || 0) + 1);
+    return [...f.entries()].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]).slice(0, k).map(([w, n]) => ({ w, n }));
+  }
+
+  return { scoreText, sentiment, cluster, keywords, scenarioHeat, heatSeries, jumps, emerging, storyShock, tilt, narrative, SCEN_IDS: Object.keys(SCEN), tsOf, POS, NEG };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = NEWSE;

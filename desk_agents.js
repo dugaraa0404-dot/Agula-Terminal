@@ -37,29 +37,116 @@ const AGENTS = (() => {
     return mk('tech', 'Technical analyst', sum(ev), n >= 250 ? 0.8 : 0.5, ev, { meta: { c, s50, s200, r12, r3, rsi: rs, atr: ind.atr[i], atrPct: ind.atr[i] != null ? ind.atr[i] / c : null, hi, lo, dh } });
   }
 
-  // ------------------------------------------------------------- fundamental
-  // fin: the result of FINCALC.ratios(statements, info) or null; info: profile fields
-  function fundamental(fin, info) {
+  // ------------------------------------------------------------- fundamental, judged against the company's own sector
+  // A 20% net margin is ordinary for software and extraordinary for a grocer; a P/E of 12 is cheap for software and normal
+  // for a bank. So every test compares the company with a benchmark for its business:
+  //   1. Damodaran's industry averages (NYU Stern, ~95 US industries) when they could be loaded: ROIC against the industry's
+  //      cost of capital, net margin, ROE and revenue growth;
+  //   2. otherwise, and for P/E, free-cash-flow margin and leverage, approximate medians of US large caps by Yahoo sector.
+  // The approximate table is a starting point written into the code, not live data; the evidence says which one was used.
+  const SECTOR_BENCH = {   // roic, roe, nm (net margin), fcfm, revg (revenue growth), de (book debt / equity), pe (trailing), wacc
+    'Technology': { roic: 0.14, roe: 0.18, nm: 0.12, fcfm: 0.15, revg: 0.08, de: 0.4, pe: 30, wacc: 0.095 },
+    'Communication Services': { roic: 0.09, roe: 0.12, nm: 0.10, fcfm: 0.12, revg: 0.05, de: 0.8, pe: 20, wacc: 0.085 },
+    'Consumer Cyclical': { roic: 0.10, roe: 0.16, nm: 0.06, fcfm: 0.06, revg: 0.06, de: 0.8, pe: 20, wacc: 0.09 },
+    'Consumer Defensive': { roic: 0.11, roe: 0.18, nm: 0.06, fcfm: 0.06, revg: 0.04, de: 0.8, pe: 21, wacc: 0.07 },
+    'Healthcare': { roic: 0.09, roe: 0.14, nm: 0.08, fcfm: 0.10, revg: 0.06, de: 0.6, pe: 24, wacc: 0.085 },
+    'Financial Services': { roic: null, roe: 0.11, nm: 0.18, fcfm: null, revg: 0.05, de: null, pe: 14, wacc: 0.085 },
+    'Industrials': { roic: 0.11, roe: 0.17, nm: 0.08, fcfm: 0.08, revg: 0.05, de: 0.7, pe: 22, wacc: 0.085 },
+    'Energy': { roic: 0.10, roe: 0.14, nm: 0.09, fcfm: 0.09, revg: 0.03, de: 0.4, pe: 12, wacc: 0.09 },
+    'Utilities': { roic: 0.05, roe: 0.09, nm: 0.11, fcfm: null, revg: 0.04, de: 1.4, pe: 18, wacc: 0.065 },
+    'Real Estate': { roic: 0.04, roe: 0.06, nm: 0.18, fcfm: null, revg: 0.05, de: 1.0, pe: 30, wacc: 0.075 },
+    'Basic Materials': { roic: 0.08, roe: 0.11, nm: 0.07, fcfm: 0.06, revg: 0.03, de: 0.5, pe: 17, wacc: 0.09 },
+  };
+  const MARKET_BENCH = { roic: 0.10, roe: 0.14, nm: 0.09, fcfm: 0.09, revg: 0.05, de: 0.7, pe: 20, wacc: 0.085 };
+  // dam: the matched Damodaran industry row ({ roc, roe, netMargin, revGrowthHist, wacc, ... }) or null
+  function benchmark(sector, dam, industryName) {
+    const base = SECTOR_BENCH[sector] || MARKET_BENCH, b = { ...base }, src = {}, secLbl = SECTOR_BENCH[sector] ? `${sector} sector (approx.)` : 'US market (approx.)';
+    for (const k of Object.keys(b)) src[k] = secLbl;
+    if (dam) {
+      const use = (k, v) => { if (isNum(v) && Math.abs(v) < 5) { b[k] = v; src[k] = `${industryName || 'industry'} (Damodaran)`; } };
+      use('roic', dam.roc); use('roe', dam.roe); use('nm', dam.netMargin); use('revg', dam.revGrowthHist); use('wacc', dam.wacc);
+    }
+    return { b, src, fin: sector === 'Financial Services', sector: sector || null };
+  }
+  // points for one metric against its benchmark: weight × tanh(gap ÷ scale), so a gap worth one 'scale' gives ~3/4 of the weight
+  function rel(ev, label, x, bm, scale, w, fmt, srcName, lowerBetter = false) {
+    if (!isNum(x) || !isNum(bm)) return;
+    const gap = (lowerBetter ? bm - x : x - bm) / scale, pts = w * Math.tanh(gap), v = fmt(x), b = fmt(bm);
+    const word = Math.abs(gap) < 0.25 ? 'in line with' : (lowerBetter ? (x < bm ? 'better than' : 'worse than') : (x > bm ? 'above' : 'below'));
+    ev.push({ t: `${label} ${v}: ${word} ${srcName} ${b}`, w: Math.round(pts * 10) / 10, rel: { label, x, bm, src: srcName } });
+  }
+  function fundamental(fin, info, dam) {
     if (!fin) return na('fund', 'Fundamental analyst', 'No company statements for this symbol (indices, FX, crypto and futures have none).');
-    const L = fin.last, ev = [], add = (t, w) => ev.push({ t, w }), P = x => isNum(x) ? (x * 100).toFixed(0) + '%' : '';
+    const L = fin.last, ev = [], add = (t, w) => ev.push({ t, w }), P = x => isNum(x) ? (x * 100).toFixed(0) + '%' : '—', X = x => isNum(x) ? x.toFixed(1) + '×' : '—';
     const roe = L('roe'), roic = L('roic'), nm = L('nm'), g = L('revg'), fcfm = L('fcfm'), de = L('de'), ic = L('icov'), z = fin.altman.fin ? fin.altman.z2 : (fin.altman.z ?? fin.altman.z2), pf = fin.piotroski;
-    if (isNum(roic)) { if (roic > 0.12) add(`Return on invested capital ${P(roic)}: earns well above a normal cost of capital`, 8); else if (roic < 0.04) add(`Return on invested capital only ${P(roic)}`, -6); }
-    if (isNum(roe) && roe > 0.15) add(`Return on equity ${P(roe)}`, 5);
-    if (isNum(nm)) { if (nm > 0.15) add(`Net margin ${P(nm)}`, 6); else if (nm < 0) add(`Loss-making: net margin ${P(nm)}`, -10); }
-    if (isNum(fcfm)) { if (fcfm > 0.1) add(`Free-cash-flow margin ${P(fcfm)}`, 6); else if (fcfm < 0) add('Burning cash: negative free cash flow', -8); }
-    if (isNum(g)) { if (g > 0.1) add(`Revenue growing ${P(g)} a year`, 8); else if (g < 0) add(`Revenue shrinking ${P(g)}`, -8); }
-    if (isNum(de) && de > 2) add(`Debt is ${de.toFixed(1)}× equity`, -6);
-    if (isNum(ic) && ic < 3) add(`Interest covered only ${ic.toFixed(1)}× by operating profit`, -8);
-    if (isNum(z)) { const hi = fin.altman.fin || fin.altman.z == null ? 2.6 : 2.99, lo = fin.altman.fin || fin.altman.z == null ? 1.1 : 1.81; if (z > hi) add(`Altman Z ${z.toFixed(1)}: financially safe zone`, 6); else if (z < lo) add(`Altman Z ${z.toFixed(1)}: distress zone`, -10); }
+    const sector = info && info.sector, B = benchmark(sector, dam && dam.row, dam && dam.name), b = B.b, S = B.src;
+    // quality: returns on capital, margins, cash conversion — against the business's own norm
+    if (!B.fin && isNum(roic) && isNum(b.wacc)) rel(ev, 'ROIC less cost of capital', roic - b.wacc, 0, 0.06, 9, P, `zero (cost of capital ${P(b.wacc)} for ${S.wacc})`);
+    if (!B.fin) rel(ev, 'Return on invested capital', roic, b.roic, Math.max(0.5 * Math.abs(b.roic || 0), 0.04), 5, P, S.roic);
+    rel(ev, 'Return on equity', roe, b.roe, Math.max(0.5 * Math.abs(b.roe || 0), 0.05), B.fin ? 9 : 4, P, S.roe);
+    if (isNum(nm) && nm < 0) add(`Loss-making: net margin ${P(nm)}`, -10); else rel(ev, 'Net margin', nm, b.nm, Math.max(0.5 * Math.abs(b.nm || 0), 0.03), 6, P, S.nm);
+    if (!B.fin && isNum(fcfm) && fcfm < 0) add('Burning cash: negative free cash flow', -8); else if (!B.fin && b.fcfm != null) rel(ev, 'Free-cash-flow margin', fcfm, b.fcfm, Math.max(0.5 * Math.abs(b.fcfm), 0.03), 5, P, S.fcfm);
+    // growth
+    if (isNum(g) && g < 0) rel(ev, 'Revenue growth', g, b.revg, 0.08, 8, P, S.revg); else rel(ev, 'Revenue growth', g, b.revg, 0.08, 7, P, S.revg);
+    // balance sheet: leverage relative to the sector (banks and REITs run on debt by design), plus absolute distress tests
+    if (!B.fin && b.de != null && isNum(de) && de >= 0) rel(ev, 'Debt / equity', de, b.de, Math.max(b.de, 0.3), 5, X, S.de, true);
+    if (!B.fin && isNum(ic) && ic < 3) add(`Interest covered only ${ic.toFixed(1)}× by operating profit`, -8);
+    if (isNum(z)) { const hi = fin.altman.fin || fin.altman.z == null ? 2.6 : 2.99, lo = fin.altman.fin || fin.altman.z == null ? 1.1 : 1.81; if (z > hi) add(`Altman Z ${z.toFixed(1)}: financially safe zone`, 5); else if (z < lo) add(`Altman Z ${z.toFixed(1)}: distress zone`, -10); }
     if (pf && pf.known >= 6) { if (pf.score >= 7) add(`Piotroski score ${pf.score}/9: improving fundamentals`, 8); else if (pf.score <= 3) add(`Piotroski score ${pf.score}/9: deteriorating fundamentals`, -8); }
-    const mc = info && isNum(info.marketCap) ? info.marketCap : null, fcfArr = fin.g && fin.g.fcf ? fin.g.fcf.filter(isNum) : [], fcf = fcfArr.length ? fcfArr[fcfArr.length - 1] : null;
-    if (mc && isNum(fcf)) { const y = fcf / mc; if (y > 0.05) add(`Free-cash-flow yield ${(y * 100).toFixed(1)}% at the current price`, 6); else if (y < 0.01 && y > -1) add(`Free-cash-flow yield only ${(y * 100).toFixed(1)}%: the price assumes a lot of growth`, -4); }
+    // valuation: P/E against the sector's usual P/E (log ratio, so 2× the sector counts as much as half of it)
     const pe = info && info.trailingPE, fpe = info && info.forwardPE;
-    if (isNum(pe) && pe > 0) { if (pe < 15) add(`Trailing P/E ${pe.toFixed(1)}: cheap against the market's long-run average (~16–20)`, 6); else if (pe > 35) add(`Trailing P/E ${pe.toFixed(1)}: expensive`, -8); if (isNum(fpe) && fpe > 0 && fpe < pe * 0.8) add(`Forward P/E ${fpe.toFixed(1)} is well below trailing: earnings are expected to grow`, 3); }
+    if (isNum(pe) && pe > 0 && isNum(b.pe)) {
+      const lr = Math.log(pe / b.pe), pts = -8 * Math.tanh(lr / 0.4);
+      ev.push({ t: `Trailing P/E ${pe.toFixed(1)}: ${Math.abs(lr) < 0.15 ? 'in line with' : pe < b.pe ? 'cheaper than' : 'dearer than'} the ${sector || 'market'} norm ~${b.pe} (${S.pe})`, w: Math.round(pts * 10) / 10, rel: { label: 'P/E', x: pe, bm: b.pe, src: S.pe } });
+      if (isNum(fpe) && fpe > 0 && fpe < pe * 0.8) add(`Forward P/E ${fpe.toFixed(1)} is well below trailing: earnings are expected to grow`, 3);
+    }
+    const mc = info && isNum(info.marketCap) ? info.marketCap : null, fcfArr = fin.g && fin.g.fcf ? fin.g.fcf.filter(isNum) : [], fcf = fcfArr.length ? fcfArr[fcfArr.length - 1] : null;
+    if (!B.fin && mc && isNum(fcf) && isNum(b.pe)) { const y = fcf / mc, norm = 0.8 / b.pe; rel(ev, 'Free-cash-flow yield', y, norm, Math.max(norm * 0.6, 0.01), 4, v => (v * 100).toFixed(1) + '%', `the sector-implied ~`); }
     const tp = info && info.targetMeanPrice, px = info && (info.currentPrice || info.regularMarketPrice);
     if (isNum(tp) && isNum(px) && px > 0) { const up = tp / px - 1; if (up > 0.15) add(`Analysts' mean target is ${pc(up, 0)} above the price`, 3); else if (up < -0.05) add(`Analysts' mean target is ${pc(up, 0)} below the price`, -3); }
     if (!ev.length) return na('fund', 'Fundamental analyst', 'Statements loaded, but none of the quality, growth or valuation tests had data.');
-    return mk('fund', 'Fundamental analyst', sum(ev), clamp(0.35 + ev.length * 0.07, 0.35, 0.75), ev, { meta: { roic, roe, nm, g, fcfm, de, ic, z, pe } });
+    const used = dam && dam.row ? `Damodaran industry "${dam.name}" for returns, margins and growth; sector table for the rest` : `${sector ? sector + ' sector' : 'US market'} medians (approximate, built in)`;
+    ev.unshift({ t: `Benchmarks: ${used}${B.fin ? '. Financial company: ROIC, cash-flow and leverage tests skipped (debt is its raw material)' : ''}`, w: 0 });
+    return mk('fund', 'Fundamental analyst', sum(ev), clamp(0.35 + ev.length * 0.05 + (dam && dam.row ? 0.05 : 0), 0.35, 0.8), ev, { meta: { roic, roe, nm, g, fcfm, de, ic, z, pe, sector, bench: b, benchSrc: S, damodaran: dam && dam.name } });
+  }
+
+  // ------------------------------------------------------------- the fundamental analyst, tested on its own past
+  // Like the trader's setup is replayed on past bars, the fundamental score is recomputed at every past annual report using
+  // ONLY what was public then: statements up to that year, published `lagDays` after the year end (10-Ks arrive within
+  // 60–90 days), and the P/E and market value at that day's price. Each score is then graded on the stock's return over the
+  // next 3, 6 and 12 months MINUS the benchmark's (S&P 500): a fundamental view is a view on relative value, not on next week.
+  // Analyst targets and forward P/E are left out (only today's values exist). The sector benchmarks are today's.
+  // stm: /api/statements result (periods oldest → newest); ratiosFn: FINCALC.ratios; bars / bench: daily bars.
+  function fundBacktest({ stm, ratiosFn, info = {}, bars, bench, lagDays = 75, horizons = [63, 126, 252], minAbs = 10 }) {
+    const P = stm.periods || [], rows = [], lineOf = (k, i) => { for (const st of Object.values(stm.statements || {})) { const r = (st || []).find(x => x.key === k); if (r) return r.values[i]; } return null; };
+    const bmap = new Map((bench || []).map(b => [new Date(b.t).toISOString().slice(0, 10), b.c])), bdays = [...bmap.keys()].sort();
+    const benchAt = t => { const d = new Date(t).toISOString().slice(0, 10); let lo = 0, hi = bdays.length - 1, f = null; while (lo <= hi) { const m = (lo + hi) >> 1; if (bdays[m] <= d) { f = bdays[m]; lo = m + 1; } else hi = m - 1; } return f ? bmap.get(f) : null; };
+    for (let k = 1; k < P.length; k++) {
+      const tEff = Date.parse(P[k] + 'T00:00:00Z') + lagDays * DAY, i0 = bars.findIndex(b => b.t >= tEff); if (i0 < 0) continue;
+      const px = bars[i0].c, eps = lineOf('epsd', k), sh = lineOf('shd', k) ?? lineOf('shs', k);
+      const sub = { ...stm, periods: P.slice(0, k + 1), ttm: {}, statements: Object.fromEntries(Object.entries(stm.statements || {}).map(([st, rs]) => [st, (rs || []).map(r => ({ ...r, values: r.values.slice(0, k + 1) }))])) };
+      const infoK = { sector: info.sector, industry: info.industry, marketCap: isNum(sh) ? px * sh : null, trailingPE: isNum(eps) && eps > 0 ? px / eps : null };
+      let a; try { a = fundamental(ratiosFn(sub, infoK), infoK, null); } catch (e) { continue; }
+      if (a.score == null) continue;
+      const fwd = {}, ex = {}, b0 = benchAt(bars[i0].t);
+      for (const h of horizons) { const j = i0 + h; if (j >= bars.length) continue; fwd[h] = bars[j].c / px - 1; const b1 = benchAt(bars[j].t); if (isNum(b0) && isNum(b1)) ex[h] = fwd[h] - (b1 / b0 - 1); }
+      rows.push({ period: P[k], date: new Date(bars[i0].t).toISOString().slice(0, 10), t: bars[i0].t, score: a.score, pe: infoK.trailingPE, px, fwd, ex, top: a.ev.filter(e => e.w).sort((x, y) => Math.abs(y.w) - Math.abs(x.w)).slice(0, 3).map(e => e.t) });
+    }
+    return { rows, summary: gradeFund(rows, horizons, minAbs) };
+  }
+  // hit rate (score's sign vs the excess return's sign), average signed excess return and rank correlation, per horizon
+  function spearman(x, y) {
+    const n = x.length; if (n < 3) return NaN; const rk = a => { const o = a.map((v, i) => [v, i]).sort((p, q) => p[0] - q[0]), r = new Array(n); let i = 0; while (i < n) { let j = i; while (j + 1 < n && o[j + 1][0] === o[i][0]) j++; for (let k = i; k <= j; k++) r[o[k][1]] = (i + j) / 2; i = j + 1; } return r; };
+    const a = rk(x), b = rk(y), ma = mean(a), mb = mean(b); let sab = 0, saa = 0, sbb = 0; for (let i = 0; i < n; i++) { sab += (a[i] - ma) * (b[i] - mb); saa += (a[i] - ma) ** 2; sbb += (b[i] - mb) ** 2; }
+    return saa && sbb ? sab / Math.sqrt(saa * sbb) : NaN;
+  }
+  function gradeFund(rows, horizons = [63, 126, 252], minAbs = 10) {
+    const out = {};
+    for (const h of horizons) {
+      const all = rows.filter(r => isNum(r.ex[h])), s = all.filter(r => Math.abs(r.score) >= minAbs), hits = s.filter(r => Math.sign(r.score) * r.ex[h] > 0);
+      out[h] = { n: s.length, hit: s.length ? hits.length / s.length : null, avg: s.length ? mean(s.map(r => Math.sign(r.score) * r.ex[h])) : null, ic: spearman(all.map(r => r.score), all.map(r => r.ex[h])), nAll: all.length };
+    }
+    return out;
   }
 
   // ------------------------------------------------------------- sentiment
@@ -218,28 +305,36 @@ const AGENTS = (() => {
   // ------------------------------------------------------------- journal: grade past calls
   const DAY = 864e5;
   // entries: [{ t, sym, price, score, label, analysts: {id: score}, dir }]; barsBy: { sym: bars }. Forward return from the close on or before the call's day.
-  function evaluate(entries, barsBy, now = Date.now()) {
-    const H = [1, 5, 21], rows = [];
+  // How each analyst is graded: price-based analysts on the next week's move; the fundamental analyst on the next 3 months'
+  // return in excess of the benchmark (barsBy[benchSym], the S&P 500), because quality and value play out over quarters and
+  // a cheap stock in a falling market is still a good relative call. LEARN weights each analyst on its own horizon.
+  const GRADE = { tech: { h: 5, ex: false }, fund: { h: 63, ex: true }, sent: { h: 5, ex: false }, macro: { h: 21, ex: false }, deriv: { h: 5, ex: false }, crypto: { h: 5, ex: false } };
+  function evaluate(entries, barsBy, now = Date.now(), benchSym = '^GSPC') {
+    const H = [1, 5, 21, 63, 126], rows = [], bench = barsBy[benchSym];
+    const bmap = bench ? new Map(bench.map(b => [Math.floor(b.t / DAY), b.c])) : null, bAt = t => { if (!bmap) return null; for (let d = Math.floor(t / DAY), k = 0; k < 6; k++, d--) if (bmap.has(d)) return bmap.get(d); return null; };
     for (const e of entries) {
-      const bars = barsBy[e.sym]; if (!bars || !bars.length) { rows.push({ ...e, fwd: {}, pending: true }); continue; }
+      const bars = barsBy[e.sym]; if (!bars || !bars.length) { rows.push({ ...e, fwd: {}, ex: {}, pending: true }); continue; }
       // measure from the close the call was based on (e.bar), so the call is graded on what it could have known; older entries fall back to the call time
       let i0 = -1; if (isNum(e.bar)) i0 = bars.findIndex(b => Math.abs(b.t - e.bar) < DAY / 2);
       if (i0 < 0) for (let i = bars.length - 1; i >= 0; i--) if (bars[i].t <= e.t) { i0 = i; break; }
-      const fwd = {}; if (i0 >= 0) H.forEach(h => { const j = i0 + h; if (j < bars.length && now - bars[j].t >= 0) fwd[h] = bars[j].c / bars[i0].c - 1; });
-      rows.push({ ...e, fwd, base: i0 >= 0 ? bars[i0].c : null });
+      const fwd = {}, ex = {};
+      if (i0 >= 0) H.forEach(h => { const j = i0 + h; if (j < bars.length && now - bars[j].t >= 0) { fwd[h] = bars[j].c / bars[i0].c - 1; const b0 = bAt(bars[i0].t), b1 = bAt(bars[j].t); if (isNum(b0) && isNum(b1)) ex[h] = fwd[h] - (b1 / b0 - 1); } });
+      rows.push({ ...e, fwd, ex, base: i0 >= 0 ? bars[i0].c : null });
     }
-    const hitStats = (pick, thr, h) => { const s = rows.filter(r => isNum(r.fwd[h]) && pick(r) != null && Math.abs(pick(r)) >= thr); const hits = s.filter(r => Math.sign(pick(r)) * r.fwd[h] > 0); return { n: s.length, hit: s.length ? hits.length / s.length : null, avg: s.length ? mean(s.map(r => Math.sign(pick(r)) * r.fwd[h])) : null }; };
-    const ids = ['tech', 'fund', 'sent', 'macro', 'deriv', 'crypto'], byAnalyst = {}, track = {};
+    const hitStats = (pick, thr, h, key = 'fwd') => { const s = rows.filter(r => isNum(r[key][h]) && pick(r) != null && Math.abs(pick(r)) >= thr); const hits = s.filter(r => Math.sign(pick(r)) * r[key][h] > 0); return { n: s.length, hit: s.length ? hits.length / s.length : null, avg: s.length ? mean(s.map(r => Math.sign(pick(r)) * r[key][h])) : null }; };
+    const ids = Object.keys(GRADE), byAnalyst = {}, track = {};
     for (const id of ids) {
-      byAnalyst[id] = { 5: hitStats(r => r.analysts && isNum(r.analysts[id]) ? r.analysts[id] : null, 10, 5), 21: hitStats(r => r.analysts && isNum(r.analysts[id]) ? r.analysts[id] : null, 10, 21) };
-      const s = byAnalyst[id][5]; if (s.n >= 10 && s.hit != null) track[id] = { n: s.n, hit: s.hit, mult: clamp(0.5 + s.hit, 0.6, 1.4) };
+      const pick = r => r.analysts && isNum(r.analysts[id]) ? r.analysts[id] : null, g = GRADE[id];
+      byAnalyst[id] = { 5: hitStats(pick, 10, 5), 21: hitStats(pick, 10, 21), own: { ...hitStats(pick, 10, g.h, g.ex ? 'ex' : 'fwd'), h: g.h, ex: g.ex } };
+      if (id === 'fund') byAnalyst[id][126] = hitStats(pick, 10, 126, 'ex');
+      const s = byAnalyst[id].own; if (s.n >= 10 && s.hit != null) track[id] = { n: s.n, hit: s.hit, h: g.h, mult: clamp(0.5 + s.hit, 0.6, 1.4) };
     }
     const overall = { 1: hitStats(r => r.score, 20, 1), 5: hitStats(r => r.score, 20, 5), 21: hitStats(r => r.score, 20, 21) };
     const buckets = [[20, 40], [40, 60], [60, 101]].map(([a, b]) => ({ a, b, 5: hitStats(r => Math.abs(r.score) >= a && Math.abs(r.score) < b ? r.score : null, 0.0001, 5), 21: hitStats(r => Math.abs(r.score) >= a && Math.abs(r.score) < b ? r.score : null, 0.0001, 21) }));
     return { rows, overall, byAnalyst, buckets, track };
   }
 
-  return { technical, fundamental, sentiment, macro, derivatives, crypto, risk, aggregate, debate, desks, review, evaluate, labelOf, WEIGHTS, DESKS };
+  return { technical, fundamental, benchmark, SECTOR_BENCH, fundBacktest, gradeFund, spearman, GRADE, sentiment, macro, derivatives, crypto, risk, aggregate, debate, desks, review, evaluate, labelOf, WEIGHTS, DESKS };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;

@@ -50,21 +50,10 @@
   }
 
   // ---------------------------------------------------------------- which market node of the GSIM causal model stands for this security
-  const NODE_ALIAS = { SPY: 'spx', VOO: 'spx', IVV: 'spx', 'ES=F': 'spx', '^SPX': 'spx', QQQ: 'ndx', 'NQ=F': 'ndx', SMH: 'semis', 'CL=F': 'oil', USO: 'oil', BNO: 'oil', GLD: 'au', IAU: 'au', 'SI=F': 'au',
-    EWJ: 'n225', FXI: 'hsi', MCHI: 'hsi', EWT: 'twii', TSM: 'twii', EWY: 'kospi', VGK: 'stoxx', FEZ: 'stoxx', XOP: 'energy', KRE: 'banks', KBE: 'banks', 'NG=F': 'gas', 'ZW=F': 'wht', COPX: 'cu' };
+  // the geopolitical model's node for this security (shared with GSIM's "your market" view)
   function nodeFor(sym, m, info) {
     if (typeof CAUSAL === 'undefined') return null;
-    const direct = CAUSAL.NODES.find(n => n.sym === sym); if (direct) return direct.id;
-    if (NODE_ALIAS[sym]) return NODE_ALIAS[sym];
-    if (m.cls === 'CRYPTO') return 'btc';
-    if (m.cls === 'EQ' || m.cls === 'ETF') {
-      const sec = ((info && info.sector) || m.sector || '') + ' ' + ((info && info.industry) || m.industry || '');
-      if (/semiconductor/i.test(sec)) return 'semis'; if (/aerospace|defen[cs]e/i.test(sec)) return 'defense'; if (/airline/i.test(sec)) return 'airlines'; if (/marine shipping|shipping/i.test(sec)) return 'ship';
-      if (/energy|oil|gas/i.test(sec)) return 'energy'; if (/financial|bank|insurance/i.test(sec)) return 'banks'; if (/technology|communication/i.test(sec)) return 'ndx';
-      if (/\.T$/.test(sym)) return 'n225'; if (/\.HK$/.test(sym)) return 'hsi'; if (/\.KS$/.test(sym)) return 'kospi'; if (/\.TW$/.test(sym)) return 'twii'; if (/\.(DE|PA|AS|MI|MC)$/.test(sym)) return 'stoxx';
-      return 'spx';
-    }
-    return null;
+    const r = CAUSAL.nodeFor(sym, m.cls, ((info && info.sector) || m.sector || '') + ' ' + ((info && info.industry) || m.industry || '')); return r ? r.id : null;
   }
   let geoMatrix = null;
   const matrix21 = () => geoMatrix || (geoMatrix = typeof CAUSAL !== 'undefined' ? CAUSAL.matrix(21) : []);
@@ -139,9 +128,15 @@
       cls === 'CRYPTO' ? (quick ? Promise.resolve({ mayer: RISKE.mayer(c), stretchZ: RISKE.stretchZ(c), dd: RISKE.drawdowns(c).current, isBtc: /^BTC-/.test(sym) }) : cryptoInputs(sym, c)) : null,
     ]);
     let finR = null; if (fin && fin.periods && fin.periods.length) { try { finR = FINCALC.ratios(fin, info); } catch (e) { console.warn('ratios', e); } }
+    // the company's Damodaran industry, so the fundamental analyst compares it with its own business rather than with fixed thresholds
+    let dam = null;
+    if (finR && info && (info.industry || info.sector) && HUB.damodaran) {
+      const d = await soft(HUB.damodaran(info.industry, info.sector, info.country), 8000), name = d && d.match && d.match.industry;
+      if (name && d.industries && d.industries[name]) dam = { name, row: d.industries[name], how: d.match.how };
+    }
     const list = [
       AG.technical(r.bars),
-      equity ? AG.fundamental(finR, info) : { id: 'fund', name: 'Fundamental analyst', score: null, conf: 0, ev: [], na: 'Only companies have statements.' },
+      equity ? AG.fundamental(finR, info, dam) : { id: 'fund', name: 'Fundamental analyst', score: null, conf: 0, ev: [], na: 'Only companies have statements.' },
       quick ? { id: 'sent', name: 'News analyst', score: null, conf: 0, ev: [], na: 'Skipped in the quick scan.' } : AG.sentiment(news || []),
       AG.macro({ cls, sym, ...macro, geo: geo.hot }),
       cls === 'CRYPTO' ? { id: 'deriv', name: 'Derivatives analyst', score: null, conf: 0, ev: [], na: 'See the crypto analyst for perpetual futures.' } : AG.derivatives(opt),
@@ -422,7 +417,7 @@
       const all = logGet(), my = (this.seq = (this.seq || 0) + 1);
       if (!all.length) { body.innerHTML = panel('Journal', '<div class="empty small">No calls recorded yet. Every desk run, scheduled run and scan is recorded here (in this browser only), then graded once prices move on.</div>'); return; }
       body.innerHTML = panel('Journal', '<div class="muted small">Loading prices to grade past calls…</div>');
-      const syms = [...new Set(all.map(e => e.sym))].slice(0, 20), barsBy = {};
+      const syms = [...new Set([...all.map(e => e.sym)].slice(0, 20).concat('^GSPC'))], barsBy = {};
       await Promise.all(syms.map(async s => { const b = await soft(HUB.history(s, '1D'), 15000); if (b) barsBy[s] = b; }));
       if (my !== this.seq || this.tab !== 'journal') return;
       const ev = AG.evaluate(all.map(e => ({ ...e, t: e.bar || e.t })), barsBy);
@@ -433,12 +428,54 @@
       const lessons = this.lessons(ev, names);
       body.innerHTML = `<div class="grid g3 dk-jsum">${[1, 5, 21].map(h => `<div class="dk-jcard"><span>Committee calls · ${h === 1 ? 'next day' : h === 5 ? 'next week' : 'next month'}</span>${hs(ev.overall[h])}<em>average signed return ${avg(ev.overall[h])}</em></div>`).join('')}</div>
         ${panel('What the journal teaches', `<ul class="dk-review">${lessons.map(l => `<li class="${l.k}">${esc(l.t)}</li>`).join('')}</ul><p class="hint">A call counts as right when the price moved its way over the horizon (votes within ±20 are not graded). Hit rates on fewer than 20 calls are mostly luck. With LEARN on in the committee settings, analysts with 10 or more graded 1-week calls are re-weighted between ×0.6 and ×1.4.</p>`, { badge: 'FEEDBACK LOOP' })}
-        <div class="grid g2">${panel('By analyst', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Analyst</th><th class="r">Right · 1 week</th><th class="r">Avg · 1 week</th><th class="r">Right · 1 month</th><th class="r">Weight now</th></tr></thead><tbody>${Object.keys(names).map(id => { const b = ev.byAnalyst[id], t = ev.track[id]; return `<tr><td class="key">${names[id]}</td><td class="r">${hs(b[5])}</td><td class="r">${avg(b[5])}</td><td class="r">${hs(b[21])}</td><td class="r">${t ? '× ' + t.mult.toFixed(2) : '<span class="muted">× 1 (no record)</span>'}</td></tr>`; }).join('')}</tbody></table></div>`)}
+        <div class="grid g2">${panel('By analyst', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Analyst</th><th class="r">Right · 1 week</th><th class="r">Avg · 1 week</th><th class="r">Right · 1 month</th><th>Graded on</th><th class="r">Right · own horizon</th><th class="r">Avg</th><th class="r">Weight now</th></tr></thead><tbody>${Object.keys(names).map(id => { const b = ev.byAnalyst[id], t = ev.track[id], o = b.own, hz = o.h === 63 ? '3 months' : o.h === 21 ? '1 month' : o.h === 5 ? '1 week' : o.h + ' days'; return `<tr><td class="key">${names[id]}</td><td class="r">${hs(b[5])}</td><td class="r">${avg(b[5])}</td><td class="r">${hs(b[21])}</td><td class="muted small">${hz}${o.ex ? ' vs S&P 500' : ''}</td><td class="r">${hs(o)}</td><td class="r">${avg(o)}</td><td class="r">${t ? '× ' + t.mult.toFixed(2) : '<span class="muted">× 1 (no record)</span>'}</td></tr>`; }).join('')}</tbody></table></div>`)}
           ${panel('Does conviction pay?', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Vote strength</th><th class="r">Right · 1 week</th><th class="r">Avg · 1 week</th><th class="r">Right · 1 month</th></tr></thead><tbody>${ev.buckets.map(b => `<tr><td class="key">${b.a}–${Math.min(b.b, 100)}</td><td class="r">${hs(b[5])}</td><td class="r">${avg(b[5])}</td><td class="r">${hs(b[21])}</td></tr>`).join('')}</tbody></table></div><p class="hint">If stronger votes are not right more often, the score's size carries no information and only its sign matters.</p>`)}</div>
+        ${panel('Fundamental analyst · tested on past annual reports', `<div class="toolbar"><input class="txt" id="dkFbSyms" value="${esc(APP.state.sym || '')}" placeholder="AAPL, KO, JPM…" style="width:260px"><button class="btn sm" id="dkFbGo">Test</button><button class="btn ghost sm" id="dkFbWl" title="Every stock in the watchlist">Test the watchlist</button><button class="btn ghost sm" id="dkFbClr">Clear record</button></div><div id="dkFb"></div>`)}
         ${panel('Calls', `<div class="tblwrap"><table class="tbl"><thead><tr><th>When</th><th>Symbol</th><th>Call</th><th class="r">Vote</th><th class="r">Price</th><th class="r">+1D</th><th class="r">+5D</th><th class="r">+21D</th><th>Trader</th></tr></thead><tbody>${ev.rows.slice(0, 80).map(e => { const f = h => U.isNum(e.fwd[h]) ? `<span class="${Math.sign(e.score) * e.fwd[h] > 0 && Math.abs(e.score) >= 20 ? 'up' : Math.abs(e.score) >= 20 ? 'down' : 'muted'}">${U.fmtPct(e.fwd[h], 1)}</span>` : '<span class="muted">…</span>'; return `<tr class="clk" data-sym="${esc(e.sym)}"><td class="small">${new Date(logGet().find(x => x.bar === e.t && x.sym === e.sym)?.t || e.t).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' })}${e.quick ? ' <span class="muted">q</span>' : ''}</td><td class="key">${esc(e.sym)}</td><td><span class="dk-chip ${FCLS[e.call] || ''}">${esc(e.call || e.label)}</span></td><td class="r ${scCls(e.score)}">${sc(e.score)}</td><td class="r">${px(e.price)}</td><td class="r">${f(1)}</td><td class="r">${f(5)}</td><td class="r">${f(21)}</td><td class="small">${esc(e.setup)}${e.verdict ? ' · ' + esc(e.verdict) : ''}</td></tr>`; }).join('')}</tbody></table></div><p class="hint">Green: the price moved the way the vote pointed. "q" marks quick-scan calls. Click a row to open that security.</p>`, { tools: '<button class="btn ghost sm" id="dkJCsv">CSV</button> <button class="btn ghost sm" id="dkJClr">Clear</button>' })}`;
       $('#dkJCsv').addEventListener('click', () => this.journalCsv(ev));
+      this.fundTestWire();
       $('#dkJClr').addEventListener('click', e => { const b = e.target; if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = 'Sure? Clear all'; setTimeout(() => { if (b.isConnected) { b.dataset.sure = ''; b.textContent = 'Clear'; } }, 4000); return; } U.store.set('deskJournal2', []); U.store.set('deskTrack', {}); this.renderJournal(body); });
       body.onclick = e => { const tr = e.target.closest('tr[data-sym]'); if (tr) { this.leaveTab(); this.tab = 'committee'; U.store.set('deskTab', 'committee'); $$('#dkTabs button').forEach(x => x.classList.toggle('on', x.dataset.t === 'committee')); if (!APP.setSym(tr.dataset.sym, false)) return; this.show(); } };
+    },
+    // ---------------------------------------------------------------- fundamental analyst: point-in-time test
+    // Results are pooled across every stock tested (kept in this browser), because one stock gives only 3–4 annual reports.
+    fundTestWire() {
+      const run = async syms => {
+        const out = $('#dkFb'); syms = syms.map(s => HUB.resolve(s)).filter(Boolean).slice(0, 25); if (!syms.length) return;
+        if (typeof FINCALC === 'undefined') { out.innerHTML = '<div class="empty err">The ratio engine is not loaded.</div>'; return; }
+        const bench = await soft(HUB.history('^GSPC', '1D'), 20000); if (!bench) { out.innerHTML = '<div class="empty err">Could not load the S&P 500 history to measure excess returns.</div>'; return; }
+        const pool = U.store.get('fundBT', {}), errs = [];
+        for (let i = 0; i < syms.length; i++) {
+          const s = syms[i]; if (!$('#dkFb')) return; out.innerHTML = `<div class="muted small">Replaying ${esc(s)} (${i + 1} of ${syms.length})…</div>`;
+          try {
+            const [stm, info, bars] = await Promise.all([FINCALC.load(s, 'annual'), soft(HUB.profile(s), 12000), HUB.history(s, '1D')]);
+            const r = AG.fundBacktest({ stm, ratiosFn: FINCALC.ratios, info: info || {}, bars, bench });
+            pool[s] = { sector: info && info.sector, rows: r.rows.map(x => ({ period: x.period, date: x.date, score: x.score, pe: x.pe, ex: x.ex, fwd: x.fwd, top: x.top })) };
+            if (!r.rows.length) errs.push(`${s}: no gradable report (too little price history after the reports)`);
+          } catch (e) { errs.push(`${s}: ${e.message}`); }
+        }
+        U.store.set('fundBT', pool); this.fundTestPaint(errs);
+      };
+      $('#dkFbGo').addEventListener('click', () => run($('#dkFbSyms').value.split(/[\s,]+/).filter(Boolean)));
+      $('#dkFbSyms').addEventListener('keydown', e => { if (e.key === 'Enter') $('#dkFbGo').click(); });
+      $('#dkFbWl').addEventListener('click', () => run((APP.state.watch || U.store.get('watch', []) || []).map(w => typeof w === 'string' ? w : w.sym).filter(s => HUB.meta(s).cls === 'EQ')));
+      $('#dkFbClr').addEventListener('click', () => { U.store.set('fundBT', {}); this.fundTestPaint([]); });
+      this.fundTestPaint([]);
+    },
+    fundTestPaint(errs) {
+      const out = $('#dkFb'); if (!out) return;
+      const pool = U.store.get('fundBT', {}), rows = Object.entries(pool).flatMap(([sym, v]) => (v.rows || []).map(r => ({ ...r, sym, sector: v.sector })));
+      if (!rows.length) { out.innerHTML = `<p class="hint">Replays the fundamental analyst at every past annual report of the stocks you pick, using only what was public then (statements published ~75 days after the year end, P/E at that day's price), and grades each score on the next 3, 6 and 12 months against the S&P 500. Start with a handful of stocks from different sectors.</p>${errs.map(e => `<div class="warnbox small">${esc(e)}</div>`).join('')}`; return; }
+      const sm = AG.gradeFund(rows), H = [[63, '3 months'], [126, '6 months'], [252, '12 months']], pct = v => U.isNum(v) ? (v * 100).toFixed(0) + '%' : '—';
+      const syms = Object.keys(pool).length, s63 = sm[63];
+      const verdict = !s63.n ? 'No report is old enough to grade yet.' : s63.n < 30 ? `${s63.n} graded calls across ${syms} stock${syms > 1 ? 's' : ''}: far too few to separate skill from luck (you would need about 100 for a 55% hit rate to mean something). Add more stocks.` : s63.hit >= 0.55 && s63.ic > 0.05 ? 'The analyst\'s scores have lined up with later market-relative returns: positive scores tended to beat the S&P 500.' : s63.hit <= 0.45 || s63.ic < -0.05 ? 'The analyst\'s scores have pointed the WRONG way: high scores tended to lag the market. Weight it down.' : 'No clear relation between the scores and later market-relative returns.';
+      out.innerHTML = `<div class="kvgrid c4">${H.map(([h, l]) => kv(`Right · ${l} vs S&P 500`, sm[h].n ? `${pct(sm[h].hit)} of ${sm[h].n}` : '—', sm[h].hit >= 0.55 ? 'up' : sm[h].hit < 0.45 ? 'down' : '')).join('')}${kv('Stocks · reports', `${syms} · ${rows.length}`)}
+        ${H.map(([h, l]) => kv(`Avg signed excess · ${l}`, U.isNum(sm[h].avg) ? U.fmtPct(sm[h].avg, 1) : '—', U.cls(sm[h].avg))).join('')}${kv('Rank correlation · 3m', U.isNum(sm[63].ic) ? sm[63].ic.toFixed(2) : '—', U.cls(sm[63].ic))}</div>
+        <p class="small" style="margin:8px 0">${esc(verdict)}</p>
+        <div class="tblwrap" style="max-height:340px"><table class="tbl"><thead><tr><th>Stock</th><th>Year end</th><th>Scored on</th><th class="r">Score</th><th class="r">P/E then</th><th class="r">3m vs S&P</th><th class="r">6m vs S&P</th><th class="r">12m vs S&P</th><th>Main reasons</th></tr></thead><tbody>
+        ${rows.sort((a, b) => b.date.localeCompare(a.date)).map(r => `<tr><td class="key">${esc(r.sym)}</td><td>${esc(r.period.slice(0, 7))}</td><td>${esc(r.date)}</td><td class="r ${U.cls(r.score)}">${r.score > 0 ? '+' : ''}${r.score}</td><td class="r">${U.isNum(r.pe) ? r.pe.toFixed(1) : '—'}</td>${[63, 126, 252].map(h => `<td class="r ${U.isNum(r.ex[h]) ? (Math.sign(r.score) * r.ex[h] > 0 && Math.abs(r.score) >= 10 ? 'up' : Math.abs(r.score) >= 10 ? 'down' : '') : 'muted'}">${U.isNum(r.ex[h]) ? U.fmtPct(r.ex[h], 1) : '…'}</td>`).join('')}<td class="muted small">${esc((r.top || []).join(' · '))}</td></tr>`).join('')}</tbody></table></div>
+        ${errs.map(e => `<div class="warnbox small">${esc(e)}</div>`).join('')}
+        <p class="hint">Green = the score's sign matched the return relative to the S&P 500 (scores within ±10 are not graded). Rank correlation (Spearman) above about 0.05 across many stocks is what professional quant funds consider a useful signal. Limits: Yahoo keeps only about four annual reports per company, so each stock adds three or four observations; the sector benchmarks are today's, not those of each year; reports of the same year are not independent (one market regime).</p>`;
     },
     lessons(ev, names) {
       const L = [], o5 = ev.overall[5], o21 = ev.overall[21];
@@ -447,8 +484,11 @@
         L.push({ t: `Committee calls were right ${(o5.hit * 100).toFixed(0)}% of the time over the next week (${o5.n} graded)${o5.n < 20 ? ': too few to mean much yet' : ''}.`, k: o5.hit >= 0.55 ? 'good' : o5.hit < 0.45 ? 'warn' : 'info' });
         if (o21.n >= 10) L.push({ t: `Over a month the hit rate is ${(o21.hit * 100).toFixed(0)}% with an average signed move of ${U.fmtPct(o21.avg, 2)}.`, k: o21.avg > 0 ? 'good' : 'warn' });
       }
-      const ranked = Object.keys(names).map(id => ({ id, s: ev.byAnalyst[id][5] })).filter(x => x.s.n >= 8).sort((a, b) => b.s.hit - a.s.hit);
+      const ranked = Object.keys(names).filter(id => id !== 'fund').map(id => ({ id, s: ev.byAnalyst[id][5] })).filter(x => x.s.n >= 8).sort((a, b) => b.s.hit - a.s.hit);
       if (ranked.length >= 2) { const b = ranked[0], w = ranked[ranked.length - 1]; L.push({ t: `Best so far: the ${names[b.id]} analyst (${(b.s.hit * 100).toFixed(0)}% right over a week, ${b.s.n} calls). Weakest: ${names[w.id]} (${(w.s.hit * 100).toFixed(0)}%, ${w.s.n} calls).`, k: 'info' }); }
+      const fo = ev.byAnalyst.fund && ev.byAnalyst.fund.own;
+      if (fo && fo.n) L.push({ t: `The fundamental analyst is graded on the next 3 months against the S&P 500: right ${(fo.hit * 100).toFixed(0)}% of ${fo.n} graded calls, average ${U.fmtPct(fo.avg, 2)} vs the market${fo.n < 20 ? ' (too few to judge; see the point-in-time test below for a longer record)' : ''}.`, k: fo.n < 20 ? 'info' : fo.hit >= 0.55 ? 'good' : fo.hit < 0.45 ? 'warn' : 'info' });
+      else L.push({ t: 'No fundamental call is 3 months old yet. The point-in-time test below replays the analyst on past annual reports instead of waiting.', k: 'info' });
       const hi = ev.buckets[2][5], lo = ev.buckets[0][5];
       if (hi.n >= 8 && lo.n >= 8) L.push(hi.hit > lo.hit + 0.05 ? { t: `Strong votes (60+) were right ${(hi.hit * 100).toFixed(0)}% vs ${(lo.hit * 100).toFixed(0)}% for weak ones (20–40): conviction has carried information.`, k: 'good' } : { t: `Strong votes were not more accurate than weak ones (${(hi.hit * 100).toFixed(0)}% vs ${(lo.hit * 100).toFixed(0)}%): treat the score's size with suspicion.`, k: 'warn' });
       const syms = new Set(ev.rows.map(r => r.sym)); if (syms.size === 1 && ev.rows.length > 10) L.push({ t: 'Every call is on one security, so the record mostly reflects how that security trended. Run the desk on a varied watchlist for a fairer test.', k: 'warn' });

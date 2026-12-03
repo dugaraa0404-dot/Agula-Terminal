@@ -1,6 +1,6 @@
 // node --test tests/futures.test.js — term structure, scan, seasonality, COT
 const test = require('node:test'), assert = require('node:assert/strict');
-const F = require('../futures_engine.js');
+const F = require('./futures_engine.js');
 const D = 864e5, t0 = Date.UTC(2026, 8, 1);
 const hist = (base, n, drift = 0) => Array.from({ length: n }, (_, i) => [t0 + i * D, base * (1 + drift * i)]);
 

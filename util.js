@@ -233,3 +233,4 @@ const U = (() => {
     DAY, isoDate, businessDaysBack, yearFrac, store,
   };
 })();
+if (typeof module !== 'undefined' && module.exports) module.exports = U;

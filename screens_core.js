@@ -17,7 +17,7 @@
       const rows = [
         ['MON', 'Market monitor: world indices, Treasury yields, FX, commodities, crypto, S&P heatmap, sectors, breadth, regime'],
         ['DES', 'Security overview: quote, statistics, analyst targets, profile, financials, order book (crypto), news'],
-        ['CHART', 'Candlestick chart: 1m to weekly, 8 overlays, 5 indicators, compare, levels, return statistics'],
+        ['CHART', 'Technical analysis (also TA): candles 1m to weekly, 14 overlays incl. Ichimoku, SuperTrend, SAR, pivots, support/resistance, Fibonacci; 10 lower-pane indicators; a 23-indicator buy/neutral/sell summary; multi-timeframe trend; candlestick patterns; compare; return statistics'],
         ['DCF', 'DCF from annual filings with Damodaran\'s cost of capital (industry beta, implied ERP, synthetic rating), drivers from history, scenarios, Monte Carlo, Excel model with charts'],
         ['OPT', 'Real option chains: Greeks, implied-volatility smile and surface, strategy builder, pricer'],
         ['PORT', 'Portfolio: P&L, VaR/CVaR three ways, correlation, efficient frontier, risk parity, stress tests'],
@@ -41,6 +41,7 @@
         ['FUT', 'Futures and perpetuals: term structure now vs 1 week and 1 month ago, calendar spreads with z-scores, roll and convenience yield; carry + trend scan of 18 markets with risk-balanced sizing; month-of-year seasonality; CFTC Commitments of Traders positioning; cost-of-carry fair value, minimum-variance hedge, contract specs and leverage, crypto funding and basis'],
         ['RISK', 'Risk and beta: return scatter with regression (plain, robust, Dimson), rolling beta, VaR/CVaR three ways, drawdowns, capture ratios, tail shape, volatility cone, position risk'],
         ['LAB', 'Strategy lab: scoreboard of rule-based strategies in-sample vs out-of-sample, parameter map, walk-forward, bootstrap confidence ranges, regimes, ensemble, multiple-testing haircut'],
+        ['DAY', 'Day trading playbook: session VWAP with σ bands, opening range and prior-day levels, opening-range breakout backtest in R (next-bar fills, intrabar stops, costs), gap-fill odds by size, relative volume vs the same time of day, time-of-day returns, position sizer'],
         ['CRX', 'Crypto analytics: Mayer multiple, drawdown from the high, halving phase, 365-day volatility cone, correlation with stocks, gold, the dollar and other coins'],
         ['FA', 'Financial statements: income statement, balance sheet and cash flow, annual / quarterly / trailing 12 months, common-size and growth views, any line charted, CSV export'],
         ['RATIO', 'Ratio analysis: margins, returns, liquidity, leverage, efficiency, cash quality, valuation, DuPont, Altman Z-score, Piotroski F-score, side-by-side comparison'],
@@ -265,11 +266,14 @@
   });
 
   // ======================================================================== CHART
-  const OVL = [['sma20', 'SMA 20'], ['sma50', 'SMA 50'], ['sma200', 'SMA 200'], ['ema21', 'EMA 21'], ['bb', 'Bollinger'], ['kc', 'Keltner'], ['dc', 'Donchian'], ['vwap', 'VWAP 20']];
+  const OVL = [['sma20', 'SMA 20'], ['sma50', 'SMA 50'], ['sma200', 'SMA 200'], ['ema21', 'EMA 21'], ['bb', 'Bollinger'], ['kc', 'Keltner'], ['dc', 'Donchian'], ['vwap', 'VWAP 20'], ['ichi', 'Ichimoku'], ['st', 'SuperTrend'], ['sar', 'Parabolic SAR'], ['piv', 'Pivots'], ['sr', 'Support / resistance'], ['fib', 'Fibonacci']];
+  const SUBS = [['none', 'No lower pane'], ['rsi', 'RSI 14'], ['macd', 'MACD 12/26/9'], ['stoch', 'Stochastic 14/3'], ['adx', 'ADX 14 · +DI −DI'], ['cci', 'CCI 20'], ['willr', 'Williams %R 14'], ['mfi', 'Money flow 14'], ['roc', 'Momentum (ROC 12)'], ['atr', 'ATR 14'], ['obv', 'On-balance volume']];
+  // the rest of the terminal's technical toolkit, one click away from the chart
+  const TA_LINKS = [['DAY', 'Intraday playbook', 'VWAP bands, opening range, gaps, relative volume'], ['LAB', 'Test a rule', 'Backtest 11 rules out of sample, walk-forward'], ['DESK', 'Committee', 'Technical analyst + six others, sized plan'], ['RISK', 'Risk and beta', 'VaR, drawdowns, volatility cone'], ['CORR', 'Correlation', 'Matrix, clustering, rolling correlation'], ['MOST', 'Scanner', 'Movers, unusual volume, 52-week highs and lows'], ['IMAP', 'Sector heatmap', 'Relative strength by sector, 1D to 1Y'], ['ALRT', 'Alerts', 'Price and move alerts on your levels']];
   const chartState = Object.assign({ tf: '1D', type: 'candle', log: false, ovl: ['sma50', 'sma200'], sub: 'rsi', levels: {}, compare: [] }, U.store.get('chart', {}));
   const saveChart = () => U.store.set('chart', { ...chartState, compare: [] });
   APP.register('CHART', {
-    title: 'Price Chart',
+    title: 'Technical analysis · chart, indicators, signal summary, levels, patterns, timeframes',
     render(root, { sym }) {
       const cs = chartState;
       root.innerHTML = `<div class="toolbar">
@@ -277,14 +281,18 @@
           <div class="seg" id="cType">${[['candle', 'Candles'], ['line', 'Line'], ['area', 'Area']].map(([v, l]) => `<button data-v="${v}" class="${cs.type === v ? 'on' : ''}">${l}</button>`).join('')}</div>
           <label class="chk"><input type="checkbox" id="cLog" ${cs.log ? 'checked' : ''}> Log</label>
           <div class="chks" id="cOvl">${OVL.map(([k, l]) => `<label class="chk"><input type="checkbox" value="${k}" ${cs.ovl.includes(k) ? 'checked' : ''}> ${l}</label>`).join('')}</div>
-          <select id="cSub">${[['none', 'No lower pane'], ['rsi', 'RSI 14'], ['macd', 'MACD 12/26/9'], ['stoch', 'Stochastic 14/3'], ['atr', 'ATR 14'], ['obv', 'On-balance volume']].map(([v, l]) => `<option value="${v}" ${cs.sub === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+          <select id="cSub">${SUBS.map(([v, l]) => `<option value="${v}" ${cs.sub === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
           <input id="cCmp" class="txt" placeholder="Compare: MSFT ^GSPC" value="${esc(cs.compare.join(' '))}">
           <button class="btn ghost" id="cLvlClr" title="Remove drawn levels">Clear levels</button>
         </div>
         <div class="grid chartgrid">
           ${panel(`<span id="cTitle">${esc(sym)} · ${esc(HUB.meta(sym).name)}</span>`, '<div class="cv xl"><canvas id="cMain"></canvas></div><div class="hint">Wheel: zoom · drag: pan · double-click: reset · Alt+click: draw level. Intraday bars: last 5 days (1m), 1 month (5m), 6 months (1H).</div>', { cls: 'span2' })}
-          <div class="stack">${panel('Statistics', '<div id="cStats" class="kvgrid c2"></div>')}${panel('Signal summary', '<div id="cSig"></div>')}${panel('Return distribution', '<div class="cv sm"><canvas id="cHist"></canvas></div>')}</div>
-        </div>`;
+          <div class="stack">${panel('Technical summary', '<div id="cSig"></div>')}${panel('Statistics', '<div id="cStats" class="kvgrid c2"></div>')}</div>
+        </div>
+        <div class="grid g2"><div class="stack">${panel('Multi-timeframe trend', '<div id="cMtf"><div class="muted small">Loading hourly, daily and weekly bars…</div></div>')}${panel('Return distribution', '<div class="cv sm"><canvas id="cHist"></canvas></div>')}</div>${panel('Candlestick patterns · last 10 bars', '<div id="cPat"></div>')}</div>
+        <div class="grid g2">${panel('Key levels', '<div id="cLv"></div>')}${panel('Indicator readings', '<div id="cRows"></div>')}</div>
+        ${panel('More technical analysis', `<div class="ta-links">${TA_LINKS.filter(([c]) => APP.SCREENS[c]).map(([c, n, d]) => `<button class="ta-link" data-go="${c}"><b>${c}</b><span>${n}</span><em>${d}</em></button>`).join('')}</div>`)}`;
+      root.querySelector('.ta-links').addEventListener('click', e => { const b = e.target.closest('[data-go]'); if (b) APP.open(b.dataset.go); });
       const seg = (id, key) => $(id).addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; cs[key] = b.dataset.v; $$(id + ' button').forEach(x => x.classList.toggle('on', x === b)); saveChart(); this.load(sym); });
       seg('#cTf', 'tf'); seg('#cType', 'type');
       $('#cLog').addEventListener('change', e => { cs.log = e.target.checked; saveChart(); this.draw(); });
@@ -324,12 +332,25 @@
       if (cs.ovl.includes('bb')) { const x = Q.bbands(c); bands.push({ up: x.up, lo: x.lo, color: col.accent }); }
       if (cs.ovl.includes('kc')) { const x = Q.keltner(b); bands.push({ up: x.up, lo: x.lo, color: col.series[3] }); }
       if (cs.ovl.includes('dc')) { const x = Q.donchian(b); ov.push({ data: x.up, color: col.muted, dash: [2, 2] }, { data: x.lo, color: col.muted, dash: [2, 2] }); }
+      const flat = (v, from = 0) => b.map((_, i) => i >= from ? v : null);
+      if (cs.ovl.includes('ichi')) { const x = Q.ichimoku(b); ov.push({ data: x.tenkan, color: col.series[1], label: 'Tenkan' }, { data: x.kijun, color: col.series[3], label: 'Kijun' }); bands.push({ up: x.spanA, lo: x.spanB, color: col.series[6] }); }
+      if (cs.ovl.includes('st')) { const x = Q.supertrend(b); ov.push({ data: x.line.map((v, i) => x.dir[i] > 0 ? v : null), color: col.up, label: 'SuperTrend', width: 1.8 }, { data: x.line.map((v, i) => x.dir[i] < 0 ? v : null), color: col.down, width: 1.8 }); }
+      if (cs.ovl.includes('sar')) ov.push({ data: Q.psar(b), color: col.key, label: 'SAR', dots: true });
+      const from = Math.max(0, b.length - 60);
+      if (cs.ovl.includes('piv')) { const pp = Q.priorPeriod(b, cs.tf); if (pp) { const P = Q.pivots(pp).classic; for (const [k, v] of Object.entries(P)) ov.push({ data: flat(v, from), color: k === 'P' ? col.key : k[0] === 'R' ? col.down : col.up, label: k, dash: [6, 4], width: 1 }); } }
+      if (cs.ovl.includes('sr')) Q.srLevels(b).forEach(z => ov.push({ data: flat(z.p, from), color: z.kind === 'resistance' ? col.down : col.up, label: (z.kind === 'resistance' ? 'R ' : 'S ') + z.n + '×', dash: [3, 3], width: 1 + Math.min(z.n, 4) * 0.4 }));
+      if (cs.ovl.includes('fib')) { const fb = Q.fibLevels(b, cs.tf === '1W' ? 156 : 252); fb.levels.forEach(l => ov.push({ data: flat(l.p, Math.max(0, b.length - (cs.tf === '1W' ? 156 : 252))), color: col.series[5], label: (l.f * 100).toFixed(1) + '%', dash: [2, 5], width: 1 })); }
       let sub = null;
       if (cs.sub === 'rsi') sub = { title: 'RSI 14', min: 0, max: 100, guides: [30, 50, 70], series: [{ data: Q.rsi(c), color: col.key }] };
       if (cs.sub === 'macd') { const m = Q.macd(c); sub = { title: 'MACD', series: [{ data: m.hist, type: 'hist' }, { data: m.line, color: col.accent }, { data: m.signal, color: col.key }], guides: [0] }; }
       if (cs.sub === 'stoch') { const s = Q.stoch(b); sub = { title: 'Stoch %K %D', min: 0, max: 100, guides: [20, 80], series: [{ data: s.k, color: col.accent }, { data: s.d, color: col.key }] }; }
       if (cs.sub === 'atr') sub = { title: 'ATR 14', series: [{ data: Q.atr(b), color: col.series[5] }] };
       if (cs.sub === 'obv') sub = { title: 'OBV', series: [{ data: Q.obv(b), color: col.series[2] }] };
+      if (cs.sub === 'adx') { const x = Q.adx(b); sub = { title: 'ADX 14 · +DI −DI', min: 0, max: 80, guides: [20, 40], series: [{ data: x.adx, color: col.key }, { data: x.pdi, color: col.up }, { data: x.ndi, color: col.down }] }; }
+      if (cs.sub === 'cci') sub = { title: 'CCI 20', guides: [-100, 0, 100], series: [{ data: Q.cci(b), color: col.accent }] };
+      if (cs.sub === 'willr') sub = { title: 'Williams %R 14', min: -100, max: 0, guides: [-80, -20], series: [{ data: Q.williamsR(b), color: col.accent }] };
+      if (cs.sub === 'mfi') sub = { title: 'Money flow 14', min: 0, max: 100, guides: [20, 80], series: [{ data: Q.mfi(b), color: col.series[2] }] };
+      if (cs.sub === 'roc') sub = { title: 'ROC 12 (%)', guides: [0], series: [{ data: Q.roc(c, 12), color: col.series[5] }] };
       CK.price(el, { bars: b, key: this.sym + cs.tf + cs.compare.join(','), tf: cs.tf, type: cs.type, log: cs.log, overlays: ov, bands, sub, levels: cs.levels[this.sym] || [], title: this.sym + ' · ' + cs.tf,
         compare: this.cmp && this.cmp.length ? this.cmp : null, initialBars: cs.tf === '1D' ? 260 : cs.tf === '1W' ? 156 : 300,
         onLevel: px => { (cs.levels[this.sym] = cs.levels[this.sym] || []).push(px); saveChart(); APP.toast(`Level drawn at ${U.fmtPx(px)}. Type ALERT ${this.sym} > ${U.fmtPx(px).replace(/,/g, '')} to be notified.`, 'ok'); this.draw(); } });
@@ -342,20 +363,41 @@
         kv('Volatility (ann.)', U.fmtPct(st.vol, 1, false)) + kv('Sharpe', U.fmt(st.sharpe, 2)) + kv('Sortino', U.fmt(st.sortino, 2)) + kv('Max drawdown', U.fmtPct(st.mdd, 1), 'down') +
         (st.beta != null ? kv('Beta vs S&P 500', U.fmt(st.beta, 2)) + kv('Alpha (ann.)', U.fmtPct(st.alpha, 1), U.cls(st.alpha)) + kv('R²', U.fmt(st.r2, 2)) + kv('Info ratio', U.fmt(st.ir, 2)) : '') +
         kv('Skew', U.fmt(st.skew, 2)) + kv('Excess kurtosis', U.fmt(st.kurt, 2)) + kv('Hist. VaR 95% (1 bar)', U.fmtPct(-st.var95, 2), 'down') + kv('ATR 14', U.fmtPx(U.last(Q.atr(b))));
-      const r = U.last(Q.rsi(c)), m = Q.macd(c), s50 = U.last(Q.sma(c, 50)), s200 = U.last(Q.sma(c, 200)), bb = Q.bbands(c), last = U.last(c), st2 = Q.stoch(b);
-      const sig = [
-        ['Trend (50 vs 200)', s200 == null ? null : s50 > s200 ? 1 : -1, s200 == null ? 'Not enough history' : s50 > s200 ? 'Golden-cross regime' : 'Death-cross regime'],
-        ['Price vs 50 MA', s50 == null ? null : last > s50 ? 1 : -1, U.fmtPct(last / s50 - 1, 1) + ' from the average'],
-        ['RSI 14', r > 70 ? -1 : r < 30 ? 1 : 0, U.fmt(r, 1) + (r > 70 ? ' overbought' : r < 30 ? ' oversold' : ' neutral')],
-        ['MACD', U.last(m.hist) > 0 ? 1 : -1, U.last(m.hist) > 0 ? 'Above signal line' : 'Below signal line'],
-        ['Bollinger', last > U.last(bb.up) ? -1 : last < U.last(bb.lo) ? 1 : 0, '%B ' + U.fmt((last - U.last(bb.lo)) / (U.last(bb.up) - U.last(bb.lo)), 2)],
-        ['Stochastic', U.last(st2.k) > 80 ? -1 : U.last(st2.k) < 20 ? 1 : 0, '%K ' + U.fmt(U.last(st2.k), 0)],
-      ];
-      const score = U.sum(sig.map(x => x[1] || 0));
-      $('#cSig').innerHTML = `<div class="sigscore ${score > 1 ? 'up' : score < -1 ? 'down' : 'flat'}">${score > 2 ? 'Strong buy' : score > 0 ? 'Buy' : score < -2 ? 'Strong sell' : score < 0 ? 'Sell' : 'Neutral'} <small>${score > 0 ? '+' : ''}${score} of ±${sig.length}</small></div>` +
-        sig.map(x => `<div class="sigrow"><span>${x[0]}</span><b class="${x[1] > 0 ? 'up' : x[1] < 0 ? 'down' : 'flat'}">${x[1] > 0 ? '▲' : x[1] < 0 ? '▼' : '■'}</b><em>${x[2]}</em></div>`).join('') + '<p class="note">Rule-based technical readings, not a forecast.</p>';
+      const T = Q.taSummary(b), O = T.overall, gauge = (G, big) => `<div class="ta-g${big ? ' big' : ''}"><div class="ta-gh"><span>${big ? 'Overall' : esc(G.name)}</span><b class="${G.score > 0.1 ? 'up' : G.score < -0.1 ? 'down' : 'flat'}">${G.label}</b></div><div class="ta-bar"><i class="dn" style="width:${G.n ? G.sell / G.n * 100 : 0}%"></i><i class="nu" style="width:${G.n ? G.neutral / G.n * 100 : 0}%"></i><i class="up" style="width:${G.n ? G.buy / G.n * 100 : 0}%"></i></div><div class="ta-ct"><span class="down">Sell ${G.sell}</span><span class="muted">Neutral ${G.neutral}</span><span class="up">Buy ${G.buy}</span></div></div>`;
+      $('#cSig').innerHTML = gauge(O, true) + Object.entries(T.groups).map(([name, G]) => gauge({ ...G, name })).join('') + `<p class="note">${T.rows.filter(x => x[2] != null).length} indicators on ${esc(cs.tf)} bars. Oscillators read the contrarian way (oversold = buy), averages and trend tools the trend-following way. A tally of rules, not a forecast: test any rule in LAB before trusting it.</p>`;
+      $('#cRows').innerHTML = `<div class="tblwrap"><table class="tbl"><thead><tr><th>Group</th><th>Indicator</th><th>Signal</th><th>Reading</th></tr></thead><tbody>${T.rows.map(([g, n, v, t]) => `<tr><td class="muted small">${esc(g)}</td><td class="key">${esc(n)}</td><td class="${v > 0 ? 'up' : v < 0 ? 'down' : 'flat'}">${v == null ? '—' : v > 0 ? '▲ Buy' : v < 0 ? '▼ Sell' : '■ Neutral'}</td><td class="muted">${esc(t)}</td></tr>`).join('')}</tbody></table></div>`;
+      this.levelsPanel(); this.patterns(); this.mtf();
       const rets = U.returns(c).slice(-252).map(x => x * 100);
       CK.hist($('#cHist'), { values: rets, bins: 40, xFmt: v => v.toFixed(1) + '%', vlines: [{ x: -st.var95 * 100, label: 'VaR95', color: CK.colors().down }], colorFn: x => x < 0 ? CK.colors().down + 'aa' : CK.colors().up + 'aa' });
+    },
+    levelsPanel() {
+      const b = this.bars, el = $('#cLv'); if (!el || !b) return;
+      const cs = chartState, px = U.last(b).c, pp = Q.priorPeriod(b, cs.tf), pv = pp ? Q.pivots(pp) : null, sr = Q.srLevels(b), fb = Q.fibLevels(b, cs.tf === '1W' ? 156 : 252);
+      const d = v => `<span class="${U.cls(v / px - 1)}">${U.fmtPct(v / px - 1, 1)}</span>`, row = (k, v) => `<tr><td class="key">${k}</td><td class="r">${U.fmtPx(v)}</td><td class="r">${d(v)}</td></tr>`;
+      const pvT = pv ? `<table class="tbl"><thead><tr><th>Pivots from ${pp.label}</th><th class="r">Classic</th><th class="r">Fibonacci</th><th class="r">Camarilla</th></tr></thead><tbody>${['R3', 'R2', 'R1', 'P', 'S1', 'S2', 'S3'].map(k => `<tr${k === 'P' ? ' class="hl"' : ''}><td class="key">${k}</td>${['classic', 'fibonacci', 'camarilla'].map(m => `<td class="r ${pv[m][k] > px ? 'down' : 'up'}">${U.fmtPx(pv[m][k])}</td>`).join('')}</tr>`).join('')}</tbody></table>` : '<div class="muted small">Not enough bars for pivots.</div>';
+      el.innerHTML = `<div class="tblwrap">${pvT}</div>
+        <h4 class="subh">Support and resistance (swing points grouped)</h4><div class="tblwrap"><table class="tbl"><tbody>${sr.map(z => row(`${z.kind === 'resistance' ? 'Resistance' : 'Support'} · ${z.n} touch${z.n > 1 ? 'es' : ''}`, z.p)).join('') || '<tr><td class="muted">No clear swing levels.</td></tr>'}</tbody></table></div>
+        <h4 class="subh">Fibonacci · ${fb.up ? 'pullback of the rise' : 'bounce of the fall'} ${U.fmtPx(fb.from)} → ${U.fmtPx(fb.to)}</h4><div class="tblwrap"><table class="tbl"><tbody>${fb.levels.map(l => row((l.f * 100).toFixed(1) + '%', l.p)).join('')}</tbody></table></div>
+        <p class="hint">Pivots come from ${pp ? pp.label : 'the prior period'}'s high, low and close. Support and resistance are swing highs and lows within about half an ATR of each other: more touches and more recent touches rank higher. Tick the overlays above to draw them on the chart.</p>`;
+    },
+    patterns() {
+      const el = $('#cPat'), b = this.bars; if (!el || !b) return;
+      const p = Q.candles(b, 10).reverse(), when = t => chartState.tf === '1D' || chartState.tf === '1W' ? U.isoDate(t) : new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      el.innerHTML = p.length ? `<div class="tblwrap"><table class="tbl"><tbody>${p.map(x => `<tr><td class="muted small">${when(x.t)}</td><td class="key ${x.dir > 0 ? 'up' : x.dir < 0 ? 'down' : ''}">${x.dir > 0 ? '▲' : x.dir < 0 ? '▼' : '■'} ${esc(x.name)}</td><td class="muted small">${esc(x.why)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty small">No textbook candle patterns in the last 10 bars.</div>';
+      el.insertAdjacentHTML('beforeend', '<p class="hint">Single candles are weak signals on their own; studies find most add little after costs. Use them for timing at a level (support, resistance, a pivot) rather than as a reason to trade.</p>');
+    },
+    async mtf() {
+      const el = $('#cMtf'), sym = this.sym, my = this._mtfSeq = (this._mtfSeq || 0) + 1; if (!el) return;
+      const tfs = [['1H', 'Hourly'], ['1D', 'Daily'], ['1W', 'Weekly']], res = await Promise.all(tfs.map(([tf]) => HUB.history(sym, tf).catch(() => null)));
+      if (my !== this._mtfSeq || !$('#cMtf')) return;
+      const row = ([tf, name], b) => {
+        if (!b || b.length < 60) return `<tr><td class="key">${name}</td><td colspan="5" class="muted">not enough bars</td></tr>`;
+        const c = b.map(x => x.c), px = U.last(c), s50 = U.last(Q.sma(c, 50)), r = U.last(Q.rsi(c)), mh = U.last(Q.macd(c).hist), sd = U.last(Q.supertrend(b).dir), ax = U.last(Q.adx(b).adx), T = Q.taSummary(b).overall;
+        const arrow = v => v > 0 ? '<b class="up">▲</b>' : v < 0 ? '<b class="down">▼</b>' : '<b class="flat">■</b>';
+        return `<tr><td class="key">${name}</td><td>${arrow(px > s50 ? 1 : -1)} ${U.fmtPct(px / s50 - 1, 1)}</td><td>${arrow(sd)}</td><td>${arrow(mh > 0 ? 1 : -1)}</td><td class="r">${U.fmt(r, 0)}</td><td class="r">${U.fmt(ax, 0)}</td><td class="${T.score > 0.1 ? 'up' : T.score < -0.1 ? 'down' : 'flat'}">${T.label}</td></tr>`;
+      };
+      const dirs = res.map(b => b && b.length >= 60 ? Math.sign(U.last(Q.supertrend(b).dir) || 0) : 0), agree = dirs.every(x => x > 0) ? 'All three timeframes point up: the trend is aligned.' : dirs.every(x => x < 0) ? 'All three timeframes point down: the trend is aligned.' : 'The timeframes disagree: the shorter one is often a pullback inside the longer trend.';
+      el.innerHTML = `<div class="tblwrap"><table class="tbl"><thead><tr><th>Timeframe</th><th>vs 50 MA</th><th>SuperTrend</th><th>MACD</th><th class="r">RSI</th><th class="r">ADX</th><th>Summary</th></tr></thead><tbody>${tfs.map((t, i) => row(t, res[i])).join('')}</tbody></table></div><p class="small" style="margin:8px 0 0">${agree}</p><p class="hint">Trade in the direction of the longer timeframe and time the entry on the shorter one. ADX under 20 means no trend, so trend signals on that timeframe are unreliable.</p>`;
     },
     onTick(syms) {
       if (!syms.includes(this.sym) || !this.bars) return;

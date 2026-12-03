@@ -1,6 +1,6 @@
 // Run with:  node --test tests/
 const test = require('node:test'), assert = require('node:assert/strict');
-const C = require('../causal_engine.js');
+const C = require('./causal_engine.js');
 
 test('graph is well formed', () => {
   assert.ok(C.NODES.length > 40 && C.EDGES.length > 120);

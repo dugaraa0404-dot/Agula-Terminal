@@ -6043,6 +6043,36 @@ i.dn, .dn { color: var(--down); }
 .gsem .chip { display: inline-block; font: 500 10.5px var(--f-mono); padding: 2px 7px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); margin: 0 4px 4px 0; letter-spacing: 0; }
 .tbl.xs td { padding: 3px 6px; font-size: 11.5px; }
 
+/* DAY: intraday playbook */
+.dyread{margin:0 0 8px;padding-left:18px;line-height:1.5}
+.dyread li{margin:0 0 6px}
+.dyread li.up{color:var(--up)}
+.dyread li.down{color:var(--down)}
+.tbl tr.hl td{background:color-mix(in srgb,var(--key,#f5a524) 12%,transparent)}
+
+/* CHART · technical analysis hub */
+.ta-g{margin:0 0 10px}.ta-g.big{padding-bottom:8px;border-bottom:1px solid var(--line)}
+.ta-gh{display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px}.ta-g.big .ta-gh b{font:700 16px var(--f-mono)}
+.ta-bar{display:flex;height:6px;border-radius:3px;overflow:hidden;background:var(--grid)}.ta-bar i{display:block}.ta-bar .dn{background:var(--down)}.ta-bar .nu{background:var(--muted);opacity:.45}.ta-bar .up{background:var(--up)}
+.ta-ct{display:flex;justify-content:space-between;font:11px var(--f-mono);margin-top:3px}
+.ta-links{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px}
+.ta-link{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;background:var(--bg2,transparent);border:1px solid var(--line);border-radius:6px;padding:8px 10px;color:var(--text);cursor:pointer}
+.ta-link:hover{border-color:var(--key)}.ta-link b{color:var(--key);font:600 12px var(--f-mono)}.ta-link span{font-size:12.5px}.ta-link em{font-style:normal;font-size:11px;color:var(--muted)}
+
+/* GSIM views */
+.gsviews{margin:0 0 10px;flex-wrap:wrap}
+.pnl.vhide{display:none!important}
+.grid:has(> .pnl.vhide){grid-template-columns:1fr}
+
+/* NEWS detail */
+.nfilt{gap:8px;align-items:center}
+.ntone{font:600 11px var(--f-mono);margin-right:6px}
+.ndet{margin-left:auto;color:var(--key);font-size:11px;text-decoration:none}
+.ndig{border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+.nkw{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px}
+.nkw a{color:var(--text)}
+.ndet-h{font-size:14px;line-height:1.4}.ndet-h a{color:var(--text)}
+
 </style>
 </head>
 <body>
@@ -6304,6 +6334,7 @@ const U = (() => {
     DAY, isoDate, businessDaysBack, yearFrac, store,
   };
 })();
+if (typeof module !== 'undefined' && module.exports) module.exports = U;
 
 /* ============================================================================
    Agula Terminal — quantitative engine
@@ -6311,14 +6342,29 @@ const U = (() => {
    ========================================================================== */
 'use strict';
 
+// In Node (tests, engines loaded with require) U is not a global yet: load it. In the browser util.js is already in the bundle.
+if (typeof U === 'undefined' && typeof require !== 'undefined') globalThis.U = require('./util.js');
+
 const Q = (() => {
   const { mean, std, ncdf, npdf, ninv, quantile, isNum } = U;
 
   // ======================= technical indicators =======================
   function sma(x, n) { const o = new Array(x.length).fill(null); let s = 0; for (let i = 0; i < x.length; i++) { s += x[i]; if (i >= n) s -= x[i - n]; if (i >= n - 1) o[i] = s / n; } return o; }
-  function ema(x, n) { const o = new Array(x.length).fill(null), k = 2 / (n + 1); let e = null; for (let i = 0; i < x.length; i++) { if (x[i] == null) continue; e = e == null ? x[i] : x[i] * k + e * (1 - k); if (i >= n - 1) o[i] = e; } return o; }
+  // ONE definition of each indicator for the whole terminal (CHART, DESK, LAB, DAY, screener…). Conventions follow TA-Lib and
+  // the server's Python bots: EMA starts from the simple average of its first n values; RSI and ATR use Wilder's smoothing;
+  // ATR's first value is the mean true range of bars 1..n; Bollinger bands use the population standard deviation.
+  // Leading nulls (e.g. the MACD line before it exists) are skipped; the EMA starts once n real values have arrived.
+  function ema(x, n) {
+    const o = new Array(x.length).fill(null), k = 2 / (n + 1); let e = null, s = 0, cnt = 0;
+    for (let i = 0; i < x.length; i++) {
+      if (x[i] == null || !isFinite(x[i])) continue;
+      if (e == null) { s += x[i]; if (++cnt === n) { e = s / n; o[i] = e; } }
+      else { e = x[i] * k + e * (1 - k); o[i] = e; }
+    }
+    return o;
+  }
   function wilder(x, n) { const o = new Array(x.length).fill(null); let s = 0, e = null; for (let i = 0; i < x.length; i++) { if (e == null) { s += x[i]; if (i === n - 1) { e = s / n; o[i] = e; } } else { e = (e * (n - 1) + x[i]) / n; o[i] = e; } } return o; }
-  function rollingStd(x, n) { const o = new Array(x.length).fill(null); for (let i = n - 1; i < x.length; i++) o[i] = std(x.slice(i - n + 1, i + 1), 0); return o; }
+  function rollingStd(x, n, ddof = 0) { const o = new Array(x.length).fill(null); for (let i = n - 1; i < x.length; i++) { let s = 0, s2 = 0; for (let k = i - n + 1; k <= i; k++) { s += x[k]; s2 += x[k] * x[k]; } const m = s / n; o[i] = Math.sqrt(Math.max(s2 / n - m * m, 0) * n / (n - ddof)); } return o; }
   function bbands(c, n = 20, k = 2) { const m = sma(c, n), s = rollingStd(c, n); return { mid: m, up: m.map((v, i) => v == null ? null : v + k * s[i]), lo: m.map((v, i) => v == null ? null : v - k * s[i]) }; }
   function rsi(c, n = 14) {
     const g = [0], l = [0]; for (let i = 1; i < c.length; i++) { const d = c[i] - c[i - 1]; g.push(Math.max(d, 0)); l.push(Math.max(-d, 0)); }
@@ -6332,7 +6378,7 @@ const Q = (() => {
     return { line, signal: sl, hist: line.map((v, i) => v == null || sl[i] == null ? null : v - sl[i]) };
   }
   function trueRange(b) { return b.map((x, i) => i === 0 ? x.h - x.l : Math.max(x.h - x.l, Math.abs(x.h - b[i - 1].c), Math.abs(x.l - b[i - 1].c))); }
-  const atr = (b, n = 14) => wilder(trueRange(b), n);
+  const atr = (b, n = 14) => [null, ...wilder(trueRange(b).slice(1), n)];   // TR needs the prior close, so bar 0 has none
   function stoch(b, n = 14, d = 3) {
     const k = b.map((x, i) => { if (i < n - 1) return null; let hh = -Infinity, ll = Infinity; for (let j = i - n + 1; j <= i; j++) { hh = Math.max(hh, b[j].h); ll = Math.min(ll, b[j].l); } return hh === ll ? 50 : 100 * (x.c - ll) / (hh - ll); });
     const ks = k.map((v, i) => i < n - 1 + 2 ? null : (k[i] + k[i - 1] + k[i - 2]) / 3);
@@ -6343,6 +6389,156 @@ const Q = (() => {
   function vwapRolling(b, n = 20) { return b.map((_, i) => { if (i < n - 1) return null; let pv = 0, v = 0; for (let j = i - n + 1; j <= i; j++) { const tp = (b[j].h + b[j].l + b[j].c) / 3; pv += tp * b[j].v; v += b[j].v; } return v ? pv / v : null; }); }
   function keltner(b, n = 20, m = 2) { const c = b.map(x => x.c), e = ema(c, n), a = atr(b, n); return { mid: e, up: e.map((v, i) => v == null || a[i] == null ? null : v + m * a[i]), lo: e.map((v, i) => v == null || a[i] == null ? null : v - m * a[i]) }; }
   function donchian(b, n = 20) { return { up: b.map((_, i) => i < n - 1 ? null : Math.max(...b.slice(i - n + 1, i + 1).map(x => x.h))), lo: b.map((_, i) => i < n - 1 ? null : Math.min(...b.slice(i - n + 1, i + 1).map(x => x.l))) }; }
+
+  // highest high / lowest low of the n bars BEFORE bar i: a breakout is a close beyond a level that was known at the time
+  const priorHigh = (b, i, n) => { let m = -Infinity; for (let j = Math.max(0, i - n); j < i; j++) m = Math.max(m, b[j].h ?? b[j]); return m; };
+  const priorLow = (b, i, n) => { let m = Infinity; for (let j = Math.max(0, i - n); j < i; j++) m = Math.min(m, b[j].l ?? b[j]); return m; };
+  // rolling standard deviation of daily log returns over n bars (not annualised)
+  function rollVol(c, n) { const r = c.map((x, i) => i ? Math.log(x / c[i - 1]) : 0), o = new Array(c.length).fill(null); for (let i = n; i < c.length; i++) o[i] = std(r.slice(i - n + 1, i + 1)); return o; }
+
+  // ----- more oscillators and trend tools (used by CHART's technical-analysis panels and the DESK analyst)
+  function adx(b, n = 14) {   // Wilder's directional movement: +DI, −DI and ADX
+    const len = b.length, pdm = [0], ndm = [0];
+    for (let i = 1; i < len; i++) { const up = b[i].h - b[i - 1].h, dn = b[i - 1].l - b[i].l; pdm.push(up > dn && up > 0 ? up : 0); ndm.push(dn > up && dn > 0 ? dn : 0); }
+    const tr = atr(b, n), sp = [null, ...wilder(pdm.slice(1), n)], sn = [null, ...wilder(ndm.slice(1), n)];
+    const pdi = b.map((_, i) => tr[i] ? 100 * sp[i] / tr[i] : null), ndi = b.map((_, i) => tr[i] ? 100 * sn[i] / tr[i] : null);
+    const dx = b.map((_, i) => pdi[i] == null ? null : (pdi[i] + ndi[i]) ? 100 * Math.abs(pdi[i] - ndi[i]) / (pdi[i] + ndi[i]) : 0);
+    const first = dx.findIndex(v => v != null), a = new Array(len).fill(null);
+    if (first >= 0) wilder(dx.slice(first), n).forEach((v, j) => { a[first + j] = v; });
+    return { adx: a, pdi, ndi };
+  }
+  function cci(b, n = 20) {
+    const tp = b.map(x => (x.h + x.l + x.c) / 3), m = sma(tp, n);
+    return tp.map((v, i) => { if (m[i] == null) return null; let md = 0; for (let k = i - n + 1; k <= i; k++) md += Math.abs(tp[k] - m[i]); md /= n; return md ? (v - m[i]) / (0.015 * md) : 0; });
+  }
+  function williamsR(b, n = 14) { return b.map((x, i) => { if (i < n - 1) return null; let hh = -Infinity, ll = Infinity; for (let j = i - n + 1; j <= i; j++) { hh = Math.max(hh, b[j].h); ll = Math.min(ll, b[j].l); } return hh === ll ? -50 : -100 * (hh - x.c) / (hh - ll); }); }
+  function mfi(b, n = 14) {
+    const tp = b.map(x => (x.h + x.l + x.c) / 3);
+    return b.map((_, i) => { if (i < n) return null; let p = 0, q = 0; for (let k = i - n + 1; k <= i; k++) { const f = tp[k] * (b[k].v || 0); if (tp[k] > tp[k - 1]) p += f; else if (tp[k] < tp[k - 1]) q += f; } return p + q === 0 ? null : q === 0 ? 100 : 100 - 100 / (1 + p / q); });
+  }
+  function roc(c, n = 12) { return c.map((v, i) => i >= n && c[i - n] ? (v / c[i - n] - 1) * 100 : null); }
+  function ichimoku(b, t = 9, k = 26, s = 52) {
+    const mid = (i, n) => { if (i < n - 1) return null; let hh = -Infinity, ll = Infinity; for (let j = i - n + 1; j <= i; j++) { hh = Math.max(hh, b[j].h); ll = Math.min(ll, b[j].l); } return (hh + ll) / 2; };
+    const tenkan = b.map((_, i) => mid(i, t)), kijun = b.map((_, i) => mid(i, k));
+    // the cloud is plotted k bars ahead; spanA[i] / spanB[i] here are the values that sit UNDER bar i (computed k bars earlier)
+    const spanA = b.map((_, i) => i >= k && tenkan[i - k] != null && kijun[i - k] != null ? (tenkan[i - k] + kijun[i - k]) / 2 : null), spanB = b.map((_, i) => i >= k ? mid(i - k, s) : null);
+    return { tenkan, kijun, spanA, spanB };
+  }
+  function supertrend(b, n = 10, m = 3) {
+    const a = atr(b, n), dir = new Array(b.length).fill(null), line = new Array(b.length).fill(null); let up = null, dn = null, d = 1;
+    for (let i = 0; i < b.length; i++) {
+      if (a[i] == null) continue; const hl2 = (b[i].h + b[i].l) / 2, bu = hl2 + m * a[i], bl = hl2 - m * a[i], pc = b[i - 1] ? b[i - 1].c : b[i].c;
+      up = up == null || bu < up || pc > up ? bu : up; dn = dn == null || bl > dn || pc < dn ? bl : dn;
+      if (d === 1 && b[i].c < dn) d = -1; else if (d === -1 && b[i].c > up) d = 1;
+      dir[i] = d; line[i] = d === 1 ? dn : up;
+    }
+    return { line, dir };
+  }
+  function psar(b, step = 0.02, max = 0.2) {
+    const o = new Array(b.length).fill(null); if (b.length < 3) return o;
+    let up = b[1].c >= b[0].c, sar = up ? b[0].l : b[0].h, ep = up ? b[1].h : b[1].l, af = step;
+    for (let i = 1; i < b.length; i++) {
+      sar = sar + af * (ep - sar);
+      if (up) { sar = Math.min(sar, b[i - 1].l, b[Math.max(0, i - 2)].l); if (b[i].l < sar) { up = false; sar = ep; ep = b[i].l; af = step; } else if (b[i].h > ep) { ep = b[i].h; af = Math.min(af + step, max); } }
+      else { sar = Math.max(sar, b[i - 1].h, b[Math.max(0, i - 2)].h); if (b[i].h > sar) { up = true; sar = ep; ep = b[i].h; af = step; } else if (b[i].l < ep) { ep = b[i].l; af = Math.min(af + step, max); } }
+      o[i] = sar;
+    }
+    return o;
+  }
+  // floor-trader pivots from one completed bar (yesterday for intraday, last week / month for daily)
+  function pivots(bar) {
+    const { h, l, c } = bar, p = (h + l + c) / 3, r = h - l;
+    return {
+      classic: { R3: h + 2 * (p - l), R2: p + r, R1: 2 * p - l, P: p, S1: 2 * p - h, S2: p - r, S3: l - 2 * (h - p) },
+      fibonacci: { R3: p + r, R2: p + 0.618 * r, R1: p + 0.382 * r, P: p, S1: p - 0.382 * r, S2: p - 0.618 * r, S3: p - r },
+      camarilla: { R4: c + r * 1.1 / 2, R3: c + r * 1.1 / 4, R2: c + r * 1.1 / 6, R1: c + r * 1.1 / 12, P: p, S1: c - r * 1.1 / 12, S2: c - r * 1.1 / 6, S3: c - r * 1.1 / 4, S4: c - r * 1.1 / 2 },
+    };
+  }
+  // swing points: bar i is a swing high if its high is the highest of the k bars on each side
+  function swings(b, k = 5) {
+    const out = [];
+    for (let i = k; i < b.length - k; i++) {
+      let hi = true, lo = true; for (let j = i - k; j <= i + k; j++) { if (j === i) continue; if (b[j].h >= b[i].h) hi = false; if (b[j].l <= b[i].l) lo = false; }
+      if (hi) out.push({ i, t: b[i].t, type: 'H', p: b[i].h }); if (lo) out.push({ i, t: b[i].t, type: 'L', p: b[i].l });
+    }
+    return out;
+  }
+  // support and resistance: swing points grouped into zones (within tol × ATR); stronger = more touches, more recent
+  function srLevels(b, k = 5, tolAtr = 0.6, maxN = 8) {
+    const a = atr(b, 14), A = a[a.length - 1] || (b[b.length - 1].c * 0.02), px = b[b.length - 1].c, sw = swings(b, k), zones = [];
+    for (const s of sw) { const z = zones.find(z => Math.abs(z.p - s.p) <= tolAtr * A); if (z) { z.n++; z.p = (z.p * (z.n - 1) + s.p) / z.n; z.last = Math.max(z.last, s.i); } else zones.push({ p: s.p, n: 1, last: s.i }); }
+    return zones.map(z => ({ ...z, kind: z.p >= px ? 'resistance' : 'support', score: z.n + 2 * z.last / b.length, dist: z.p / px - 1 }))
+      .sort((x, y) => y.score - x.score).slice(0, maxN).sort((x, y) => y.p - x.p);
+  }
+  // Fibonacci retracements of the biggest swing in the window (from its low to its high, or the other way round)
+  function fibLevels(b, lookback = 252) {
+    const w = b.slice(-lookback); let hi = 0, lo = 0; w.forEach((x, i) => { if (x.h > w[hi].h) hi = i; if (x.l < w[lo].l) lo = i; });
+    const H = w[hi].h, L = w[lo].l, upMove = lo < hi;   // the move ran low → high: retracements are measured down from the high
+    return { from: upMove ? L : H, to: upMove ? H : L, up: upMove, levels: [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1].map(f => ({ f, p: upMove ? H - f * (H - L) : L + f * (H - L) })) };
+  }
+  // candlestick patterns on the last `look` bars; each has a direction and a short meaning
+  function candles(b, look = 10) {
+    const out = [], a = atr(b, 14), n = b.length;
+    for (let i = Math.max(2, n - look); i < n; i++) {
+      const x = b[i], p = b[i - 1], body = Math.abs(x.c - x.o), rng = x.h - x.l || 1e-12, up = x.h - Math.max(x.o, x.c), dn = Math.min(x.o, x.c) - x.l, A = a[i] || rng;
+      const trendDown = b[i - 1].c < (b[i - 6] || b[0]).c, trendUp = b[i - 1].c > (b[i - 6] || b[0]).c, add = (name, dir, why) => out.push({ i, t: x.t, name, dir, why });
+      if (body <= 0.1 * rng) add('Doji', 0, 'Open and close almost equal: indecision');
+      if (dn >= 2 * body && up <= 0.3 * body + 0.05 * rng && body > 0.05 * rng) { if (trendDown) add('Hammer', 1, 'Long lower shadow after a decline: buyers rejected lower prices'); else if (trendUp) add('Hanging man', -1, 'Long lower shadow after a rise: selling showed up'); }
+      if (up >= 2 * body && dn <= 0.3 * body + 0.05 * rng && body > 0.05 * rng) { if (trendUp) add('Shooting star', -1, 'Long upper shadow after a rise: sellers rejected higher prices'); else if (trendDown) add('Inverted hammer', 1, 'Long upper shadow after a decline'); }
+      const pb = Math.abs(p.c - p.o);
+      if (x.c > x.o && p.c < p.o && x.c >= p.o && x.o <= p.c && body > pb) add('Bullish engulfing', 1, 'A rising candle swallows the prior falling one');
+      if (x.c < x.o && p.c > p.o && x.o >= p.c && x.c <= p.o && body > pb) add('Bearish engulfing', -1, 'A falling candle swallows the prior rising one');
+      if (body > 1.5 * A && x.c > x.o && up < 0.1 * rng && dn < 0.1 * rng) add('Bullish marubozu', 1, 'Big rising candle with no shadows: strong buying');
+      if (body > 1.5 * A && x.c < x.o && up < 0.1 * rng && dn < 0.1 * rng) add('Bearish marubozu', -1, 'Big falling candle with no shadows: strong selling');
+      const pp = b[i - 2];
+      if (pp && pp.c < pp.o && Math.abs(p.c - p.o) < 0.3 * Math.abs(pp.c - pp.o) && x.c > x.o && x.c > (pp.o + pp.c) / 2) add('Morning star', 1, 'Fall, small pause, strong rise: a three-candle bottom');
+      if (pp && pp.c > pp.o && Math.abs(p.c - p.o) < 0.3 * Math.abs(pp.c - pp.o) && x.c < x.o && x.c < (pp.o + pp.c) / 2) add('Evening star', -1, 'Rise, small pause, strong fall: a three-candle top');
+      if (x.h < p.h && x.l > p.l) add('Inside bar', 0, 'Range inside the prior bar: volatility contracting, a breakout often follows');
+    }
+    return out;
+  }
+
+  // ----- technical summary: every indicator above read the conventional way, grouped like a trading-desk summary gauge.
+  // Each row: [group, name, vote (+1 buy / 0 neutral / −1 sell / null no data), reading]. Oscillators are read the classic
+  // contrarian way (oversold = buy); moving averages and trend tools the trend-following way.
+  function taSummary(b) {
+    const c = b.map(x => x.c), n = c.length, i = n - 1, px = c[i], L = a => a[i], rows = [], add = (g, name, v, txt) => rows.push([g, name, v, txt]);
+    const f = (v, d = 1) => v == null || !isFinite(v) ? '—' : v.toFixed(d), pct = v => v == null || !isFinite(v) ? '—' : (v >= 0 ? '+' : '−') + Math.abs(v * 100).toFixed(1) + '%';
+    for (const k of [10, 20, 50, 100, 200]) for (const [nm, fn] of [['SMA', sma], ['EMA', ema]]) { const m = L(fn(c, k)); add('Moving averages', `${nm} ${k}`, m == null ? null : px > m ? 1 : px < m ? -1 : 0, m == null ? 'not enough history' : `${pct(px / m - 1)} from it`); }
+    const r = L(rsi(c)); add('Oscillators', 'RSI 14', r == null ? null : r < 30 ? 1 : r > 70 ? -1 : 0, f(r) + (r < 30 ? ' oversold' : r > 70 ? ' overbought' : ''));
+    const st = stoch(b), k = L(st.k); add('Oscillators', 'Stochastic %K 14/3', k == null ? null : k < 20 ? 1 : k > 80 ? -1 : 0, f(k, 0));
+    const cc = L(cci(b)); add('Oscillators', 'CCI 20', cc == null ? null : cc < -100 ? 1 : cc > 100 ? -1 : 0, f(cc, 0));
+    const w = L(williamsR(b)); add('Oscillators', 'Williams %R 14', w == null ? null : w < -80 ? 1 : w > -20 ? -1 : 0, f(w, 0));
+    const mf = L(mfi(b)); add('Oscillators', 'Money flow 14', mf == null ? null : mf < 20 ? 1 : mf > 80 ? -1 : 0, mf == null ? 'no volume' : f(mf, 0));
+    const m = macd(c), mh = L(m.hist); add('Oscillators', 'MACD 12/26/9', mh == null ? null : mh > 0 ? 1 : -1, mh == null ? '—' : mh > 0 ? 'above its signal line' : 'below its signal line');
+    const ro = L(roc(c, 12)); add('Oscillators', 'Momentum (ROC 12)', ro == null ? null : ro > 0 ? 1 : -1, ro == null ? '—' : f(ro) + '%');
+    const bb = bbands(c), pb = L(bb.up) != null ? (px - L(bb.lo)) / (L(bb.up) - L(bb.lo)) : null; add('Oscillators', 'Bollinger %B', pb == null ? null : pb < 0 ? 1 : pb > 1 ? -1 : 0, f(pb, 2));
+    const ax = adx(b), a = L(ax.adx), pd = L(ax.pdi), nd = L(ax.ndi); add('Trend', 'ADX 14 (+DI / −DI)', a == null ? null : a < 20 ? 0 : pd > nd ? 1 : -1, a == null ? '—' : `${f(a, 0)} ${a < 20 ? 'no trend' : a > 40 ? 'strong trend' : 'trending'} · +DI ${f(pd, 0)} / −DI ${f(nd, 0)}`);
+    const su = supertrend(b), sd = L(su.dir); add('Trend', 'SuperTrend 10/3', sd == null ? null : sd, sd == null ? '—' : `${sd > 0 ? 'up' : 'down'}, flips at ${f(L(su.line), 2)}`);
+    const sar = L(psar(b)); add('Trend', 'Parabolic SAR', sar == null ? null : sar < px ? 1 : -1, sar == null ? '—' : `${sar < px ? 'below' : 'above'} price at ${f(sar, 2)}`);
+    const ic = ichimoku(b), A = L(ic.spanA), B = L(ic.spanB); add('Trend', 'Ichimoku cloud', A == null || B == null ? null : px > Math.max(A, B) ? 1 : px < Math.min(A, B) ? -1 : 0, A == null || B == null ? 'not enough history' : px > Math.max(A, B) ? 'price above the cloud' : px < Math.min(A, B) ? 'price below the cloud' : 'price inside the cloud');
+    const s50 = L(sma(c, 50)), s200 = L(sma(c, 200)); add('Trend', '50 / 200 average', s200 == null ? null : s50 > s200 ? 1 : -1, s200 == null ? 'not enough history' : s50 > s200 ? 'golden-cross regime' : 'death-cross regime');
+    const groups = {}; for (const [g, , v] of rows) { const G = groups[g] = groups[g] || { buy: 0, neutral: 0, sell: 0, n: 0 }; if (v == null) continue; G.n++; if (v > 0) G.buy++; else if (v < 0) G.sell++; else G.neutral++; }
+    const verdict = G => { if (!G || !G.n) return { score: 0, label: 'No data' }; const sc = (G.buy - G.sell) / G.n; return { score: sc, label: sc > 0.5 ? 'Strong buy' : sc > 0.1 ? 'Buy' : sc < -0.5 ? 'Strong sell' : sc < -0.1 ? 'Sell' : 'Neutral' }; };
+    for (const g of Object.keys(groups)) Object.assign(groups[g], verdict(groups[g]));
+    const all = Object.values(groups).reduce((t, G) => ({ buy: t.buy + G.buy, neutral: t.neutral + G.neutral, sell: t.sell + G.sell, n: t.n + G.n }), { buy: 0, neutral: 0, sell: 0, n: 0 });
+    return { rows, groups, overall: { ...all, ...verdict(all) } };
+  }
+  // the completed bar of the period before the current one, used for pivot points: the prior session for intraday charts,
+  // the prior week for daily charts, the prior month for weekly charts
+  function priorPeriod(b, tf) {
+    if (!b.length) return null;
+    const key = tf === '1D' ? t => { const d = new Date(t); const w = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - ((d.getUTCDay() + 6) % 7))); return w.toISOString().slice(0, 10); }
+      : tf === '1W' ? t => new Date(t).toISOString().slice(0, 7)
+      : null;
+    const groups = []; let cur = null;
+    for (let i = 0; i < b.length; i++) {
+      const k = key ? key(b[i].t) : (i === 0 || (b[i].t - b[i - 1].t) / 60e3 > 150 || new Date(b[i].t).getUTCDate() !== new Date(b[i - 1].t).getUTCDate() && (b[i].t - b[i - 1].t) / 60e3 > 30 ? b[i].t : cur.k);
+      if (!cur || cur.k !== k) { cur = { k, o: b[i].o, h: b[i].h, l: b[i].l, c: b[i].c, t: b[i].t }; groups.push(cur); } else { cur.h = Math.max(cur.h, b[i].h); cur.l = Math.min(cur.l, b[i].l); cur.c = b[i].c; }
+    }
+    const g = groups.length >= 2 ? groups[groups.length - 2] : null; if (!g) return null;
+    return { ...g, label: tf === '1D' ? 'last week' : tf === '1W' ? 'last month' : 'the prior session' };
+  }
 
   // ======================= performance & risk statistics =======================
   function perfStats(bars, benchBars, rf = 0.04, periodsPerYear = 252) {
@@ -6707,7 +6903,8 @@ const Q = (() => {
   }
 
   return {
-    sma, ema, bbands, rsi, macd, atr, stoch, obv, vwapRolling, keltner, donchian, trueRange,
+    sma, ema, wilder, rollingStd, bbands, rsi, macd, atr, stoch, obv, vwapRolling, keltner, donchian, trueRange, priorHigh, priorLow, rollVol,
+    adx, cci, williamsR, mfi, roc, ichimoku, supertrend, psar, pivots, swings, srLevels, fibLevels, candles, taSummary, priorPeriod,
     perfStats, realizedVol,
     bs, greeks, impliedVol, binomial, monteCarloOption, smileVol, strategyPayoff,
     nss, fitNSS, curveFromZeros, discount, parYield, forwardRate, bootstrapPar, bondAnalytics, keyRateDurations, dayCount,
@@ -6715,6 +6912,7 @@ const Q = (() => {
     compileExpr,
   };
 })();
+if (typeof module !== 'undefined' && module.exports) module.exports = Q;
 
 /* ============================================================================
    Agula Terminal — DCF engine (free cash flow to the firm, Damodaran-style)
@@ -8544,7 +8742,29 @@ const CAUSAL = (() => {
   // factors used for the portfolio stress test, and the scenario nodes that supply their shock
   const STRESS_FACTORS = [['spx', 'S&P 500'], ['oil', 'Brent'], ['usd', 'US dollar'], ['y10', '10-yr yield'], ['au', 'Gold']];
 
-  const api = { NODES, EDGES, SCENARIOS, IDX, node, scenario, params, run, monteCarlo, tornado, topPaths, surface, matrix, extreme, describe, fmtV, calibrate, CHECKS, ridge, STRESS_FACTORS, HORIZONS, HLABEL, envelope, soft };
+  // ------------------------------------------------------------------ which model node stands for a tradable symbol
+  // Direct matches first (a node's own Yahoo symbol), then common ETFs and futures, then the asset class and, for stocks,
+  // the sector and industry text (from the profile) or the exchange suffix. Returns { id, how } or null.
+  const NODE_ALIAS = { SPY: 'spx', VOO: 'spx', IVV: 'spx', 'ES=F': 'spx', '^SPX': 'spx', QQQ: 'ndx', 'NQ=F': 'ndx', SMH: 'semis', 'CL=F': 'oil', USO: 'oil', BNO: 'oil', GLD: 'au', IAU: 'au', 'SI=F': 'au',
+    EWJ: 'n225', FXI: 'hsi', MCHI: 'hsi', EWT: 'twii', TSM: 'twii', EWY: 'kospi', VGK: 'stoxx', FEZ: 'stoxx', XOP: 'energy', XLE: 'energy', KRE: 'banks', KBE: 'banks', XLF: 'banks', ITA: 'defense', JETS: 'airlines', 'NG=F': 'gas', 'ZW=F': 'wht', COPX: 'cu', 'HG=F': 'cu', EEM: 'em' };
+  function nodeFor(sym, cls, sectorText = '') {
+    const direct = NODES.find(n => n.sym === sym); if (direct) return { id: direct.id, how: 'the model tracks this symbol directly' };
+    if (NODE_ALIAS[sym] && IDX[NODE_ALIAS[sym]] != null) return { id: NODE_ALIAS[sym], how: 'a fund or future that follows this market' };
+    if (cls === 'CRYPTO' && IDX.btc != null) return { id: 'btc', how: 'crypto is modelled through Bitcoin' };
+    if (cls === 'EQ' || cls === 'ETF') {
+      const sec = sectorText || '', pick = (id, how) => IDX[id] != null ? { id, how } : null;
+      const bySec = /semiconductor/i.test(sec) ? pick('semis', 'semiconductor company') : /aerospace|defen[cs]e/i.test(sec) ? pick('defense', 'aerospace and defence company') : /airline/i.test(sec) ? pick('airlines', 'airline')
+        : /marine shipping|shipping/i.test(sec) ? pick('ship', 'shipping company') : /energy|oil|gas/i.test(sec) ? pick('energy', 'energy company') : /financial|bank|insurance/i.test(sec) ? pick('banks', 'financial company')
+        : /technology|communication/i.test(sec) ? pick('ndx', 'technology company: modelled through the Nasdaq 100') : null;
+      if (bySec) return bySec;
+      const sfx = [[/\.T$/, 'n225', 'Tokyo listing'], [/\.HK$/, 'hsi', 'Hong Kong listing'], [/\.KS$/, 'kospi', 'Seoul listing'], [/\.TW$/, 'twii', 'Taiwan listing'], [/\.(DE|PA|AS|MI|MC)$/, 'stoxx', 'euro-area listing']].find(([re, id]) => re.test(sym) && IDX[id] != null);
+      if (sfx) return { id: sfx[1], how: sfx[2] };
+      return { id: 'spx', how: 'no closer match: modelled as the broad US market' };
+    }
+    return null;
+  }
+
+  const api = { NODES, EDGES, nodeFor, NODE_ALIAS, SCENARIOS, IDX, node, scenario, params, run, monteCarlo, tornado, topPaths, surface, matrix, extreme, describe, fmtV, calibrate, CHECKS, ridge, STRESS_FACTORS, HORIZONS, HLABEL, envelope, soft };
   return api;
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = CAUSAL;
@@ -9606,19 +9826,9 @@ const LABE = (() => {
   const quantile = (a, p) => { if (!a.length) return NaN; const s = a.slice().sort((x, y) => x - y), i = (s.length - 1) * p, lo = Math.floor(i), hi = Math.ceil(i); return s[lo] + (s[hi] - s[lo]) * (i - lo); };
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
-  // ------------------------------------------------------------- indicators (arrays aligned to bars; null until warmed up)
-  function sma(v, n) { const o = new Array(v.length).fill(null); let s = 0; for (let i = 0; i < v.length; i++) { s += v[i]; if (i >= n) s -= v[i - n]; if (i >= n - 1) o[i] = s / n; } return o; }
-  function ema(v, n) { const o = new Array(v.length).fill(null); if (v.length < n) return o; const k = 2 / (n + 1); let e = mean(v.slice(0, n)); o[n - 1] = e; for (let i = n; i < v.length; i++) { e = v[i] * k + e * (1 - k); o[i] = e; } return o; }
-  function rsi(c, n) {
-    const o = new Array(c.length).fill(null); if (c.length <= n) return o; let g = 0, l = 0;
-    for (let i = 1; i <= n; i++) { const d = c[i] - c[i - 1]; if (d > 0) g += d; else l -= d; } g /= n; l /= n; o[n] = l === 0 ? 100 : 100 - 100 / (1 + g / l);
-    for (let i = n + 1; i < c.length; i++) { const d = c[i] - c[i - 1]; g = (g * (n - 1) + Math.max(d, 0)) / n; l = (l * (n - 1) + Math.max(-d, 0)) / n; o[i] = l === 0 ? 100 : 100 - 100 / (1 + g / l); }
-    return o;
-  }
-  function rollStd(v, n) { const o = new Array(v.length).fill(null); for (let i = n - 1; i < v.length; i++) { let s = 0, s2 = 0; for (let k = i - n + 1; k <= i; k++) { s += v[k]; s2 += v[k] * v[k]; } const m = s / n; o[i] = Math.sqrt(Math.max(s2 / n - m * m, 0) * n / (n - 1)); } return o; }
-  function rollVol(c, n) { const r = c.map((x, i) => i ? Math.log(x / c[i - 1]) : 0); const o = new Array(c.length).fill(null); for (let i = n; i < c.length; i++) { const w = r.slice(i - n + 1, i + 1); o[i] = std(w); } return o; }
-  const highest = (h, i, n) => { let m = -Infinity; for (let k = Math.max(0, i - n); k < i; k++) m = Math.max(m, h[k]); return m; };
-  const lowest = (l, i, n) => { let m = Infinity; for (let k = Math.max(0, i - n); k < i; k++) m = Math.min(m, l[k]); return m; };
+  // ------------------------------------------------------------- indicators: the terminal's one shared set in quant.js
+  const QI = typeof Q !== 'undefined' ? Q : require('./quant.js');
+  const { sma, ema, rsi, rollVol, priorHigh: highest, priorLow: lowest } = QI, rollStd = (v, n) => QI.rollingStd(v, n);   // Bollinger convention: population SD
 
   // ------------------------------------------------------------- strategies
   // pos(bars, p) -> array: the position wanted AFTER the close of bar i (-1..1.5). Uses only data up to and including bar i.
@@ -9794,6 +10004,226 @@ const LABE = (() => {
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = LABE;
+
+/* ============================================================================
+   Agula Terminal — DAY engine: an intraday playbook measured on the security's own sessions
+   Splits intraday bars into sessions, then measures what a day trader asks every morning:
+   session VWAP and its bands · the opening range and how often a break of it followed through
+   (an honest backtest: signal on a closed bar, fill at the next open, stop checked inside each bar,
+   costs on both sides, results in R) · how often opening gaps filled, by size · relative volume
+   against the same time of day · which half-hours have tended to rise or fall · how much of the
+   usual daily range is already used. No DOM, no network: also loads in Node for tests.
+   It describes the last few weeks of one security; it does not predict the next session.
+   ========================================================================== */
+'use strict';
+
+const DAYE = (() => {
+  const isNum = x => typeof x === 'number' && isFinite(x);
+  const mean = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : NaN;
+  const std = a => { if (a.length < 2) return NaN; const m = mean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) * (x - m), 0) / (a.length - 1)); };
+  const median = a => { if (!a.length) return NaN; const s = a.slice().sort((x, y) => x - y), k = s.length >> 1; return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2; };
+  const utcDay = t => new Date(t).toISOString().slice(0, 10);
+
+  // median spacing of the bars in minutes (5 for 5-minute bars)
+  function barMinutes(bars) {
+    const d = []; for (let i = 1; i < bars.length; i++) { const x = (bars[i].t - bars[i - 1].t) / 60e3; if (x > 0 && x < 240) d.push(x); }
+    return d.length ? Math.round(median(d)) : 5;
+  }
+
+  // ------------------------------------------------------------- sessions
+  // Exchange-traded markets: a new session starts after a pause longer than gapMin minutes (overnight; lunch breaks in
+  // Tokyo, Hong Kong and Shanghai are 60–90 minutes, so the default is 150). Markets that trade around the clock
+  // (crypto, FX) have no pause, so their sessions are UTC calendar days.
+  function sessions(bars, opt = {}) {
+    const clock = opt.cls === 'CRYPTO' || opt.cls === 'FX', gapMin = opt.gapMin || 150, out = [];
+    let cur = null;
+    for (const b of bars) {
+      if (!(b.o > 0 && b.h > 0 && b.l > 0 && b.c > 0)) continue;
+      const prev = cur && cur.bars[cur.bars.length - 1];
+      const fresh = !cur || (clock ? utcDay(b.t) !== cur.day : (b.t - prev.t) / 60e3 > gapMin);
+      if (fresh) { cur = { day: utcDay(b.t), bars: [] }; out.push(cur); }
+      cur.bars.push(b);
+    }
+    for (const s of out) {
+      const B = s.bars; s.o = B[0].o; s.c = B[B.length - 1].c; s.h = Math.max(...B.map(x => x.h)); s.l = Math.min(...B.map(x => x.l));
+      s.v = B.reduce((a, x) => a + (x.v || 0), 0); s.t0 = B[0].t; s.t1 = B[B.length - 1].t;
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------- session VWAP with volume-weighted standard-deviation bands
+  // Typical price (h+l+c)/3 weighted by volume. Where the feed has no volume (indices, FX) every bar weighs the same,
+  // which makes it a time-weighted average price; `weighted` says which one it is.
+  function vwap(B) {
+    const weighted = B.some(b => b.v > 0), vw = [], sd = [];
+    let pv = 0, v = 0, p2v = 0;
+    for (const b of B) {
+      const tp = (b.h + b.l + b.c) / 3, w = weighted ? (b.v || 0) : 1;
+      pv += tp * w; p2v += tp * tp * w; v += w;
+      const m = v > 0 ? pv / v : tp; vw.push(m); sd.push(v > 0 ? Math.sqrt(Math.max(p2v / v - m * m, 0)) : 0);
+    }
+    return { vwap: vw, sd, weighted };
+  }
+
+  // ------------------------------------------------------------- opening range
+  // The high and low of the first `minutes` of the session; `end` is the index of the last bar inside it.
+  function openingRange(s, minutes, bm) {
+    const n = Math.max(1, Math.round(minutes / bm)); if (s.bars.length <= n) return null;
+    const R = s.bars.slice(0, n);
+    return { hi: Math.max(...R.map(b => b.h)), lo: Math.min(...R.map(b => b.l)), end: n - 1 };
+  }
+
+  // ------------------------------------------------------------- opening-range breakout, tested honestly
+  // One trade a session at most: the first bar after the range that CLOSES beyond it is the signal; the trade fills at the
+  // next bar's open. Stop: the other side of the range ('opposite') or its middle ('mid'). Optional target in R.
+  // Exit at the last bar's close of the session. If the stop and the target are both inside one bar, the stop is assumed
+  // to come first (the pessimistic reading). Costs are charged on entry and exit. R = profit ÷ the planned risk.
+  function orbTrades(sess, o = {}) {
+    const minutes = o.minutes || 30, stopMode = o.stop || 'opposite', target = o.target || 0, cost = (o.costBps ?? 2) / 1e4, dir = o.dir || 'both';
+    const bm = o.bm || barMinutes(sess.flatMap(s => s.bars)), out = [];
+    for (const s of sess) {
+      const r = openingRange(s, minutes, bm); if (!r || r.hi <= r.lo) continue;
+      const B = s.bars, mid = (r.hi + r.lo) / 2;
+      for (let i = r.end + 1; i < B.length - 1; i++) {
+        const up = B[i].c > r.hi, dn = B[i].c < r.lo; if (!up && !dn) continue;
+        const side = up ? 1 : -1; if ((dir === 'long' && side < 0) || (dir === 'short' && side > 0)) break;
+        const entry = B[i + 1].o, stop = stopMode === 'mid' ? mid : side > 0 ? r.lo : r.hi, risk = (entry - stop) * side;
+        if (!(risk > 0)) break;   // gapped through the stop before the fill: no trade
+        const tgt = target > 0 ? entry + side * target * risk : null;
+        let exit = B[B.length - 1].c, why = 'close', j = i + 1, mfe = 0;
+        for (; j < B.length; j++) {
+          const b = B[j], adverse = side > 0 ? b.l : b.h, fav = side > 0 ? b.h : b.l;
+          if ((adverse - stop) * side <= 0) { exit = (b.o - stop) * side > 0 ? stop : b.o; why = 'stop'; break; }   // a gap through the stop fills at the open
+          mfe = Math.max(mfe, (fav - entry) * side / risk);
+          if (tgt != null && (fav - tgt) * side >= 0) { exit = (b.o - tgt) * side > 0 ? b.o : tgt; why = 'target'; break; }
+        }
+        const gross = (exit - entry) * side, costPx = cost * (entry + exit), R = (gross - costPx) / risk;
+        out.push({ day: s.day, side, entry, stop, exit, why, risk, riskPct: risk / entry, R, ret: (gross - costPx) / entry, mfe, tIn: B[i + 1].t, tOut: B[Math.min(j, B.length - 1)].t, orHi: r.hi, orLo: r.lo });
+        break;
+      }
+    }
+    return out;
+  }
+  function summarizeR(trades) {
+    const R = trades.map(t => t.R), n = R.length; if (!n) return { n: 0 };
+    const w = R.filter(x => x > 0), l = R.filter(x => x <= 0), sw = w.reduce((a, x) => a + x, 0), sl = -l.reduce((a, x) => a + x, 0);
+    const m = mean(R), s = std(R), eq = []; let c = 0, pk = 0, dd = 0; for (const x of R) { c += x; pk = Math.max(pk, c); dd = Math.min(dd, c - pk); eq.push(c); }
+    return { n, win: w.length / n, avgR: m, t: n > 1 && s > 0 ? m / (s / Math.sqrt(n)) : NaN, pf: sl > 0 ? sw / sl : (sw > 0 ? Infinity : NaN), avgWin: w.length ? sw / w.length : NaN, avgLoss: l.length ? -sl / l.length : NaN, totalR: c, maxDDR: dd, equity: eq, longs: trades.filter(t => t.side > 0).length };
+  }
+
+  // what happened after the opening range, whether or not anyone traded it
+  function orbProfile(sess, minutes, bm) {
+    let n = 0, upFirst = 0, dnFirst = 0, none = 0, both = 0, followUp = 0, followDn = 0; const ext = [];
+    for (const s of sess) {
+      const r = openingRange(s, minutes, bm); if (!r || r.hi <= r.lo) continue; n++;
+      const rest = s.bars.slice(r.end + 1); let first = 0, hiBroke = false, loBroke = false;
+      for (const b of rest) { const u = b.h > r.hi, d = b.l < r.lo; if (!first && (u || d)) first = u && d ? (b.c >= b.o ? 1 : -1) : u ? 1 : -1; hiBroke = hiBroke || u; loBroke = loBroke || d; }
+      if (!first) { none++; continue; }
+      if (hiBroke && loBroke) both++;
+      if (first > 0) { upFirst++; if (s.c > r.hi) followUp++; } else { dnFirst++; if (s.c < r.lo) followDn++; }
+      const w = r.hi - r.lo; ext.push(first > 0 ? (Math.max(...rest.map(b => b.h)) - r.hi) / w : (r.lo - Math.min(...rest.map(b => b.l))) / w);
+    }
+    return { n, upFirst, dnFirst, none, both, followUp: upFirst ? followUp / upFirst : NaN, followDn: dnFirst ? followDn / dnFirst : NaN, medExt: median(ext) };
+  }
+
+  // ------------------------------------------------------------- opening gaps and whether they filled the same session
+  const GAP_BUCKETS = [[0, 0.0025, 'under 0.25%'], [0.0025, 0.0075, '0.25–0.75%'], [0.0075, 0.015, '0.75–1.5%'], [0.015, Infinity, 'over 1.5%']];
+  function gaps(sess, bm) {
+    const rows = [];
+    for (let k = 1; k < sess.length; k++) {
+      const p = sess[k - 1].c, s = sess[k], g = s.o / p - 1; if (!isNum(g)) continue;
+      let filled = false, mins = null;
+      for (let i = 0; i < s.bars.length; i++) { const b = s.bars[i]; if (g > 0 ? b.l <= p : b.h >= p) { filled = true; mins = i * bm; break; } }
+      rows.push({ day: s.day, gap: g, filled, mins, dayRet: s.c / s.o - 1 });
+    }
+    const buckets = GAP_BUCKETS.map(([lo, hi, label]) => {
+      const r = rows.filter(x => Math.abs(x.gap) >= lo && Math.abs(x.gap) < hi), f = r.filter(x => x.filled);
+      const cont = r.filter(x => Math.sign(x.dayRet) === Math.sign(x.gap) && x.gap !== 0);
+      return { lo, hi, label, n: r.length, fill: r.length ? f.length / r.length : NaN, medMins: median(f.map(x => x.mins)), cont: r.length ? cont.length / r.length : NaN, up: r.filter(x => x.gap > 0).length };
+    });
+    return { rows, buckets };
+  }
+
+  // ------------------------------------------------------------- relative volume against the same time of day
+  // Cumulative volume from the open to minute m of today ÷ the average of the past sessions' cumulative volume to minute m.
+  function rvol(sess, live, bm) {
+    const hist = sess.filter(s => s !== live && s.v > 0); if (!live || !hist.length || !(live.v > 0)) return null;
+    const cum = s => { let c = 0; return s.bars.map(b => (c += b.v || 0)); };
+    const H = hist.map(cum), L = cum(live), curve = [];
+    for (let i = 0; i < L.length; i++) { const ref = H.filter(h => h.length > i).map(h => h[i]); if (ref.length >= 3) curve.push({ m: i * bm, today: L[i], avg: mean(ref), rv: L[i] / mean(ref) }); }
+    const fullAvg = mean(H.map(h => h[h.length - 1]));
+    return { curve, now: curve.length ? curve[curve.length - 1].rv : NaN, fullAvg, projected: curve.length ? curve[curve.length - 1].rv * fullAvg : NaN };
+  }
+
+  // ------------------------------------------------------------- time-of-day returns
+  function timeOfDay(sess, bucketMin, bm) {
+    const map = new Map();
+    for (const s of sess) {
+      const B = s.bars; let prevC = B[0].o;
+      for (let i = 0; i < B.length; i++) {
+        const k = Math.floor(i * bm / bucketMin), r = Math.log(B[i].c / prevC); prevC = B[i].c;
+        if (!map.has(k)) map.set(k, new Map());
+        const d = map.get(k); d.set(s.day, (d.get(s.day) || 0) + r);
+      }
+    }
+    return [...map.entries()].sort((a, b) => a[0] - b[0]).map(([k, d]) => {
+      const r = [...d.values()], m = mean(r), sd = std(r);
+      return { k, from: k * bucketMin, n: r.length, mean: m, hit: r.filter(x => x > 0).length / r.length, t: r.length > 1 && sd > 0 ? m / (sd / Math.sqrt(r.length)) : NaN, vol: sd };
+    }).filter(x => x.n >= 5);
+  }
+
+  // ------------------------------------------------------------- levels and the morning read
+  function isLive(s, now, bm) { return !!s && now - s.t1 < Math.max(30, 3 * bm) * 60e3; }
+  function analyse(bars, o = {}) {
+    const bm = barMinutes(bars), sess = sessions(bars, o), now = o.now || Date.now();
+    if (sess.length < 6) throw new Error(`Only ${sess.length} intraday sessions; at least 6 are needed.`);
+    const last = sess[sess.length - 1], live = isLive(last, now, bm) ? last : null, done = live ? sess.slice(0, -1) : sess;
+    const today = last, prev = sess[sess.length - 2], minutes = o.minutes || 30;
+    const vw = vwap(today.bars), k = today.bars.length - 1, px = today.bars[k].c, or = openingRange(today, minutes, bm);
+    const ranges = done.slice(-20).map(s => (s.h - s.l) / s.o), adr = mean(ranges), used = (today.h - today.l) / today.o / adr;
+    const trades = orbTrades(done, { ...o, minutes, bm }), sum = summarizeR(trades), prof = orbProfile(done, minutes, bm);
+    const half = Math.floor(trades.length / 2), early = summarizeR(trades.slice(0, half)), late = summarizeR(trades.slice(half));
+    const gp = gaps(sess, bm), tod = timeOfDay(done, o.bucketMin || 30, bm), rv = rvol(sess, live, bm);
+    const g = today.o / prev.c - 1, sdNow = vw.sd[k], z = sdNow > 0 ? (px - vw.vwap[k]) / sdNow : NaN;
+    const levels = [
+      ['Prior high', prev.h], ['Prior close', prev.c], ['Prior low', prev.l], ['Session open', today.o], ['Session high', today.h], ['Session low', today.l],
+      ...(or ? [[`Opening range high (${minutes}m)`, or.hi], [`Opening range low (${minutes}m)`, or.lo]] : []),
+      [vw.weighted ? 'VWAP' : 'TWAP (no volume in feed)', vw.vwap[k]], ['VWAP +1σ', vw.vwap[k] + sdNow], ['VWAP −1σ', vw.vwap[k] - sdNow], ['VWAP +2σ', vw.vwap[k] + 2 * sdNow], ['VWAP −2σ', vw.vwap[k] - 2 * sdNow],
+    ].filter(x => isNum(x[1])).map(([name, v]) => ({ name, v, dist: v / px - 1 })).sort((a, b) => b.v - a.v);
+    const read = playbook({ sum, early, late, prof, g, gp, rv, used, z, px, vw: vw.vwap[k], live, or, today, weighted: vw.weighted });
+    return { bm, sess, done, live, today, prev, px, vw, or, adr, used, gap: g, z, levels, trades, sum, early, late, prof, gp, tod, rv, read, minutes };
+  }
+
+  // plain-language read, each line tied to a number above
+  function playbook(x) {
+    const out = [], P = v => (v * 100).toFixed(0) + '%', add = (tone, t) => out.push({ tone, t });
+    const { sum, early, late, prof } = x;
+    if (sum.n >= 8) {
+      const sig = isNum(sum.t) && Math.abs(sum.t) >= 2, same = isNum(early.avgR) && isNum(late.avgR) && Math.sign(early.avgR) === Math.sign(late.avgR);
+      if (sum.avgR > 0 && sig && same) add(1, `Opening-range breakouts have paid here: ${sum.n} trades, ${sum.avgR >= 0 ? '+' : ''}${sum.avgR.toFixed(2)}R each on average (t ${sum.t.toFixed(1)}), positive in both halves of the sample. Favour trading WITH the first break.`);
+      else if (sum.avgR < 0 && sig && same) add(-1, `Opening-range breakouts have failed here: ${sum.avgR.toFixed(2)}R per trade over ${sum.n} trades, negative in both halves. Breaks have tended to reverse; chasing them has lost money.`);
+      else add(0, `Opening-range breakouts show no reliable edge (${sum.n} trades, ${sum.avgR >= 0 ? '+' : ''}${sum.avgR.toFixed(2)}R, t ${isNum(sum.t) ? sum.t.toFixed(1) : '—'}${same ? '' : ', and the two halves disagree'}). Treat a break as information, not a signal.`);
+    } else add(0, `Only ${sum.n || 0} opening-range trades in the sample: too few to judge.`);
+    if (prof.n >= 8 && prof.both / prof.n > 0.5) add(-1, `On ${P(prof.both / prof.n)} of sessions price broke BOTH sides of the opening range: a choppy name for breakout traders.`);
+    const b = x.gp.buckets.find(k => Math.abs(x.gap) >= k.lo && Math.abs(x.gap) < k.hi);
+    if (Math.abs(x.gap) >= 0.0025 && b && b.n >= 4) add(0, `Today opened with a ${x.gap > 0 ? 'gap up' : 'gap down'} of ${(Math.abs(x.gap) * 100).toFixed(2)}%. Gaps of ${b.label} filled the same day ${P(b.fill)} of the time (${b.n} cases)${isNum(b.medMins) ? `, typically within ${Math.round(b.medMins)} minutes` : ''}.`);
+    if (x.rv && isNum(x.rv.now)) { const r = x.rv.now; if (r >= 1.5) add(1, `Relative volume ${r.toFixed(1)}× the usual for this time of day: the name is "in play", so moves are more likely to carry.`); else if (r <= 0.7) add(-1, `Relative volume only ${r.toFixed(1)}× normal: thin participation, breakouts are less trustworthy.`); }
+    if (isNum(x.used)) { if (x.used >= 1) add(-1, `Today's range already ${P(x.used)} of the 20-session average: the usual move is spent, new extremes are harder to extend.`); else if (x.live && x.used < 0.5) add(0, `Only ${P(x.used)} of the average daily range used so far: room to move.`); }
+    if (isNum(x.z)) { if (x.z >= 2) add(-1, `Price is ${x.z.toFixed(1)}σ above ${x.weighted ? 'VWAP' : 'TWAP'}: stretched, a reversion toward it is the base case for faders.`); else if (x.z <= -2) add(1, `Price is ${(-x.z).toFixed(1)}σ below ${x.weighted ? 'VWAP' : 'TWAP'}: stretched to the downside.`); else add(0, `Price is ${x.px >= x.vw ? 'above' : 'below'} ${x.weighted ? 'VWAP' : 'TWAP'} (${x.z >= 0 ? '+' : ''}${x.z.toFixed(1)}σ): ${x.px >= x.vw ? 'buyers' : 'sellers'} control the session average.`); }
+    if (!x.live) add(0, 'The market is closed (or the feed is delayed): levels are for the next session, measured from the last one.');
+    return out;
+  }
+
+  // position size for a day trade: whole units whose loss at the stop equals the risk budget, capped by buying power
+  function size(account, riskPct, entry, stop, maxPosPct = 100) {
+    const per = Math.abs(entry - stop); if (!(per > 0) || !(entry > 0)) return null;
+    const byRisk = Math.floor(account * riskPct / 100 / per), byCap = Math.floor(account * maxPosPct / 100 / entry), q = Math.max(0, Math.min(byRisk, byCap));
+    return { qty: q, notional: q * entry, risk: q * per, capped: byCap < byRisk };
+  }
+
+  return { barMinutes, sessions, vwap, openingRange, orbTrades, summarizeR, orbProfile, gaps, rvol, timeOfDay, analyse, playbook, size, isLive };
+})();
+if (typeof module !== 'undefined' && module.exports) module.exports = DAYE;
 
 /* ============================================================================
    Agula Terminal — NEWS engine: headline sentiment and geopolitical scenario "heat".
@@ -9993,7 +10423,30 @@ const NEWSE = (() => {
     return `${name}: ${h.n} headline${h.n > 1 ? 's' : ''}, tone ${tone} (${h.up} escalating, ${h.down} calming).`;
   }
 
-  return { scoreText, sentiment, scenarioHeat, heatSeries, jumps, emerging, storyShock, tilt, narrative, SCEN_IDS: Object.keys(SCEN), tsOf, POS, NEG };
+  // ------------------------------------------------------------- the same story from several outlets
+  // Google News titles end in " - Outlet"; strip that, keep the meaningful words, and group headlines whose word sets overlap
+  // by at least `min` (Jaccard). Returns groups, largest first: [{ key, items: [...], sites: n, first, last }].
+  const words = t => new Set(tok(String(t || '').replace(/\s[-–|]\s[^-–|]{2,40}$/, '')).filter(x => x.length > 2 && !STOP.has(x)));
+  function cluster(items, min = 0.5) {
+    const G = [];
+    for (const it of items) {
+      const w = words(it.title); if (!w.size) continue;
+      let best = null, bj = 0;
+      for (const g of G) { let inter = 0; for (const x of w) if (g.w.has(x)) inter++; const j = inter / (w.size + g.w.size - inter); if (j > bj) { bj = j; best = g; } }
+      if (best && bj >= min) { best.items.push(it); } else G.push({ w, items: [it] });
+    }
+    return G.map(g => {
+      const ts = g.items.map(tsOf).filter(isNum);
+      return { key: [...g.w].slice(0, 6).join(' '), items: g.items, sites: new Set(g.items.map(x => x.site || '')).size, first: ts.length ? Math.min(...ts) : NaN, last: ts.length ? Math.max(...ts) : NaN };
+    }).sort((a, b) => b.items.length - a.items.length);
+  }
+  // most frequent meaningful words in a set of headlines (what the theme is about right now)
+  function keywords(items, k = 8) {
+    const f = new Map(); for (const it of items) for (const x of words(it.title)) f.set(x, (f.get(x) || 0) + 1);
+    return [...f.entries()].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]).slice(0, k).map(([w, n]) => ({ w, n }));
+  }
+
+  return { scoreText, sentiment, cluster, keywords, scenarioHeat, heatSeries, jumps, emerging, storyShock, tilt, narrative, SCEN_IDS: Object.keys(SCEN), tsOf, POS, NEG };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = NEWSE;
@@ -10016,7 +10469,7 @@ const APP = (() => {
   const ALIAS = { GP: 'CHART', G: 'CHART', GIP: 'CHART', CN: 'DES', Q: 'DES', QUOTE: 'DES', VAL: 'DCF', VALUE: 'DCF', OPTIONS: 'OPT', OMON: 'OPT', RISK: 'PORT', PRT: 'PORT', YC: 'CURVE', FI: 'CURVE', GC: 'CURVE',
     FXC: 'FX', WCRS: 'FX', SCREEN: 'SCRN', EQS: 'SCRN', CAL: 'ECO', CALENDAR: 'ECO', MACRO: 'ECO', ECOW: 'ECO', MARKET: 'MON', TOP: 'NEWS', N: 'NEWS', HEADLINES: 'NEWS', WIRE: 'NEWS', SETTINGS: 'SET', '?': 'HELP',
     LAUNCHPAD: 'LP', BLP: 'LP', HEAT: 'IMAP', HEATMAP: 'IMAP', MOVERS: 'MOST', ACTIVE: 'MOST', ERN: 'EVTS', EARNINGS: 'EVTS', EA: 'EVTS', COMM: 'GLCO', COMMODITIES: 'GLCO', BTMM: 'CURVE',
-    CRYPTOS: 'CRYP', COINS: 'CRYP', COR: 'CORR', CORRELATION: 'CORR', MAP: 'GEO', GEOPOLITICS: 'GEO', GPR: 'GEO', ALERTS: 'ALRT', ALRTS: 'ALRT', BOND: 'YAS', BONDS: 'YAS', YA: 'YAS', DUR: 'YAS', DURATION: 'YAS', BOND_CALC: 'YAS', TRADE: 'DESK', BOT: 'DESK', BOTS: 'DESK', PAPER: 'DESK', EMSX: 'DESK', AGENT: 'DESK', AGENTS: 'DESK', BT: 'LAB', BACKTEST: 'LAB', STRAT: 'LAB', STRATEGY: 'LAB', STRATEGIES: 'LAB', OSA: 'DRV', OV: 'DRV', OPTSTRAT: 'DRV', STRATEGIES_OPT: 'DRV', DERIV: 'DRV', DERIVATIVES: 'DRV', FUTURES: 'FUT', CT: 'FUT', TERM: 'FUT', BASIS: 'FUT', PERP: 'FUT', PERPS: 'FUT', FUNDING: 'FUT', COT: 'FUT', CFTC: 'FUT', SEAS: 'FUT', SEASONALITY: 'FUT', CARRY: 'FUT', BETA: 'RISK', VAR: 'RISK', HRA: 'RISK', DRAWDOWN: 'RISK', CRYPTOA: 'CRX', ONCHAIN: 'CRX', HALVING: 'CRX', WORLD: 'WEI', INDICES: 'WEI', COMMITTEE: 'DESK', VERDICT: 'DESK', TRADEDESK: 'DESK',
+    CRYPTOS: 'CRYP', COINS: 'CRYP', COR: 'CORR', CORRELATION: 'CORR', MAP: 'GEO', GEOPOLITICS: 'GEO', GPR: 'GEO', ALERTS: 'ALRT', ALRTS: 'ALRT', BOND: 'YAS', BONDS: 'YAS', YA: 'YAS', DUR: 'YAS', DURATION: 'YAS', BOND_CALC: 'YAS', TRADE: 'DESK', BOT: 'DESK', BOTS: 'DESK', PAPER: 'DESK', EMSX: 'DESK', AGENT: 'DESK', AGENTS: 'DESK', BT: 'LAB', BACKTEST: 'LAB', STRAT: 'LAB', STRATEGY: 'LAB', STRATEGIES: 'LAB', OSA: 'DRV', OV: 'DRV', OPTSTRAT: 'DRV', STRATEGIES_OPT: 'DRV', DERIV: 'DRV', DERIVATIVES: 'DRV', FUTURES: 'FUT', CT: 'FUT', TERM: 'FUT', BASIS: 'FUT', PERP: 'FUT', PERPS: 'FUT', FUNDING: 'FUT', COT: 'FUT', CFTC: 'FUT', SEAS: 'FUT', SEASONALITY: 'FUT', CARRY: 'FUT', BETA: 'RISK', VAR: 'RISK', HRA: 'RISK', DRAWDOWN: 'RISK', CRYPTOA: 'CRX', ONCHAIN: 'CRX', HALVING: 'CRX', WORLD: 'WEI', INDICES: 'WEI', COMMITTEE: 'DESK', TA: 'CHART', TECH: 'CHART', TECHNICAL: 'CHART', TECHNICALS: 'CHART', PIVOT: 'CHART', PIVOTS: 'CHART', FIB: 'CHART', ICHIMOKU: 'CHART', PATTERNS: 'CHART', DAYTRADE: 'DAY', INTRADAY: 'DAY', ORB: 'DAY', VWAP: 'DAY', RVOL: 'DAY', GAPS: 'DAY', VERDICT: 'DESK', TRADEDESK: 'DESK',
     FIN: 'FA', FS: 'FA', FINANCIALS: 'FA', STATEMENTS: 'FA', RATIOS: 'RATIO', FSA: 'RATIO', ALTMAN: 'RATIO', PIOTROSKI: 'RATIO', DUPONT: 'RATIO', HOLDERS: 'HDS', OWNERS: 'HDS', OWNERSHIP: 'HDS', INSIDERS: 'HDS', DIVIDENDS: 'DVD', DIVS: 'DVD', SPLITS: 'DVD',
     SIM: 'GSIM', SCENARIO: 'GSIM', SCENARIOS: 'GSIM', SIMULATOR: 'GSIM', WHATIF: 'GSIM', WARGAME: 'GSIM', HISTORY: 'HIST', EVENTS: 'HIST', TIMELINE: 'HIST', COUNTRY: 'CTRY', COUNTRIES: 'CTRY', WB: 'CTRY', DIRECTORY: 'MENU', FUNCTIONS: 'MENU', CALCULATOR: 'CALC', CALCULATORS: 'CALC', TVM: 'CALC', LOANCALC: 'CALC' };
   // Bloomberg's yellow market-sector keys -> the monitor for that market
@@ -10024,7 +10477,7 @@ const APP = (() => {
     ['CRNCY', 'FX', 'Currencies'], ['CRYPTO', 'CRYP', 'Crypto monitor']];
   // numbered "related functions" menu under every screen title (press 1-9)
   const RELATED = {
-    DES: ['CHART', 'DESK', 'FA', 'RATIO', 'RISK', 'DRV', 'DCF', 'NEWS', 'HDS'], DESK: ['CHART', 'RISK', 'DRV', 'LAB', 'NEWS', 'GSIM', 'FA', 'ALRT'], DRV: ['OPT', 'RISK', 'DESK', 'FUT', 'CHART'], FUT: ['DRV', 'CRX', 'GLCO', 'CURVE', 'RISK'], RISK: ['CHART', 'CORR', 'PORT', 'DESK', 'LAB', 'CRX'], LAB: ['DESK', 'CHART', 'RISK', 'DRV'], CRX: ['FUT', 'RISK', 'CRYP', 'DESK', 'CHART'], CHART: ['DES', 'DESK', 'RISK', 'LAB', 'DRV', 'CORR', 'ALRT', 'NEWS'], MON: ['WEI', 'IMAP', 'MOST', 'GLCO', 'CRYP', 'GEO', 'ECO', 'EVTS'],
+    DES: ['CHART', 'DESK', 'FA', 'RATIO', 'RISK', 'DRV', 'DCF', 'NEWS', 'HDS'], DESK: ['CHART', 'RISK', 'DRV', 'LAB', 'NEWS', 'GSIM', 'FA', 'ALRT'], DRV: ['OPT', 'RISK', 'DESK', 'FUT', 'CHART'], FUT: ['DRV', 'CRX', 'GLCO', 'CURVE', 'RISK'], RISK: ['CHART', 'CORR', 'PORT', 'DESK', 'LAB', 'CRX'], LAB: ['DESK', 'CHART', 'RISK', 'DRV', 'DAY'], DAY: ['CHART', 'DESK', 'LAB', 'NEWS', 'ALRT', 'RISK'], CRX: ['FUT', 'RISK', 'CRYP', 'DESK', 'CHART'], CHART: ['DES', 'DAY', 'LAB', 'DESK', 'RISK', 'DRV', 'CORR', 'ALRT', 'NEWS'], MON: ['WEI', 'IMAP', 'MOST', 'GLCO', 'CRYP', 'GEO', 'ECO', 'EVTS'],
     WEI: ['MON', 'IMAP', 'GEO', 'FX', 'CURVE', 'GLCO'], GLCO: ['WEI', 'GEO', 'FX', 'CURVE'], CRYP: ['CRX', 'FUT', 'WEI', 'CORR', 'DES'], IMAP: ['MOST', 'SCRN', 'WEI', 'EVTS', 'CORR'], MOST: ['IMAP', 'SCRN', 'EVTS', 'DES'],
     EVTS: ['ECO', 'MOST', 'DES', 'NEWS'], GEO: ['GSIM', 'HIST', 'CTRY', 'NEWS', 'GLCO', 'WEI', 'FX', 'ALRT'], FA: ['RATIO', 'HDS', 'DVD', 'DCF', 'DES', 'EVTS', 'NEWS', 'CHART'], RATIO: ['FA', 'DCF', 'HDS', 'DVD', 'DES', 'SCRN', 'CORR'], HDS: ['DES', 'FA', 'DVD', 'NEWS'], DVD: ['FA', 'RATIO', 'HDS', 'DES'],
     GSIM: ['HIST', 'GEO', 'CTRY', 'GLCO', 'PORT', 'FX', 'NEWS'], HIST: ['GSIM', 'GEO', 'CTRY', 'NEWS', 'WEI', 'GLCO'], CTRY: ['GSIM', 'GEO', 'FX', 'WEI', 'ECO', 'HIST'], MENU: ['HELP', 'CALC', 'SET'], CALC: ['YAS', 'PORT', 'DCF'], ALRT: ['DESK', 'MON', 'LP'], CORR: ['PORT', 'CHART', 'IMAP'],
@@ -10376,7 +10829,7 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
       const rows = [
         ['MON', 'Market monitor: world indices, Treasury yields, FX, commodities, crypto, S&P heatmap, sectors, breadth, regime'],
         ['DES', 'Security overview: quote, statistics, analyst targets, profile, financials, order book (crypto), news'],
-        ['CHART', 'Candlestick chart: 1m to weekly, 8 overlays, 5 indicators, compare, levels, return statistics'],
+        ['CHART', 'Technical analysis (also TA): candles 1m to weekly, 14 overlays incl. Ichimoku, SuperTrend, SAR, pivots, support/resistance, Fibonacci; 10 lower-pane indicators; a 23-indicator buy/neutral/sell summary; multi-timeframe trend; candlestick patterns; compare; return statistics'],
         ['DCF', 'DCF from annual filings with Damodaran\'s cost of capital (industry beta, implied ERP, synthetic rating), drivers from history, scenarios, Monte Carlo, Excel model with charts'],
         ['OPT', 'Real option chains: Greeks, implied-volatility smile and surface, strategy builder, pricer'],
         ['PORT', 'Portfolio: P&L, VaR/CVaR three ways, correlation, efficient frontier, risk parity, stress tests'],
@@ -10400,6 +10853,7 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
         ['FUT', 'Futures and perpetuals: term structure now vs 1 week and 1 month ago, calendar spreads with z-scores, roll and convenience yield; carry + trend scan of 18 markets with risk-balanced sizing; month-of-year seasonality; CFTC Commitments of Traders positioning; cost-of-carry fair value, minimum-variance hedge, contract specs and leverage, crypto funding and basis'],
         ['RISK', 'Risk and beta: return scatter with regression (plain, robust, Dimson), rolling beta, VaR/CVaR three ways, drawdowns, capture ratios, tail shape, volatility cone, position risk'],
         ['LAB', 'Strategy lab: scoreboard of rule-based strategies in-sample vs out-of-sample, parameter map, walk-forward, bootstrap confidence ranges, regimes, ensemble, multiple-testing haircut'],
+        ['DAY', 'Day trading playbook: session VWAP with σ bands, opening range and prior-day levels, opening-range breakout backtest in R (next-bar fills, intrabar stops, costs), gap-fill odds by size, relative volume vs the same time of day, time-of-day returns, position sizer'],
         ['CRX', 'Crypto analytics: Mayer multiple, drawdown from the high, halving phase, 365-day volatility cone, correlation with stocks, gold, the dollar and other coins'],
         ['FA', 'Financial statements: income statement, balance sheet and cash flow, annual / quarterly / trailing 12 months, common-size and growth views, any line charted, CSV export'],
         ['RATIO', 'Ratio analysis: margins, returns, liquidity, leverage, efficiency, cash quality, valuation, DuPont, Altman Z-score, Piotroski F-score, side-by-side comparison'],
@@ -10624,11 +11078,14 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
   });
 
   // ======================================================================== CHART
-  const OVL = [['sma20', 'SMA 20'], ['sma50', 'SMA 50'], ['sma200', 'SMA 200'], ['ema21', 'EMA 21'], ['bb', 'Bollinger'], ['kc', 'Keltner'], ['dc', 'Donchian'], ['vwap', 'VWAP 20']];
+  const OVL = [['sma20', 'SMA 20'], ['sma50', 'SMA 50'], ['sma200', 'SMA 200'], ['ema21', 'EMA 21'], ['bb', 'Bollinger'], ['kc', 'Keltner'], ['dc', 'Donchian'], ['vwap', 'VWAP 20'], ['ichi', 'Ichimoku'], ['st', 'SuperTrend'], ['sar', 'Parabolic SAR'], ['piv', 'Pivots'], ['sr', 'Support / resistance'], ['fib', 'Fibonacci']];
+  const SUBS = [['none', 'No lower pane'], ['rsi', 'RSI 14'], ['macd', 'MACD 12/26/9'], ['stoch', 'Stochastic 14/3'], ['adx', 'ADX 14 · +DI −DI'], ['cci', 'CCI 20'], ['willr', 'Williams %R 14'], ['mfi', 'Money flow 14'], ['roc', 'Momentum (ROC 12)'], ['atr', 'ATR 14'], ['obv', 'On-balance volume']];
+  // the rest of the terminal's technical toolkit, one click away from the chart
+  const TA_LINKS = [['DAY', 'Intraday playbook', 'VWAP bands, opening range, gaps, relative volume'], ['LAB', 'Test a rule', 'Backtest 11 rules out of sample, walk-forward'], ['DESK', 'Committee', 'Technical analyst + six others, sized plan'], ['RISK', 'Risk and beta', 'VaR, drawdowns, volatility cone'], ['CORR', 'Correlation', 'Matrix, clustering, rolling correlation'], ['MOST', 'Scanner', 'Movers, unusual volume, 52-week highs and lows'], ['IMAP', 'Sector heatmap', 'Relative strength by sector, 1D to 1Y'], ['ALRT', 'Alerts', 'Price and move alerts on your levels']];
   const chartState = Object.assign({ tf: '1D', type: 'candle', log: false, ovl: ['sma50', 'sma200'], sub: 'rsi', levels: {}, compare: [] }, U.store.get('chart', {}));
   const saveChart = () => U.store.set('chart', { ...chartState, compare: [] });
   APP.register('CHART', {
-    title: 'Price Chart',
+    title: 'Technical analysis · chart, indicators, signal summary, levels, patterns, timeframes',
     render(root, { sym }) {
       const cs = chartState;
       root.innerHTML = `<div class="toolbar">
@@ -10636,14 +11093,18 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
           <div class="seg" id="cType">${[['candle', 'Candles'], ['line', 'Line'], ['area', 'Area']].map(([v, l]) => `<button data-v="${v}" class="${cs.type === v ? 'on' : ''}">${l}</button>`).join('')}</div>
           <label class="chk"><input type="checkbox" id="cLog" ${cs.log ? 'checked' : ''}> Log</label>
           <div class="chks" id="cOvl">${OVL.map(([k, l]) => `<label class="chk"><input type="checkbox" value="${k}" ${cs.ovl.includes(k) ? 'checked' : ''}> ${l}</label>`).join('')}</div>
-          <select id="cSub">${[['none', 'No lower pane'], ['rsi', 'RSI 14'], ['macd', 'MACD 12/26/9'], ['stoch', 'Stochastic 14/3'], ['atr', 'ATR 14'], ['obv', 'On-balance volume']].map(([v, l]) => `<option value="${v}" ${cs.sub === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+          <select id="cSub">${SUBS.map(([v, l]) => `<option value="${v}" ${cs.sub === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
           <input id="cCmp" class="txt" placeholder="Compare: MSFT ^GSPC" value="${esc(cs.compare.join(' '))}">
           <button class="btn ghost" id="cLvlClr" title="Remove drawn levels">Clear levels</button>
         </div>
         <div class="grid chartgrid">
           ${panel(`<span id="cTitle">${esc(sym)} · ${esc(HUB.meta(sym).name)}</span>`, '<div class="cv xl"><canvas id="cMain"></canvas></div><div class="hint">Wheel: zoom · drag: pan · double-click: reset · Alt+click: draw level. Intraday bars: last 5 days (1m), 1 month (5m), 6 months (1H).</div>', { cls: 'span2' })}
-          <div class="stack">${panel('Statistics', '<div id="cStats" class="kvgrid c2"></div>')}${panel('Signal summary', '<div id="cSig"></div>')}${panel('Return distribution', '<div class="cv sm"><canvas id="cHist"></canvas></div>')}</div>
-        </div>`;
+          <div class="stack">${panel('Technical summary', '<div id="cSig"></div>')}${panel('Statistics', '<div id="cStats" class="kvgrid c2"></div>')}</div>
+        </div>
+        <div class="grid g2"><div class="stack">${panel('Multi-timeframe trend', '<div id="cMtf"><div class="muted small">Loading hourly, daily and weekly bars…</div></div>')}${panel('Return distribution', '<div class="cv sm"><canvas id="cHist"></canvas></div>')}</div>${panel('Candlestick patterns · last 10 bars', '<div id="cPat"></div>')}</div>
+        <div class="grid g2">${panel('Key levels', '<div id="cLv"></div>')}${panel('Indicator readings', '<div id="cRows"></div>')}</div>
+        ${panel('More technical analysis', `<div class="ta-links">${TA_LINKS.filter(([c]) => APP.SCREENS[c]).map(([c, n, d]) => `<button class="ta-link" data-go="${c}"><b>${c}</b><span>${n}</span><em>${d}</em></button>`).join('')}</div>`)}`;
+      root.querySelector('.ta-links').addEventListener('click', e => { const b = e.target.closest('[data-go]'); if (b) APP.open(b.dataset.go); });
       const seg = (id, key) => $(id).addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; cs[key] = b.dataset.v; $$(id + ' button').forEach(x => x.classList.toggle('on', x === b)); saveChart(); this.load(sym); });
       seg('#cTf', 'tf'); seg('#cType', 'type');
       $('#cLog').addEventListener('change', e => { cs.log = e.target.checked; saveChart(); this.draw(); });
@@ -10683,12 +11144,25 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
       if (cs.ovl.includes('bb')) { const x = Q.bbands(c); bands.push({ up: x.up, lo: x.lo, color: col.accent }); }
       if (cs.ovl.includes('kc')) { const x = Q.keltner(b); bands.push({ up: x.up, lo: x.lo, color: col.series[3] }); }
       if (cs.ovl.includes('dc')) { const x = Q.donchian(b); ov.push({ data: x.up, color: col.muted, dash: [2, 2] }, { data: x.lo, color: col.muted, dash: [2, 2] }); }
+      const flat = (v, from = 0) => b.map((_, i) => i >= from ? v : null);
+      if (cs.ovl.includes('ichi')) { const x = Q.ichimoku(b); ov.push({ data: x.tenkan, color: col.series[1], label: 'Tenkan' }, { data: x.kijun, color: col.series[3], label: 'Kijun' }); bands.push({ up: x.spanA, lo: x.spanB, color: col.series[6] }); }
+      if (cs.ovl.includes('st')) { const x = Q.supertrend(b); ov.push({ data: x.line.map((v, i) => x.dir[i] > 0 ? v : null), color: col.up, label: 'SuperTrend', width: 1.8 }, { data: x.line.map((v, i) => x.dir[i] < 0 ? v : null), color: col.down, width: 1.8 }); }
+      if (cs.ovl.includes('sar')) ov.push({ data: Q.psar(b), color: col.key, label: 'SAR', dots: true });
+      const from = Math.max(0, b.length - 60);
+      if (cs.ovl.includes('piv')) { const pp = Q.priorPeriod(b, cs.tf); if (pp) { const P = Q.pivots(pp).classic; for (const [k, v] of Object.entries(P)) ov.push({ data: flat(v, from), color: k === 'P' ? col.key : k[0] === 'R' ? col.down : col.up, label: k, dash: [6, 4], width: 1 }); } }
+      if (cs.ovl.includes('sr')) Q.srLevels(b).forEach(z => ov.push({ data: flat(z.p, from), color: z.kind === 'resistance' ? col.down : col.up, label: (z.kind === 'resistance' ? 'R ' : 'S ') + z.n + '×', dash: [3, 3], width: 1 + Math.min(z.n, 4) * 0.4 }));
+      if (cs.ovl.includes('fib')) { const fb = Q.fibLevels(b, cs.tf === '1W' ? 156 : 252); fb.levels.forEach(l => ov.push({ data: flat(l.p, Math.max(0, b.length - (cs.tf === '1W' ? 156 : 252))), color: col.series[5], label: (l.f * 100).toFixed(1) + '%', dash: [2, 5], width: 1 })); }
       let sub = null;
       if (cs.sub === 'rsi') sub = { title: 'RSI 14', min: 0, max: 100, guides: [30, 50, 70], series: [{ data: Q.rsi(c), color: col.key }] };
       if (cs.sub === 'macd') { const m = Q.macd(c); sub = { title: 'MACD', series: [{ data: m.hist, type: 'hist' }, { data: m.line, color: col.accent }, { data: m.signal, color: col.key }], guides: [0] }; }
       if (cs.sub === 'stoch') { const s = Q.stoch(b); sub = { title: 'Stoch %K %D', min: 0, max: 100, guides: [20, 80], series: [{ data: s.k, color: col.accent }, { data: s.d, color: col.key }] }; }
       if (cs.sub === 'atr') sub = { title: 'ATR 14', series: [{ data: Q.atr(b), color: col.series[5] }] };
       if (cs.sub === 'obv') sub = { title: 'OBV', series: [{ data: Q.obv(b), color: col.series[2] }] };
+      if (cs.sub === 'adx') { const x = Q.adx(b); sub = { title: 'ADX 14 · +DI −DI', min: 0, max: 80, guides: [20, 40], series: [{ data: x.adx, color: col.key }, { data: x.pdi, color: col.up }, { data: x.ndi, color: col.down }] }; }
+      if (cs.sub === 'cci') sub = { title: 'CCI 20', guides: [-100, 0, 100], series: [{ data: Q.cci(b), color: col.accent }] };
+      if (cs.sub === 'willr') sub = { title: 'Williams %R 14', min: -100, max: 0, guides: [-80, -20], series: [{ data: Q.williamsR(b), color: col.accent }] };
+      if (cs.sub === 'mfi') sub = { title: 'Money flow 14', min: 0, max: 100, guides: [20, 80], series: [{ data: Q.mfi(b), color: col.series[2] }] };
+      if (cs.sub === 'roc') sub = { title: 'ROC 12 (%)', guides: [0], series: [{ data: Q.roc(c, 12), color: col.series[5] }] };
       CK.price(el, { bars: b, key: this.sym + cs.tf + cs.compare.join(','), tf: cs.tf, type: cs.type, log: cs.log, overlays: ov, bands, sub, levels: cs.levels[this.sym] || [], title: this.sym + ' · ' + cs.tf,
         compare: this.cmp && this.cmp.length ? this.cmp : null, initialBars: cs.tf === '1D' ? 260 : cs.tf === '1W' ? 156 : 300,
         onLevel: px => { (cs.levels[this.sym] = cs.levels[this.sym] || []).push(px); saveChart(); APP.toast(`Level drawn at ${U.fmtPx(px)}. Type ALERT ${this.sym} > ${U.fmtPx(px).replace(/,/g, '')} to be notified.`, 'ok'); this.draw(); } });
@@ -10701,20 +11175,41 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
         kv('Volatility (ann.)', U.fmtPct(st.vol, 1, false)) + kv('Sharpe', U.fmt(st.sharpe, 2)) + kv('Sortino', U.fmt(st.sortino, 2)) + kv('Max drawdown', U.fmtPct(st.mdd, 1), 'down') +
         (st.beta != null ? kv('Beta vs S&P 500', U.fmt(st.beta, 2)) + kv('Alpha (ann.)', U.fmtPct(st.alpha, 1), U.cls(st.alpha)) + kv('R²', U.fmt(st.r2, 2)) + kv('Info ratio', U.fmt(st.ir, 2)) : '') +
         kv('Skew', U.fmt(st.skew, 2)) + kv('Excess kurtosis', U.fmt(st.kurt, 2)) + kv('Hist. VaR 95% (1 bar)', U.fmtPct(-st.var95, 2), 'down') + kv('ATR 14', U.fmtPx(U.last(Q.atr(b))));
-      const r = U.last(Q.rsi(c)), m = Q.macd(c), s50 = U.last(Q.sma(c, 50)), s200 = U.last(Q.sma(c, 200)), bb = Q.bbands(c), last = U.last(c), st2 = Q.stoch(b);
-      const sig = [
-        ['Trend (50 vs 200)', s200 == null ? null : s50 > s200 ? 1 : -1, s200 == null ? 'Not enough history' : s50 > s200 ? 'Golden-cross regime' : 'Death-cross regime'],
-        ['Price vs 50 MA', s50 == null ? null : last > s50 ? 1 : -1, U.fmtPct(last / s50 - 1, 1) + ' from the average'],
-        ['RSI 14', r > 70 ? -1 : r < 30 ? 1 : 0, U.fmt(r, 1) + (r > 70 ? ' overbought' : r < 30 ? ' oversold' : ' neutral')],
-        ['MACD', U.last(m.hist) > 0 ? 1 : -1, U.last(m.hist) > 0 ? 'Above signal line' : 'Below signal line'],
-        ['Bollinger', last > U.last(bb.up) ? -1 : last < U.last(bb.lo) ? 1 : 0, '%B ' + U.fmt((last - U.last(bb.lo)) / (U.last(bb.up) - U.last(bb.lo)), 2)],
-        ['Stochastic', U.last(st2.k) > 80 ? -1 : U.last(st2.k) < 20 ? 1 : 0, '%K ' + U.fmt(U.last(st2.k), 0)],
-      ];
-      const score = U.sum(sig.map(x => x[1] || 0));
-      $('#cSig').innerHTML = `<div class="sigscore ${score > 1 ? 'up' : score < -1 ? 'down' : 'flat'}">${score > 2 ? 'Strong buy' : score > 0 ? 'Buy' : score < -2 ? 'Strong sell' : score < 0 ? 'Sell' : 'Neutral'} <small>${score > 0 ? '+' : ''}${score} of ±${sig.length}</small></div>` +
-        sig.map(x => `<div class="sigrow"><span>${x[0]}</span><b class="${x[1] > 0 ? 'up' : x[1] < 0 ? 'down' : 'flat'}">${x[1] > 0 ? '▲' : x[1] < 0 ? '▼' : '■'}</b><em>${x[2]}</em></div>`).join('') + '<p class="note">Rule-based technical readings, not a forecast.</p>';
+      const T = Q.taSummary(b), O = T.overall, gauge = (G, big) => `<div class="ta-g${big ? ' big' : ''}"><div class="ta-gh"><span>${big ? 'Overall' : esc(G.name)}</span><b class="${G.score > 0.1 ? 'up' : G.score < -0.1 ? 'down' : 'flat'}">${G.label}</b></div><div class="ta-bar"><i class="dn" style="width:${G.n ? G.sell / G.n * 100 : 0}%"></i><i class="nu" style="width:${G.n ? G.neutral / G.n * 100 : 0}%"></i><i class="up" style="width:${G.n ? G.buy / G.n * 100 : 0}%"></i></div><div class="ta-ct"><span class="down">Sell ${G.sell}</span><span class="muted">Neutral ${G.neutral}</span><span class="up">Buy ${G.buy}</span></div></div>`;
+      $('#cSig').innerHTML = gauge(O, true) + Object.entries(T.groups).map(([name, G]) => gauge({ ...G, name })).join('') + `<p class="note">${T.rows.filter(x => x[2] != null).length} indicators on ${esc(cs.tf)} bars. Oscillators read the contrarian way (oversold = buy), averages and trend tools the trend-following way. A tally of rules, not a forecast: test any rule in LAB before trusting it.</p>`;
+      $('#cRows').innerHTML = `<div class="tblwrap"><table class="tbl"><thead><tr><th>Group</th><th>Indicator</th><th>Signal</th><th>Reading</th></tr></thead><tbody>${T.rows.map(([g, n, v, t]) => `<tr><td class="muted small">${esc(g)}</td><td class="key">${esc(n)}</td><td class="${v > 0 ? 'up' : v < 0 ? 'down' : 'flat'}">${v == null ? '—' : v > 0 ? '▲ Buy' : v < 0 ? '▼ Sell' : '■ Neutral'}</td><td class="muted">${esc(t)}</td></tr>`).join('')}</tbody></table></div>`;
+      this.levelsPanel(); this.patterns(); this.mtf();
       const rets = U.returns(c).slice(-252).map(x => x * 100);
       CK.hist($('#cHist'), { values: rets, bins: 40, xFmt: v => v.toFixed(1) + '%', vlines: [{ x: -st.var95 * 100, label: 'VaR95', color: CK.colors().down }], colorFn: x => x < 0 ? CK.colors().down + 'aa' : CK.colors().up + 'aa' });
+    },
+    levelsPanel() {
+      const b = this.bars, el = $('#cLv'); if (!el || !b) return;
+      const cs = chartState, px = U.last(b).c, pp = Q.priorPeriod(b, cs.tf), pv = pp ? Q.pivots(pp) : null, sr = Q.srLevels(b), fb = Q.fibLevels(b, cs.tf === '1W' ? 156 : 252);
+      const d = v => `<span class="${U.cls(v / px - 1)}">${U.fmtPct(v / px - 1, 1)}</span>`, row = (k, v) => `<tr><td class="key">${k}</td><td class="r">${U.fmtPx(v)}</td><td class="r">${d(v)}</td></tr>`;
+      const pvT = pv ? `<table class="tbl"><thead><tr><th>Pivots from ${pp.label}</th><th class="r">Classic</th><th class="r">Fibonacci</th><th class="r">Camarilla</th></tr></thead><tbody>${['R3', 'R2', 'R1', 'P', 'S1', 'S2', 'S3'].map(k => `<tr${k === 'P' ? ' class="hl"' : ''}><td class="key">${k}</td>${['classic', 'fibonacci', 'camarilla'].map(m => `<td class="r ${pv[m][k] > px ? 'down' : 'up'}">${U.fmtPx(pv[m][k])}</td>`).join('')}</tr>`).join('')}</tbody></table>` : '<div class="muted small">Not enough bars for pivots.</div>';
+      el.innerHTML = `<div class="tblwrap">${pvT}</div>
+        <h4 class="subh">Support and resistance (swing points grouped)</h4><div class="tblwrap"><table class="tbl"><tbody>${sr.map(z => row(`${z.kind === 'resistance' ? 'Resistance' : 'Support'} · ${z.n} touch${z.n > 1 ? 'es' : ''}`, z.p)).join('') || '<tr><td class="muted">No clear swing levels.</td></tr>'}</tbody></table></div>
+        <h4 class="subh">Fibonacci · ${fb.up ? 'pullback of the rise' : 'bounce of the fall'} ${U.fmtPx(fb.from)} → ${U.fmtPx(fb.to)}</h4><div class="tblwrap"><table class="tbl"><tbody>${fb.levels.map(l => row((l.f * 100).toFixed(1) + '%', l.p)).join('')}</tbody></table></div>
+        <p class="hint">Pivots come from ${pp ? pp.label : 'the prior period'}'s high, low and close. Support and resistance are swing highs and lows within about half an ATR of each other: more touches and more recent touches rank higher. Tick the overlays above to draw them on the chart.</p>`;
+    },
+    patterns() {
+      const el = $('#cPat'), b = this.bars; if (!el || !b) return;
+      const p = Q.candles(b, 10).reverse(), when = t => chartState.tf === '1D' || chartState.tf === '1W' ? U.isoDate(t) : new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      el.innerHTML = p.length ? `<div class="tblwrap"><table class="tbl"><tbody>${p.map(x => `<tr><td class="muted small">${when(x.t)}</td><td class="key ${x.dir > 0 ? 'up' : x.dir < 0 ? 'down' : ''}">${x.dir > 0 ? '▲' : x.dir < 0 ? '▼' : '■'} ${esc(x.name)}</td><td class="muted small">${esc(x.why)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty small">No textbook candle patterns in the last 10 bars.</div>';
+      el.insertAdjacentHTML('beforeend', '<p class="hint">Single candles are weak signals on their own; studies find most add little after costs. Use them for timing at a level (support, resistance, a pivot) rather than as a reason to trade.</p>');
+    },
+    async mtf() {
+      const el = $('#cMtf'), sym = this.sym, my = this._mtfSeq = (this._mtfSeq || 0) + 1; if (!el) return;
+      const tfs = [['1H', 'Hourly'], ['1D', 'Daily'], ['1W', 'Weekly']], res = await Promise.all(tfs.map(([tf]) => HUB.history(sym, tf).catch(() => null)));
+      if (my !== this._mtfSeq || !$('#cMtf')) return;
+      const row = ([tf, name], b) => {
+        if (!b || b.length < 60) return `<tr><td class="key">${name}</td><td colspan="5" class="muted">not enough bars</td></tr>`;
+        const c = b.map(x => x.c), px = U.last(c), s50 = U.last(Q.sma(c, 50)), r = U.last(Q.rsi(c)), mh = U.last(Q.macd(c).hist), sd = U.last(Q.supertrend(b).dir), ax = U.last(Q.adx(b).adx), T = Q.taSummary(b).overall;
+        const arrow = v => v > 0 ? '<b class="up">▲</b>' : v < 0 ? '<b class="down">▼</b>' : '<b class="flat">■</b>';
+        return `<tr><td class="key">${name}</td><td>${arrow(px > s50 ? 1 : -1)} ${U.fmtPct(px / s50 - 1, 1)}</td><td>${arrow(sd)}</td><td>${arrow(mh > 0 ? 1 : -1)}</td><td class="r">${U.fmt(r, 0)}</td><td class="r">${U.fmt(ax, 0)}</td><td class="${T.score > 0.1 ? 'up' : T.score < -0.1 ? 'down' : 'flat'}">${T.label}</td></tr>`;
+      };
+      const dirs = res.map(b => b && b.length >= 60 ? Math.sign(U.last(Q.supertrend(b).dir) || 0) : 0), agree = dirs.every(x => x > 0) ? 'All three timeframes point up: the trend is aligned.' : dirs.every(x => x < 0) ? 'All three timeframes point down: the trend is aligned.' : 'The timeframes disagree: the shorter one is often a pullback inside the longer trend.';
+      el.innerHTML = `<div class="tblwrap"><table class="tbl"><thead><tr><th>Timeframe</th><th>vs 50 MA</th><th>SuperTrend</th><th>MACD</th><th class="r">RSI</th><th class="r">ADX</th><th>Summary</th></tr></thead><tbody>${tfs.map((t, i) => row(t, res[i])).join('')}</tbody></table></div><p class="small" style="margin:8px 0 0">${agree}</p><p class="hint">Trade in the direction of the longer timeframe and time the entry on the shorter one. ADX under 20 means no trend, so trend signals on that timeframe are unreliable.</p>`;
     },
     onTick(syms) {
       if (!syms.includes(this.sym) || !this.bars) return;
@@ -11859,7 +12354,7 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
 'use strict';
 
 (() => {
-  const { panel, $, $$ } = APP;
+  const { panel, kv, $, $$ } = APP;
   const esc = U.esc;
 
   // Names in headlines -> symbols (shown as clickable chips under each headline)
@@ -11884,10 +12379,15 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
     return { q, rate, size: (rate ? Math.abs(q.chg) : Math.abs(q.chgPct)) / typical, txt: rate ? U.fmtBp(q.chg / 100) : U.fmtPct(q.chgPct, 2) };
   };
   const ago = ts => { if (!ts) return ''; const m = Math.round((Date.now() - ts) / 60e3); return m < 1 ? 'now' : m < 60 ? m + 'm ago' : m < 1440 ? Math.round(m / 60) + 'h ago' : Math.round(m / 1440) + 'd ago'; };
+  const NE = typeof NEWSE !== 'undefined' ? NEWSE : null;
+  const tsOf = x => x.ts || (typeof x.date === 'number' ? x.date * 1000 : Date.parse(x.date));
+  const keyOf = x => String(x.title || '').toLowerCase().replace(/\s[-–|]\s[^-–|]{2,40}$/, '').replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 90);
+  const toneOf = x => NE ? NE.scoreText(x.title || '') : { score: 0, hits: 0, words: [] };
+  const WINDOWS = [['6h', '6H', 6], ['24h', '24H', 24], ['3d', '3D', 72], ['all', 'ALL', Infinity]];
   const heatLabel = h => h == null ? '—' : h < 0.6 ? 'calm' : h < 1.2 ? 'normal' : h < 2 ? 'active' : 'hot';
 
   APP.register('NEWS', {
-    title: 'Market News by Theme', global: true,
+    title: 'Market news by theme · filters, story detail, market reaction', global: true,
     themeFor(text) {   // "FED", "mongolia", "energy & commodities" -> theme key
       const t = String(text).toLowerCase().trim(); if (!t) return null;
       const list = this.data ? this.data.themes : KEYS.map(k => ({ key: k, label: k }));
@@ -11899,22 +12399,31 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
       root.innerHTML = `<div class="grid g3 newsgrid">
         <div class="stack">
           ${panel('Themes · how hard each is moving its markets today', '<div id="nThemes"><div class="muted small">Loading headlines…</div></div><div class="hint">Heat compares today\'s moves in each theme\'s markets with a normal day for that asset class: 1.0 is a typical day, 2.0 is twice as big.</div>')}
+          ${panel('Story detail', '<div id="nDet"><div class="muted small">Click <b>Details</b> under any headline: its tone and the words behind it, every outlet carrying the same story, and how the markets it names have moved since it was published.</div></div>', { badge: 'CLICK A HEADLINE' })}
           ${panel('Market reaction', '<div id="nReact"></div>', { badge: 'YAHOO' })}
         </div>
         <div class="stack span2">
-          ${panel('<span id="nTitle">Headlines</span>', '<div class="row"><input class="txt wide" id="nFilter" placeholder="Filter these headlines, e.g. tariff, Powell, Nvidia"></div><div id="nList" class="mt"></div>', { badge: 'GOOGLE NEWS' })}
+          ${panel('<span id="nTitle">Headlines</span>', `<div class="row wrap nfilt"><input class="txt wide" id="nFilter" placeholder="Filter: words, e.g. tariff, Powell, Nvidia"><div class="seg" id="nWin" title="Only headlines this recent">${WINDOWS.map(([v, l]) => `<button data-v="${v}" class="${v === NF.win ? 'on' : ''}">${l}</button>`).join('')}</div><div class="seg" id="nTone" title="Headline tone (keyword-based)"><button data-v="all" class="${NF.tone === 'all' ? 'on' : ''}">ALL</button><button data-v="pos" class="${NF.tone === 'pos' ? 'on' : ''}">▲ POSITIVE</button><button data-v="neg" class="${NF.tone === 'neg' ? 'on' : ''}">▼ NEGATIVE</button></div><label class="chk" title="Headlines naming your watchlist or the current security"><input type="checkbox" id="nMine" ${NF.mine ? 'checked' : ''}> My symbols</label><select id="nSrc" aria-label="Source"><option value="">All sources</option></select><label class="chk" title="Show one line per story, with how many outlets carry it"><input type="checkbox" id="nGroup" ${NF.group ? 'checked' : ''}> Group stories</label></div><div id="nSum" class="mt"></div><div id="nList" class="mt"></div>`, { badge: 'GOOGLE NEWS' })}
           ${panel('Latest across all themes', '<div id="nLatest"></div>')}
           ${panel(`${esc(sym)} · company news`, '<div id="nCo"><div class="muted small">Loading…</div></div>', { badge: 'YAHOO' })}
         </div></div>`;
       $('#nFilter').addEventListener('input', e => { this.filter = e.target.value.trim().toLowerCase(); this.drawList(); });
+      const seg = (id, key) => $(id).addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; NF[key] = b.dataset.v; $$(id + ' button').forEach(x => x.classList.toggle('on', x === b)); U.store.set('newsFilt', NF); this.drawList(); });
+      seg('#nWin', 'win'); seg('#nTone', 'tone');
+      $('#nMine').addEventListener('change', e => { NF.mine = e.target.checked; U.store.set('newsFilt', NF); this.drawList(); });
+      $('#nGroup').addEventListener('change', e => { NF.group = e.target.checked; U.store.set('newsFilt', NF); this.drawList(); });
+      $('#nSrc').addEventListener('change', e => { this.src = e.target.value; this.drawList(); });
       root.addEventListener('click', e => {
-        const t = e.target.closest('[data-theme]'); if (t) { this.theme = t.dataset.theme; this.drawThemes(); this.drawList(); this.drawReaction(); return; }
+        const t = e.target.closest('button.theme[data-theme]'); if (t) { this.theme = t.dataset.theme; this.drawThemes(); this.drawList(); this.drawReaction(); return; }
+        const d = e.target.closest('[data-det]'); if (d) { e.preventDefault(); this.detail(d.dataset.det); return; }
         const s = e.target.closest('[data-s]'); if (s) { e.preventDefault(); APP.open('DES', s.dataset.s); }
       });
-      HUB.news(sym).then(n => { if ($('#nCo')) $('#nCo').innerHTML = n && n.length ? n.slice(0, 10).map(x => this.item(x)).join('') : '<div class="muted small">No recent company news.</div>'; })
+      HUB.news(sym).then(n => { (n || []).forEach(x => this.remember(x, 'Company news')); if ($('#nCo')) $('#nCo').innerHTML = n && n.length ? n.slice(0, 10).map(x => this.item(x)).join('') : '<div class="muted small">No recent company news.</div>'; })
         .catch(e => { if ($('#nCo')) $('#nCo').innerHTML = `<div class="muted small">${esc(e.message)}</div>`; });
       try { this.data = await HUB.headlines(); } catch (e) { $('#nThemes').innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
       if (!this.theme || !this.data.themes.some(t => t.key === this.theme)) this.theme = this.data.themes[0].key;
+      this.data.themes.forEach(t => t.items.forEach(x => this.remember(x, t.label)));
+      this.stories = NE ? NE.cluster([...this.byKey.values()].map(v => v.x)) : [];
       const all = [...new Set(this.data.themes.flatMap(t => t.watch))];
       HUB.track('screen', all); HUB.ensureMeta(all);
       await Promise.all(all.filter(s => !HUB.quote(s)).map(s => HUB.refreshQuote(s).catch(() => null)));
@@ -11926,8 +12435,10 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
     item(x, tag) {
       const ts = x.ts || (typeof x.date === 'number' ? x.date * 1000 : Date.parse(x.date));
       const chips = tickersIn(x.title || '').map(s => { const m = moveOf(s); return `<a href="#" class="symchip" data-s="${esc(s)}" title="${esc(HUB.meta(s).name)}">${esc(s)}${m ? ` <span class="${U.cls(m.q.chg)}">${m.txt}</span>` : ''}</a>`; }).join('');
+      const tn = toneOf(x), k = keyOf(x), st = this.storyOf(x), more = st && st.sites > 1 ? `<span class="pill" title="Outlets carrying the same story">${st.sites} outlets</span>` : '';
+      const badge = tn.hits ? `<span class="ntone ${tn.score > 0.15 ? 'up' : tn.score < -0.15 ? 'down' : 'flat'}" title="Tone from the words: ${esc(tn.words.join(', '))}">${tn.score > 0.15 ? '▲' : tn.score < -0.15 ? '▼' : '■'} ${(tn.score * 100).toFixed(0)}</span>` : '';
       return `<div class="nw"><a class="nwt" href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a>
-        <div class="nwm">${tag ? `<span class="pill">${esc(tag)}</span> ` : ''}<span>${esc(x.site || '')}</span>${isFinite(ts) ? `<span title="${esc(new Date(ts).toLocaleString())}">${ago(ts)}</span>` : ''}${chips}</div></div>`;
+        <div class="nwm">${badge}${tag ? `<span class="pill">${esc(tag)}</span> ` : ''}<span>${esc(x.site || '')}</span>${isFinite(ts) ? `<span title="${esc(new Date(ts).toLocaleString())}">${ago(ts)}</span>` : ''}${more}${chips}<a href="#" class="ndet" data-det="${esc(k)}">Details</a></div></div>`;
     },
     drawThemes() {
       const el = $('#nThemes'); if (!el || !this.data) return;
@@ -11941,12 +12452,73 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
           <span class="tm">${top ? `${esc(top[0])} <span class="${U.cls(top[1].q.chg)}">${top[1].txt}</span>` : ''}</span></button>`;
       }).join('');
     },
+    remember(x, theme) {
+      this.byKey = this.byKey || new Map(); const k = keyOf(x); if (!k) return;
+      const v = this.byKey.get(k); if (v) { if (!v.themes.includes(theme)) v.themes.push(theme); } else this.byKey.set(k, { x, themes: [theme] });
+    },
+    storyOf(x) { const k = keyOf(x); return (this.stories || []).find(g => g.items.some(y => keyOf(y) === k)); },
+    mySyms() { return new Set([...(APP.state.watch || []), APP.state.sym].filter(Boolean)); },
+    passes(x) {
+      const ts = tsOf(x), win = WINDOWS.find(w => w[0] === NF.win)[2];
+      if (win !== Infinity && !(isFinite(ts) && Date.now() - ts <= win * 3600e3)) return false;
+      if (this.filter && !(x.title + ' ' + (x.site || '')).toLowerCase().includes(this.filter)) return false;
+      if (this.src && (x.site || '') !== this.src) return false;
+      if (NF.tone !== 'all') { const t = toneOf(x).score; if (NF.tone === 'pos' ? !(t > 0.15) : !(t < -0.15)) return false; }
+      if (NF.mine) { const mine = this.mySyms(), name = (HUB.meta(APP.state.sym).name || '').split(/[\s,.]+/)[0]; if (!tickersIn(x.title || '').some(s => mine.has(s)) && !(name && name.length > 2 && new RegExp('\\b' + name.replace(/[^A-Za-z0-9]/g, '') + '\\b', 'i').test(x.title || ''))) return false; }
+      return true;
+    },
     drawList() {
       const t = this.cur(), el = $('#nList'); if (!t || !el) return;
       $('#nTitle').textContent = `Headlines · ${t.label}`;
-      const rows = t.items.filter(x => !this.filter || (x.title + ' ' + x.site).toLowerCase().includes(this.filter));
+      const srcSel = $('#nSrc'); if (srcSel) { const sites = [...new Set(t.items.map(x => x.site).filter(Boolean))].sort(); if (this.src && !sites.includes(this.src)) this.src = ''; srcSel.innerHTML = '<option value="">All sources</option>' + sites.map(x => `<option ${x === this.src ? 'selected' : ''}>${esc(x)}</option>`).join(''); }
+      let rows = t.items.filter(x => this.passes(x));
+      this.drawSummary(t, rows);
+      if (NF.group && NE) {
+        const groups = NE.cluster(rows);
+        el.innerHTML = (t.error ? `<div class="warnbox">${esc(t.error)}</div>` : '') + (groups.length ? groups.map(g => { const lead = g.items.slice().sort((a, b) => (tsOf(a) || 0) - (tsOf(b) || 0))[0]; return this.item(lead, g.items.length > 1 ? `${g.items.length} headlines` : ''); }).join('') : `<div class="muted small">No headlines pass the filters.</div>`);
+        return;
+      }
       el.innerHTML = (t.error ? `<div class="warnbox">${esc(t.error)}</div>` : '') +
-        (rows.length ? rows.map(x => this.item(x)).join('') : `<div class="muted small">${this.filter ? 'No headlines match the filter.' : 'No headlines.'}</div>`);
+        (rows.length ? rows.map(x => this.item(x)).join('') : `<div class="muted small">${t.items.length ? 'No headlines pass the filters (' + t.items.length + ' in this theme).' : 'No headlines.'}</div>`);
+    },
+    // what the filtered headlines of this theme say, in numbers
+    drawSummary(t, rows) {
+      const el = $('#nSum'); if (!el) return; if (!rows.length || !NE) { el.innerHTML = ''; return; }
+      const sm = NE.sentiment(rows), kw = NE.keywords(rows, 8), st = NE.cluster(rows), big = st.filter(g => g.sites > 1).slice(0, 3), sites = new Set(rows.map(x => x.site)).size;
+      const moved = t.watch.map(s => [s, moveOf(s)]).filter(x => x[1]).sort((a, b) => b[1].size - a[1].size)[0];
+      el.innerHTML = `<div class="ndig"><div class="kvgrid c4">
+          <div class="kv"><span>Headlines · stories</span><b>${rows.length} · ${st.length}</b></div>
+          <div class="kv"><span>Tone (recent weigh more)</span><b class="${sm.score > 0.1 ? 'up' : sm.score < -0.1 ? 'down' : 'flat'}">${sm.score >= 0 ? '+' : ''}${(sm.score * 100).toFixed(0)} · ▲${sm.pos} ▼${sm.neg}</b></div>
+          <div class="kv"><span>Sources</span><b>${sites}</b></div>
+          <div class="kv"><span>Biggest market move</span><b>${moved ? `${esc(moved[0])} <span class="${U.cls(moved[1].q.chg)}">${moved[1].txt}</span>` : '—'}</b></div></div>
+        ${kw.length ? `<div class="nkw"><span class="muted small">Talked about:</span> ${kw.map(k => `<button class="chip" data-kw="${esc(k.w)}" title="${k.n} headlines">${esc(k.w)} <small>${k.n}</small></button>`).join('')}</div>` : ''}
+        ${big.length ? `<div class="nkw"><span class="muted small">Widest coverage:</span> ${big.map(g => `<a href="#" data-det="${esc(keyOf(g.items[0]))}">${esc(g.items[0].title.replace(/\s[-–|]\s[^-–|]{2,40}$/, '').slice(0, 70))}… <small class="muted">${g.sites} outlets</small></a>`).join(' · ')}</div>` : ''}</div>`;
+      el.querySelectorAll('[data-kw]').forEach(b => b.addEventListener('click', () => { const f = $('#nFilter'); f.value = b.dataset.kw; this.filter = b.dataset.kw; this.drawList(); }));
+    },
+    // one story in depth: tone and its words, every outlet carrying it, the themes it sits in, and how the markets it names moved since
+    async detail(k) {
+      const el = $('#nDet'), v = this.byKey && this.byKey.get(k); if (!el || !v) return;
+      const x = v.x, ts = tsOf(x), tn = toneOf(x), st = this.storyOf(x), my = this._det = (this._det || 0) + 1;
+      const theme = this.data && this.data.themes.find(t => v.themes.includes(t.label));
+      const syms = [...new Set([...tickersIn(x.title || ''), ...(theme ? theme.watch.slice(0, 4) : [])])].slice(0, 6);
+      const others = st ? st.items.filter(y => keyOf(y) !== k).sort((a, b) => (tsOf(a) || 0) - (tsOf(b) || 0)) : [];
+      el.innerHTML = `<div class="ndet-h"><a href="${esc(x.url)}" target="_blank" rel="noopener"><b>${esc(x.title)}</b></a></div>
+        <div class="kvgrid c2 mt">${kv('Source', esc(x.site || '—'))}${kv('Published', isFinite(ts) ? `${new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${ago(ts)}` : '—')}
+          ${kv('Tone', tn.hits ? `<span class="${tn.score > 0.15 ? 'up' : tn.score < -0.15 ? 'down' : 'flat'}">${tn.score >= 0 ? '+' : ''}${(tn.score * 100).toFixed(0)}</span>` : 'neutral')}${kv('Words behind the tone', tn.words.length ? esc(tn.words.join(', ')) : 'none matched')}
+          ${kv('Themes', esc(v.themes.join(', ')))}${kv('Coverage', st ? `${st.items.length} headline${st.items.length > 1 ? 's' : ''} · ${st.sites} outlet${st.sites > 1 ? 's' : ''}${isFinite(st.first) ? ' · first seen ' + ago(st.first) : ''}` : '1 headline')}</div>
+        <div class="subh mt">Markets since it was published</div><div id="nDetMk"><div class="muted small"><span class="spin"></span> Loading prices…</div></div>
+        ${others.length ? `<div class="subh mt">Same story elsewhere</div>${others.slice(0, 8).map(y => `<div class="nw"><a class="nwt" href="${esc(y.url)}" target="_blank" rel="noopener">${esc(y.title)}</a><div class="nwm"><span>${esc(y.site || '')}</span><span>${ago(tsOf(y))}</span></div></div>`).join('')}` : ''}
+        <p class="hint">Tone is a keyword count, not language understanding: “rate cuts” reads as negative even when markets cheer it, so read the words above. A move since publication includes everything else that happened in that time.</p>`;
+      const rows = await Promise.all(syms.map(async s => {
+        try {
+          const recent = isFinite(ts) && Date.now() - ts < 25 * 864e5, b = await HUB.history(s, recent ? '5m' : '1D'), i = isFinite(ts) ? b.findIndex(z => z.t >= ts) : -1;
+          const p0 = i > 0 ? b[i - 1].c : i === 0 ? b[0].o : null, last = b.length ? b[b.length - 1].c : null, m = moveOf(s);
+          return { s, p0, last, since: p0 && last ? last / p0 - 1 : null, today: m, before: i < 0 };
+        } catch (e) { return { s, err: e.message }; }
+      }));
+      if (my !== this._det || !$('#nDetMk')) return;
+      $('#nDetMk').innerHTML = `<div class="tblwrap"><table class="tbl small"><thead><tr><th>Market</th><th class="r">At publication</th><th class="r">Now</th><th class="r">Since</th><th class="r">Today</th></tr></thead><tbody>${rows.map(r => r.err ? `<tr><td class="key">${esc(r.s)}</td><td colspan="4" class="muted small">${esc(r.err)}</td></tr>`
+        : `<tr class="clk" data-s="${esc(r.s)}"><td><b class="key">${esc(r.s)}</b> <span class="muted small">${esc(HUB.meta(r.s).name || '')}</span></td><td class="r">${r.p0 ? U.fmtPx(r.p0) : r.before ? '<span class="muted small">after last bar</span>' : '—'}</td><td class="r">${r.last ? U.fmtPx(r.last) : '—'}</td><td class="r ${U.cls(r.since)}"><b>${U.isNum(r.since) ? U.fmtPct(r.since, 2) : '—'}</b></td><td class="r ${r.today ? U.cls(r.today.q.chg) : ''}">${r.today ? r.today.txt : '—'}</td></tr>`).join('')}</tbody></table></div>`;
     },
     drawReaction() {
       const t = this.cur(), el = $('#nReact'); if (!t || !el) return;
@@ -11968,6 +12540,7 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
       this._t = setTimeout(() => { this._t = null; if (APP.state.screen === 'NEWS') { this.drawThemes(); this.drawReaction(); } }, 1500);
     },
   });
+  const NF = { win: 'all', tone: 'all', mine: false, group: false, ...U.store.get('newsFilt', {}) };
   const KEYS = ['markets', 'fed', 'economy', 'geopolitics', 'energy', 'asia', 'tech', 'earnings', 'crypto', 'mongolia'];
 })();
 
@@ -12631,31 +13204,11 @@ const DeskEngine = (() => {
   const std = a => { if (a.length < 2) return NaN; const m = mean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) * (x - m), 0) / (a.length - 1)); };
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
-  // ------------------------------------------------------------- indicators (arrays aligned to bars; null until warmed up)
-  function sma(v, n) { const out = new Array(v.length).fill(null); let s = 0; for (let i = 0; i < v.length; i++) { s += v[i]; if (i >= n) s -= v[i - n]; if (i >= n - 1) out[i] = s / n; } return out; }
-  function rsi(c, n = 14) {
-    const out = new Array(c.length).fill(null); if (c.length <= n) return out;
-    let g = 0, l = 0; for (let i = 1; i <= n; i++) { const d = c[i] - c[i - 1]; if (d > 0) g += d; else l -= d; }
-    g /= n; l /= n; out[n] = l === 0 ? 100 : 100 - 100 / (1 + g / l);
-    for (let i = n + 1; i < c.length; i++) { const d = c[i] - c[i - 1]; g = (g * (n - 1) + Math.max(d, 0)) / n; l = (l * (n - 1) + Math.max(-d, 0)) / n; out[i] = l === 0 ? 100 : 100 - 100 / (1 + g / l); }
-    return out;
-  }
-  function atr(b, n = 14) {
-    const out = new Array(b.length).fill(null); if (b.length <= n) return out;
-    const tr = i => Math.max(b[i].h - b[i].l, Math.abs(b[i].h - b[i - 1].c), Math.abs(b[i].l - b[i - 1].c));
-    let a = 0; for (let i = 1; i <= n; i++) a += tr(i); a /= n; out[n] = a;
-    for (let i = n + 1; i < b.length; i++) { a = (a * (n - 1) + tr(i)) / n; out[i] = a; }
-    return out;
-  }
-  function ema(v, n) { const out = new Array(v.length).fill(null); if (v.length < n) return out; const k = 2 / (n + 1); let e = mean(v.slice(0, n)); out[n - 1] = e; for (let i = n; i < v.length; i++) { e = v[i] * k + e * (1 - k); out[i] = e; } return out; }
-  function macdHist(c) {
-    const f = ema(c, 12), s = ema(c, 26), line = c.map((_, i) => f[i] != null && s[i] != null ? f[i] - s[i] : null);
-    const first = line.findIndex(x => x != null), out = new Array(c.length).fill(null); if (first < 0) return out;
-    const sig = ema(line.slice(first), 9); sig.forEach((x, j) => { if (x != null) out[first + j] = line[first + j] - x; }); return out;
-  }
+  // ------------------------------------------------------------- indicators: the terminal's one shared set in quant.js
+  const QI = typeof Q !== 'undefined' ? Q : require('./quant.js');
+  const { sma, rsi, atr, ema } = QI, macdHist = c => QI.macd(c).hist;
   // highest high / lowest low of the n bars BEFORE bar i (so a breakout is a close beyond a level known at the time)
-  const priorHigh = (b, i, n) => { let m = -Infinity; for (let j = Math.max(0, i - n); j < i; j++) m = Math.max(m, b[j].h); return m; };
-  const priorLow = (b, i, n) => { let m = Infinity; for (let j = Math.max(0, i - n); j < i; j++) m = Math.min(m, b[j].l); return m; };
+  const { priorHigh, priorLow } = QI;
 
   function indicators(bars) {
     const c = bars.map(b => b.c);
@@ -12910,29 +13463,116 @@ const AGENTS = (() => {
     return mk('tech', 'Technical analyst', sum(ev), n >= 250 ? 0.8 : 0.5, ev, { meta: { c, s50, s200, r12, r3, rsi: rs, atr: ind.atr[i], atrPct: ind.atr[i] != null ? ind.atr[i] / c : null, hi, lo, dh } });
   }
 
-  // ------------------------------------------------------------- fundamental
-  // fin: the result of FINCALC.ratios(statements, info) or null; info: profile fields
-  function fundamental(fin, info) {
+  // ------------------------------------------------------------- fundamental, judged against the company's own sector
+  // A 20% net margin is ordinary for software and extraordinary for a grocer; a P/E of 12 is cheap for software and normal
+  // for a bank. So every test compares the company with a benchmark for its business:
+  //   1. Damodaran's industry averages (NYU Stern, ~95 US industries) when they could be loaded: ROIC against the industry's
+  //      cost of capital, net margin, ROE and revenue growth;
+  //   2. otherwise, and for P/E, free-cash-flow margin and leverage, approximate medians of US large caps by Yahoo sector.
+  // The approximate table is a starting point written into the code, not live data; the evidence says which one was used.
+  const SECTOR_BENCH = {   // roic, roe, nm (net margin), fcfm, revg (revenue growth), de (book debt / equity), pe (trailing), wacc
+    'Technology': { roic: 0.14, roe: 0.18, nm: 0.12, fcfm: 0.15, revg: 0.08, de: 0.4, pe: 30, wacc: 0.095 },
+    'Communication Services': { roic: 0.09, roe: 0.12, nm: 0.10, fcfm: 0.12, revg: 0.05, de: 0.8, pe: 20, wacc: 0.085 },
+    'Consumer Cyclical': { roic: 0.10, roe: 0.16, nm: 0.06, fcfm: 0.06, revg: 0.06, de: 0.8, pe: 20, wacc: 0.09 },
+    'Consumer Defensive': { roic: 0.11, roe: 0.18, nm: 0.06, fcfm: 0.06, revg: 0.04, de: 0.8, pe: 21, wacc: 0.07 },
+    'Healthcare': { roic: 0.09, roe: 0.14, nm: 0.08, fcfm: 0.10, revg: 0.06, de: 0.6, pe: 24, wacc: 0.085 },
+    'Financial Services': { roic: null, roe: 0.11, nm: 0.18, fcfm: null, revg: 0.05, de: null, pe: 14, wacc: 0.085 },
+    'Industrials': { roic: 0.11, roe: 0.17, nm: 0.08, fcfm: 0.08, revg: 0.05, de: 0.7, pe: 22, wacc: 0.085 },
+    'Energy': { roic: 0.10, roe: 0.14, nm: 0.09, fcfm: 0.09, revg: 0.03, de: 0.4, pe: 12, wacc: 0.09 },
+    'Utilities': { roic: 0.05, roe: 0.09, nm: 0.11, fcfm: null, revg: 0.04, de: 1.4, pe: 18, wacc: 0.065 },
+    'Real Estate': { roic: 0.04, roe: 0.06, nm: 0.18, fcfm: null, revg: 0.05, de: 1.0, pe: 30, wacc: 0.075 },
+    'Basic Materials': { roic: 0.08, roe: 0.11, nm: 0.07, fcfm: 0.06, revg: 0.03, de: 0.5, pe: 17, wacc: 0.09 },
+  };
+  const MARKET_BENCH = { roic: 0.10, roe: 0.14, nm: 0.09, fcfm: 0.09, revg: 0.05, de: 0.7, pe: 20, wacc: 0.085 };
+  // dam: the matched Damodaran industry row ({ roc, roe, netMargin, revGrowthHist, wacc, ... }) or null
+  function benchmark(sector, dam, industryName) {
+    const base = SECTOR_BENCH[sector] || MARKET_BENCH, b = { ...base }, src = {}, secLbl = SECTOR_BENCH[sector] ? `${sector} sector (approx.)` : 'US market (approx.)';
+    for (const k of Object.keys(b)) src[k] = secLbl;
+    if (dam) {
+      const use = (k, v) => { if (isNum(v) && Math.abs(v) < 5) { b[k] = v; src[k] = `${industryName || 'industry'} (Damodaran)`; } };
+      use('roic', dam.roc); use('roe', dam.roe); use('nm', dam.netMargin); use('revg', dam.revGrowthHist); use('wacc', dam.wacc);
+    }
+    return { b, src, fin: sector === 'Financial Services', sector: sector || null };
+  }
+  // points for one metric against its benchmark: weight × tanh(gap ÷ scale), so a gap worth one 'scale' gives ~3/4 of the weight
+  function rel(ev, label, x, bm, scale, w, fmt, srcName, lowerBetter = false) {
+    if (!isNum(x) || !isNum(bm)) return;
+    const gap = (lowerBetter ? bm - x : x - bm) / scale, pts = w * Math.tanh(gap), v = fmt(x), b = fmt(bm);
+    const word = Math.abs(gap) < 0.25 ? 'in line with' : (lowerBetter ? (x < bm ? 'better than' : 'worse than') : (x > bm ? 'above' : 'below'));
+    ev.push({ t: `${label} ${v}: ${word} ${srcName} ${b}`, w: Math.round(pts * 10) / 10, rel: { label, x, bm, src: srcName } });
+  }
+  function fundamental(fin, info, dam) {
     if (!fin) return na('fund', 'Fundamental analyst', 'No company statements for this symbol (indices, FX, crypto and futures have none).');
-    const L = fin.last, ev = [], add = (t, w) => ev.push({ t, w }), P = x => isNum(x) ? (x * 100).toFixed(0) + '%' : '';
+    const L = fin.last, ev = [], add = (t, w) => ev.push({ t, w }), P = x => isNum(x) ? (x * 100).toFixed(0) + '%' : '—', X = x => isNum(x) ? x.toFixed(1) + '×' : '—';
     const roe = L('roe'), roic = L('roic'), nm = L('nm'), g = L('revg'), fcfm = L('fcfm'), de = L('de'), ic = L('icov'), z = fin.altman.fin ? fin.altman.z2 : (fin.altman.z ?? fin.altman.z2), pf = fin.piotroski;
-    if (isNum(roic)) { if (roic > 0.12) add(`Return on invested capital ${P(roic)}: earns well above a normal cost of capital`, 8); else if (roic < 0.04) add(`Return on invested capital only ${P(roic)}`, -6); }
-    if (isNum(roe) && roe > 0.15) add(`Return on equity ${P(roe)}`, 5);
-    if (isNum(nm)) { if (nm > 0.15) add(`Net margin ${P(nm)}`, 6); else if (nm < 0) add(`Loss-making: net margin ${P(nm)}`, -10); }
-    if (isNum(fcfm)) { if (fcfm > 0.1) add(`Free-cash-flow margin ${P(fcfm)}`, 6); else if (fcfm < 0) add('Burning cash: negative free cash flow', -8); }
-    if (isNum(g)) { if (g > 0.1) add(`Revenue growing ${P(g)} a year`, 8); else if (g < 0) add(`Revenue shrinking ${P(g)}`, -8); }
-    if (isNum(de) && de > 2) add(`Debt is ${de.toFixed(1)}× equity`, -6);
-    if (isNum(ic) && ic < 3) add(`Interest covered only ${ic.toFixed(1)}× by operating profit`, -8);
-    if (isNum(z)) { const hi = fin.altman.fin || fin.altman.z == null ? 2.6 : 2.99, lo = fin.altman.fin || fin.altman.z == null ? 1.1 : 1.81; if (z > hi) add(`Altman Z ${z.toFixed(1)}: financially safe zone`, 6); else if (z < lo) add(`Altman Z ${z.toFixed(1)}: distress zone`, -10); }
+    const sector = info && info.sector, B = benchmark(sector, dam && dam.row, dam && dam.name), b = B.b, S = B.src;
+    // quality: returns on capital, margins, cash conversion — against the business's own norm
+    if (!B.fin && isNum(roic) && isNum(b.wacc)) rel(ev, 'ROIC less cost of capital', roic - b.wacc, 0, 0.06, 9, P, `zero (cost of capital ${P(b.wacc)} for ${S.wacc})`);
+    if (!B.fin) rel(ev, 'Return on invested capital', roic, b.roic, Math.max(0.5 * Math.abs(b.roic || 0), 0.04), 5, P, S.roic);
+    rel(ev, 'Return on equity', roe, b.roe, Math.max(0.5 * Math.abs(b.roe || 0), 0.05), B.fin ? 9 : 4, P, S.roe);
+    if (isNum(nm) && nm < 0) add(`Loss-making: net margin ${P(nm)}`, -10); else rel(ev, 'Net margin', nm, b.nm, Math.max(0.5 * Math.abs(b.nm || 0), 0.03), 6, P, S.nm);
+    if (!B.fin && isNum(fcfm) && fcfm < 0) add('Burning cash: negative free cash flow', -8); else if (!B.fin && b.fcfm != null) rel(ev, 'Free-cash-flow margin', fcfm, b.fcfm, Math.max(0.5 * Math.abs(b.fcfm), 0.03), 5, P, S.fcfm);
+    // growth
+    if (isNum(g) && g < 0) rel(ev, 'Revenue growth', g, b.revg, 0.08, 8, P, S.revg); else rel(ev, 'Revenue growth', g, b.revg, 0.08, 7, P, S.revg);
+    // balance sheet: leverage relative to the sector (banks and REITs run on debt by design), plus absolute distress tests
+    if (!B.fin && b.de != null && isNum(de) && de >= 0) rel(ev, 'Debt / equity', de, b.de, Math.max(b.de, 0.3), 5, X, S.de, true);
+    if (!B.fin && isNum(ic) && ic < 3) add(`Interest covered only ${ic.toFixed(1)}× by operating profit`, -8);
+    if (isNum(z)) { const hi = fin.altman.fin || fin.altman.z == null ? 2.6 : 2.99, lo = fin.altman.fin || fin.altman.z == null ? 1.1 : 1.81; if (z > hi) add(`Altman Z ${z.toFixed(1)}: financially safe zone`, 5); else if (z < lo) add(`Altman Z ${z.toFixed(1)}: distress zone`, -10); }
     if (pf && pf.known >= 6) { if (pf.score >= 7) add(`Piotroski score ${pf.score}/9: improving fundamentals`, 8); else if (pf.score <= 3) add(`Piotroski score ${pf.score}/9: deteriorating fundamentals`, -8); }
-    const mc = info && isNum(info.marketCap) ? info.marketCap : null, fcfArr = fin.g && fin.g.fcf ? fin.g.fcf.filter(isNum) : [], fcf = fcfArr.length ? fcfArr[fcfArr.length - 1] : null;
-    if (mc && isNum(fcf)) { const y = fcf / mc; if (y > 0.05) add(`Free-cash-flow yield ${(y * 100).toFixed(1)}% at the current price`, 6); else if (y < 0.01 && y > -1) add(`Free-cash-flow yield only ${(y * 100).toFixed(1)}%: the price assumes a lot of growth`, -4); }
+    // valuation: P/E against the sector's usual P/E (log ratio, so 2× the sector counts as much as half of it)
     const pe = info && info.trailingPE, fpe = info && info.forwardPE;
-    if (isNum(pe) && pe > 0) { if (pe < 15) add(`Trailing P/E ${pe.toFixed(1)}: cheap against the market's long-run average (~16–20)`, 6); else if (pe > 35) add(`Trailing P/E ${pe.toFixed(1)}: expensive`, -8); if (isNum(fpe) && fpe > 0 && fpe < pe * 0.8) add(`Forward P/E ${fpe.toFixed(1)} is well below trailing: earnings are expected to grow`, 3); }
+    if (isNum(pe) && pe > 0 && isNum(b.pe)) {
+      const lr = Math.log(pe / b.pe), pts = -8 * Math.tanh(lr / 0.4);
+      ev.push({ t: `Trailing P/E ${pe.toFixed(1)}: ${Math.abs(lr) < 0.15 ? 'in line with' : pe < b.pe ? 'cheaper than' : 'dearer than'} the ${sector || 'market'} norm ~${b.pe} (${S.pe})`, w: Math.round(pts * 10) / 10, rel: { label: 'P/E', x: pe, bm: b.pe, src: S.pe } });
+      if (isNum(fpe) && fpe > 0 && fpe < pe * 0.8) add(`Forward P/E ${fpe.toFixed(1)} is well below trailing: earnings are expected to grow`, 3);
+    }
+    const mc = info && isNum(info.marketCap) ? info.marketCap : null, fcfArr = fin.g && fin.g.fcf ? fin.g.fcf.filter(isNum) : [], fcf = fcfArr.length ? fcfArr[fcfArr.length - 1] : null;
+    if (!B.fin && mc && isNum(fcf) && isNum(b.pe)) { const y = fcf / mc, norm = 0.8 / b.pe; rel(ev, 'Free-cash-flow yield', y, norm, Math.max(norm * 0.6, 0.01), 4, v => (v * 100).toFixed(1) + '%', `the sector-implied ~`); }
     const tp = info && info.targetMeanPrice, px = info && (info.currentPrice || info.regularMarketPrice);
     if (isNum(tp) && isNum(px) && px > 0) { const up = tp / px - 1; if (up > 0.15) add(`Analysts' mean target is ${pc(up, 0)} above the price`, 3); else if (up < -0.05) add(`Analysts' mean target is ${pc(up, 0)} below the price`, -3); }
     if (!ev.length) return na('fund', 'Fundamental analyst', 'Statements loaded, but none of the quality, growth or valuation tests had data.');
-    return mk('fund', 'Fundamental analyst', sum(ev), clamp(0.35 + ev.length * 0.07, 0.35, 0.75), ev, { meta: { roic, roe, nm, g, fcfm, de, ic, z, pe } });
+    const used = dam && dam.row ? `Damodaran industry "${dam.name}" for returns, margins and growth; sector table for the rest` : `${sector ? sector + ' sector' : 'US market'} medians (approximate, built in)`;
+    ev.unshift({ t: `Benchmarks: ${used}${B.fin ? '. Financial company: ROIC, cash-flow and leverage tests skipped (debt is its raw material)' : ''}`, w: 0 });
+    return mk('fund', 'Fundamental analyst', sum(ev), clamp(0.35 + ev.length * 0.05 + (dam && dam.row ? 0.05 : 0), 0.35, 0.8), ev, { meta: { roic, roe, nm, g, fcfm, de, ic, z, pe, sector, bench: b, benchSrc: S, damodaran: dam && dam.name } });
+  }
+
+  // ------------------------------------------------------------- the fundamental analyst, tested on its own past
+  // Like the trader's setup is replayed on past bars, the fundamental score is recomputed at every past annual report using
+  // ONLY what was public then: statements up to that year, published `lagDays` after the year end (10-Ks arrive within
+  // 60–90 days), and the P/E and market value at that day's price. Each score is then graded on the stock's return over the
+  // next 3, 6 and 12 months MINUS the benchmark's (S&P 500): a fundamental view is a view on relative value, not on next week.
+  // Analyst targets and forward P/E are left out (only today's values exist). The sector benchmarks are today's.
+  // stm: /api/statements result (periods oldest → newest); ratiosFn: FINCALC.ratios; bars / bench: daily bars.
+  function fundBacktest({ stm, ratiosFn, info = {}, bars, bench, lagDays = 75, horizons = [63, 126, 252], minAbs = 10 }) {
+    const P = stm.periods || [], rows = [], lineOf = (k, i) => { for (const st of Object.values(stm.statements || {})) { const r = (st || []).find(x => x.key === k); if (r) return r.values[i]; } return null; };
+    const bmap = new Map((bench || []).map(b => [new Date(b.t).toISOString().slice(0, 10), b.c])), bdays = [...bmap.keys()].sort();
+    const benchAt = t => { const d = new Date(t).toISOString().slice(0, 10); let lo = 0, hi = bdays.length - 1, f = null; while (lo <= hi) { const m = (lo + hi) >> 1; if (bdays[m] <= d) { f = bdays[m]; lo = m + 1; } else hi = m - 1; } return f ? bmap.get(f) : null; };
+    for (let k = 1; k < P.length; k++) {
+      const tEff = Date.parse(P[k] + 'T00:00:00Z') + lagDays * DAY, i0 = bars.findIndex(b => b.t >= tEff); if (i0 < 0) continue;
+      const px = bars[i0].c, eps = lineOf('epsd', k), sh = lineOf('shd', k) ?? lineOf('shs', k);
+      const sub = { ...stm, periods: P.slice(0, k + 1), ttm: {}, statements: Object.fromEntries(Object.entries(stm.statements || {}).map(([st, rs]) => [st, (rs || []).map(r => ({ ...r, values: r.values.slice(0, k + 1) }))])) };
+      const infoK = { sector: info.sector, industry: info.industry, marketCap: isNum(sh) ? px * sh : null, trailingPE: isNum(eps) && eps > 0 ? px / eps : null };
+      let a; try { a = fundamental(ratiosFn(sub, infoK), infoK, null); } catch (e) { continue; }
+      if (a.score == null) continue;
+      const fwd = {}, ex = {}, b0 = benchAt(bars[i0].t);
+      for (const h of horizons) { const j = i0 + h; if (j >= bars.length) continue; fwd[h] = bars[j].c / px - 1; const b1 = benchAt(bars[j].t); if (isNum(b0) && isNum(b1)) ex[h] = fwd[h] - (b1 / b0 - 1); }
+      rows.push({ period: P[k], date: new Date(bars[i0].t).toISOString().slice(0, 10), t: bars[i0].t, score: a.score, pe: infoK.trailingPE, px, fwd, ex, top: a.ev.filter(e => e.w).sort((x, y) => Math.abs(y.w) - Math.abs(x.w)).slice(0, 3).map(e => e.t) });
+    }
+    return { rows, summary: gradeFund(rows, horizons, minAbs) };
+  }
+  // hit rate (score's sign vs the excess return's sign), average signed excess return and rank correlation, per horizon
+  function spearman(x, y) {
+    const n = x.length; if (n < 3) return NaN; const rk = a => { const o = a.map((v, i) => [v, i]).sort((p, q) => p[0] - q[0]), r = new Array(n); let i = 0; while (i < n) { let j = i; while (j + 1 < n && o[j + 1][0] === o[i][0]) j++; for (let k = i; k <= j; k++) r[o[k][1]] = (i + j) / 2; i = j + 1; } return r; };
+    const a = rk(x), b = rk(y), ma = mean(a), mb = mean(b); let sab = 0, saa = 0, sbb = 0; for (let i = 0; i < n; i++) { sab += (a[i] - ma) * (b[i] - mb); saa += (a[i] - ma) ** 2; sbb += (b[i] - mb) ** 2; }
+    return saa && sbb ? sab / Math.sqrt(saa * sbb) : NaN;
+  }
+  function gradeFund(rows, horizons = [63, 126, 252], minAbs = 10) {
+    const out = {};
+    for (const h of horizons) {
+      const all = rows.filter(r => isNum(r.ex[h])), s = all.filter(r => Math.abs(r.score) >= minAbs), hits = s.filter(r => Math.sign(r.score) * r.ex[h] > 0);
+      out[h] = { n: s.length, hit: s.length ? hits.length / s.length : null, avg: s.length ? mean(s.map(r => Math.sign(r.score) * r.ex[h])) : null, ic: spearman(all.map(r => r.score), all.map(r => r.ex[h])), nAll: all.length };
+    }
+    return out;
   }
 
   // ------------------------------------------------------------- sentiment
@@ -13091,28 +13731,36 @@ const AGENTS = (() => {
   // ------------------------------------------------------------- journal: grade past calls
   const DAY = 864e5;
   // entries: [{ t, sym, price, score, label, analysts: {id: score}, dir }]; barsBy: { sym: bars }. Forward return from the close on or before the call's day.
-  function evaluate(entries, barsBy, now = Date.now()) {
-    const H = [1, 5, 21], rows = [];
+  // How each analyst is graded: price-based analysts on the next week's move; the fundamental analyst on the next 3 months'
+  // return in excess of the benchmark (barsBy[benchSym], the S&P 500), because quality and value play out over quarters and
+  // a cheap stock in a falling market is still a good relative call. LEARN weights each analyst on its own horizon.
+  const GRADE = { tech: { h: 5, ex: false }, fund: { h: 63, ex: true }, sent: { h: 5, ex: false }, macro: { h: 21, ex: false }, deriv: { h: 5, ex: false }, crypto: { h: 5, ex: false } };
+  function evaluate(entries, barsBy, now = Date.now(), benchSym = '^GSPC') {
+    const H = [1, 5, 21, 63, 126], rows = [], bench = barsBy[benchSym];
+    const bmap = bench ? new Map(bench.map(b => [Math.floor(b.t / DAY), b.c])) : null, bAt = t => { if (!bmap) return null; for (let d = Math.floor(t / DAY), k = 0; k < 6; k++, d--) if (bmap.has(d)) return bmap.get(d); return null; };
     for (const e of entries) {
-      const bars = barsBy[e.sym]; if (!bars || !bars.length) { rows.push({ ...e, fwd: {}, pending: true }); continue; }
+      const bars = barsBy[e.sym]; if (!bars || !bars.length) { rows.push({ ...e, fwd: {}, ex: {}, pending: true }); continue; }
       // measure from the close the call was based on (e.bar), so the call is graded on what it could have known; older entries fall back to the call time
       let i0 = -1; if (isNum(e.bar)) i0 = bars.findIndex(b => Math.abs(b.t - e.bar) < DAY / 2);
       if (i0 < 0) for (let i = bars.length - 1; i >= 0; i--) if (bars[i].t <= e.t) { i0 = i; break; }
-      const fwd = {}; if (i0 >= 0) H.forEach(h => { const j = i0 + h; if (j < bars.length && now - bars[j].t >= 0) fwd[h] = bars[j].c / bars[i0].c - 1; });
-      rows.push({ ...e, fwd, base: i0 >= 0 ? bars[i0].c : null });
+      const fwd = {}, ex = {};
+      if (i0 >= 0) H.forEach(h => { const j = i0 + h; if (j < bars.length && now - bars[j].t >= 0) { fwd[h] = bars[j].c / bars[i0].c - 1; const b0 = bAt(bars[i0].t), b1 = bAt(bars[j].t); if (isNum(b0) && isNum(b1)) ex[h] = fwd[h] - (b1 / b0 - 1); } });
+      rows.push({ ...e, fwd, ex, base: i0 >= 0 ? bars[i0].c : null });
     }
-    const hitStats = (pick, thr, h) => { const s = rows.filter(r => isNum(r.fwd[h]) && pick(r) != null && Math.abs(pick(r)) >= thr); const hits = s.filter(r => Math.sign(pick(r)) * r.fwd[h] > 0); return { n: s.length, hit: s.length ? hits.length / s.length : null, avg: s.length ? mean(s.map(r => Math.sign(pick(r)) * r.fwd[h])) : null }; };
-    const ids = ['tech', 'fund', 'sent', 'macro', 'deriv', 'crypto'], byAnalyst = {}, track = {};
+    const hitStats = (pick, thr, h, key = 'fwd') => { const s = rows.filter(r => isNum(r[key][h]) && pick(r) != null && Math.abs(pick(r)) >= thr); const hits = s.filter(r => Math.sign(pick(r)) * r[key][h] > 0); return { n: s.length, hit: s.length ? hits.length / s.length : null, avg: s.length ? mean(s.map(r => Math.sign(pick(r)) * r[key][h])) : null }; };
+    const ids = Object.keys(GRADE), byAnalyst = {}, track = {};
     for (const id of ids) {
-      byAnalyst[id] = { 5: hitStats(r => r.analysts && isNum(r.analysts[id]) ? r.analysts[id] : null, 10, 5), 21: hitStats(r => r.analysts && isNum(r.analysts[id]) ? r.analysts[id] : null, 10, 21) };
-      const s = byAnalyst[id][5]; if (s.n >= 10 && s.hit != null) track[id] = { n: s.n, hit: s.hit, mult: clamp(0.5 + s.hit, 0.6, 1.4) };
+      const pick = r => r.analysts && isNum(r.analysts[id]) ? r.analysts[id] : null, g = GRADE[id];
+      byAnalyst[id] = { 5: hitStats(pick, 10, 5), 21: hitStats(pick, 10, 21), own: { ...hitStats(pick, 10, g.h, g.ex ? 'ex' : 'fwd'), h: g.h, ex: g.ex } };
+      if (id === 'fund') byAnalyst[id][126] = hitStats(pick, 10, 126, 'ex');
+      const s = byAnalyst[id].own; if (s.n >= 10 && s.hit != null) track[id] = { n: s.n, hit: s.hit, h: g.h, mult: clamp(0.5 + s.hit, 0.6, 1.4) };
     }
     const overall = { 1: hitStats(r => r.score, 20, 1), 5: hitStats(r => r.score, 20, 5), 21: hitStats(r => r.score, 20, 21) };
     const buckets = [[20, 40], [40, 60], [60, 101]].map(([a, b]) => ({ a, b, 5: hitStats(r => Math.abs(r.score) >= a && Math.abs(r.score) < b ? r.score : null, 0.0001, 5), 21: hitStats(r => Math.abs(r.score) >= a && Math.abs(r.score) < b ? r.score : null, 0.0001, 21) }));
     return { rows, overall, byAnalyst, buckets, track };
   }
 
-  return { technical, fundamental, sentiment, macro, derivatives, crypto, risk, aggregate, debate, desks, review, evaluate, labelOf, WEIGHTS, DESKS };
+  return { technical, fundamental, benchmark, SECTOR_BENCH, fundBacktest, gradeFund, spearman, GRADE, sentiment, macro, derivatives, crypto, risk, aggregate, debate, desks, review, evaluate, labelOf, WEIGHTS, DESKS };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
@@ -13169,21 +13817,10 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
   }
 
   // ---------------------------------------------------------------- which market node of the GSIM causal model stands for this security
-  const NODE_ALIAS = { SPY: 'spx', VOO: 'spx', IVV: 'spx', 'ES=F': 'spx', '^SPX': 'spx', QQQ: 'ndx', 'NQ=F': 'ndx', SMH: 'semis', 'CL=F': 'oil', USO: 'oil', BNO: 'oil', GLD: 'au', IAU: 'au', 'SI=F': 'au',
-    EWJ: 'n225', FXI: 'hsi', MCHI: 'hsi', EWT: 'twii', TSM: 'twii', EWY: 'kospi', VGK: 'stoxx', FEZ: 'stoxx', XOP: 'energy', KRE: 'banks', KBE: 'banks', 'NG=F': 'gas', 'ZW=F': 'wht', COPX: 'cu' };
+  // the geopolitical model's node for this security (shared with GSIM's "your market" view)
   function nodeFor(sym, m, info) {
     if (typeof CAUSAL === 'undefined') return null;
-    const direct = CAUSAL.NODES.find(n => n.sym === sym); if (direct) return direct.id;
-    if (NODE_ALIAS[sym]) return NODE_ALIAS[sym];
-    if (m.cls === 'CRYPTO') return 'btc';
-    if (m.cls === 'EQ' || m.cls === 'ETF') {
-      const sec = ((info && info.sector) || m.sector || '') + ' ' + ((info && info.industry) || m.industry || '');
-      if (/semiconductor/i.test(sec)) return 'semis'; if (/aerospace|defen[cs]e/i.test(sec)) return 'defense'; if (/airline/i.test(sec)) return 'airlines'; if (/marine shipping|shipping/i.test(sec)) return 'ship';
-      if (/energy|oil|gas/i.test(sec)) return 'energy'; if (/financial|bank|insurance/i.test(sec)) return 'banks'; if (/technology|communication/i.test(sec)) return 'ndx';
-      if (/\.T$/.test(sym)) return 'n225'; if (/\.HK$/.test(sym)) return 'hsi'; if (/\.KS$/.test(sym)) return 'kospi'; if (/\.TW$/.test(sym)) return 'twii'; if (/\.(DE|PA|AS|MI|MC)$/.test(sym)) return 'stoxx';
-      return 'spx';
-    }
-    return null;
+    const r = CAUSAL.nodeFor(sym, m.cls, ((info && info.sector) || m.sector || '') + ' ' + ((info && info.industry) || m.industry || '')); return r ? r.id : null;
   }
   let geoMatrix = null;
   const matrix21 = () => geoMatrix || (geoMatrix = typeof CAUSAL !== 'undefined' ? CAUSAL.matrix(21) : []);
@@ -13258,9 +13895,15 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       cls === 'CRYPTO' ? (quick ? Promise.resolve({ mayer: RISKE.mayer(c), stretchZ: RISKE.stretchZ(c), dd: RISKE.drawdowns(c).current, isBtc: /^BTC-/.test(sym) }) : cryptoInputs(sym, c)) : null,
     ]);
     let finR = null; if (fin && fin.periods && fin.periods.length) { try { finR = FINCALC.ratios(fin, info); } catch (e) { console.warn('ratios', e); } }
+    // the company's Damodaran industry, so the fundamental analyst compares it with its own business rather than with fixed thresholds
+    let dam = null;
+    if (finR && info && (info.industry || info.sector) && HUB.damodaran) {
+      const d = await soft(HUB.damodaran(info.industry, info.sector, info.country), 8000), name = d && d.match && d.match.industry;
+      if (name && d.industries && d.industries[name]) dam = { name, row: d.industries[name], how: d.match.how };
+    }
     const list = [
       AG.technical(r.bars),
-      equity ? AG.fundamental(finR, info) : { id: 'fund', name: 'Fundamental analyst', score: null, conf: 0, ev: [], na: 'Only companies have statements.' },
+      equity ? AG.fundamental(finR, info, dam) : { id: 'fund', name: 'Fundamental analyst', score: null, conf: 0, ev: [], na: 'Only companies have statements.' },
       quick ? { id: 'sent', name: 'News analyst', score: null, conf: 0, ev: [], na: 'Skipped in the quick scan.' } : AG.sentiment(news || []),
       AG.macro({ cls, sym, ...macro, geo: geo.hot }),
       cls === 'CRYPTO' ? { id: 'deriv', name: 'Derivatives analyst', score: null, conf: 0, ev: [], na: 'See the crypto analyst for perpetual futures.' } : AG.derivatives(opt),
@@ -13541,7 +14184,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       const all = logGet(), my = (this.seq = (this.seq || 0) + 1);
       if (!all.length) { body.innerHTML = panel('Journal', '<div class="empty small">No calls recorded yet. Every desk run, scheduled run and scan is recorded here (in this browser only), then graded once prices move on.</div>'); return; }
       body.innerHTML = panel('Journal', '<div class="muted small">Loading prices to grade past calls…</div>');
-      const syms = [...new Set(all.map(e => e.sym))].slice(0, 20), barsBy = {};
+      const syms = [...new Set([...all.map(e => e.sym)].slice(0, 20).concat('^GSPC'))], barsBy = {};
       await Promise.all(syms.map(async s => { const b = await soft(HUB.history(s, '1D'), 15000); if (b) barsBy[s] = b; }));
       if (my !== this.seq || this.tab !== 'journal') return;
       const ev = AG.evaluate(all.map(e => ({ ...e, t: e.bar || e.t })), barsBy);
@@ -13552,12 +14195,54 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       const lessons = this.lessons(ev, names);
       body.innerHTML = `<div class="grid g3 dk-jsum">${[1, 5, 21].map(h => `<div class="dk-jcard"><span>Committee calls · ${h === 1 ? 'next day' : h === 5 ? 'next week' : 'next month'}</span>${hs(ev.overall[h])}<em>average signed return ${avg(ev.overall[h])}</em></div>`).join('')}</div>
         ${panel('What the journal teaches', `<ul class="dk-review">${lessons.map(l => `<li class="${l.k}">${esc(l.t)}</li>`).join('')}</ul><p class="hint">A call counts as right when the price moved its way over the horizon (votes within ±20 are not graded). Hit rates on fewer than 20 calls are mostly luck. With LEARN on in the committee settings, analysts with 10 or more graded 1-week calls are re-weighted between ×0.6 and ×1.4.</p>`, { badge: 'FEEDBACK LOOP' })}
-        <div class="grid g2">${panel('By analyst', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Analyst</th><th class="r">Right · 1 week</th><th class="r">Avg · 1 week</th><th class="r">Right · 1 month</th><th class="r">Weight now</th></tr></thead><tbody>${Object.keys(names).map(id => { const b = ev.byAnalyst[id], t = ev.track[id]; return `<tr><td class="key">${names[id]}</td><td class="r">${hs(b[5])}</td><td class="r">${avg(b[5])}</td><td class="r">${hs(b[21])}</td><td class="r">${t ? '× ' + t.mult.toFixed(2) : '<span class="muted">× 1 (no record)</span>'}</td></tr>`; }).join('')}</tbody></table></div>`)}
+        <div class="grid g2">${panel('By analyst', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Analyst</th><th class="r">Right · 1 week</th><th class="r">Avg · 1 week</th><th class="r">Right · 1 month</th><th>Graded on</th><th class="r">Right · own horizon</th><th class="r">Avg</th><th class="r">Weight now</th></tr></thead><tbody>${Object.keys(names).map(id => { const b = ev.byAnalyst[id], t = ev.track[id], o = b.own, hz = o.h === 63 ? '3 months' : o.h === 21 ? '1 month' : o.h === 5 ? '1 week' : o.h + ' days'; return `<tr><td class="key">${names[id]}</td><td class="r">${hs(b[5])}</td><td class="r">${avg(b[5])}</td><td class="r">${hs(b[21])}</td><td class="muted small">${hz}${o.ex ? ' vs S&P 500' : ''}</td><td class="r">${hs(o)}</td><td class="r">${avg(o)}</td><td class="r">${t ? '× ' + t.mult.toFixed(2) : '<span class="muted">× 1 (no record)</span>'}</td></tr>`; }).join('')}</tbody></table></div>`)}
           ${panel('Does conviction pay?', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Vote strength</th><th class="r">Right · 1 week</th><th class="r">Avg · 1 week</th><th class="r">Right · 1 month</th></tr></thead><tbody>${ev.buckets.map(b => `<tr><td class="key">${b.a}–${Math.min(b.b, 100)}</td><td class="r">${hs(b[5])}</td><td class="r">${avg(b[5])}</td><td class="r">${hs(b[21])}</td></tr>`).join('')}</tbody></table></div><p class="hint">If stronger votes are not right more often, the score's size carries no information and only its sign matters.</p>`)}</div>
+        ${panel('Fundamental analyst · tested on past annual reports', `<div class="toolbar"><input class="txt" id="dkFbSyms" value="${esc(APP.state.sym || '')}" placeholder="AAPL, KO, JPM…" style="width:260px"><button class="btn sm" id="dkFbGo">Test</button><button class="btn ghost sm" id="dkFbWl" title="Every stock in the watchlist">Test the watchlist</button><button class="btn ghost sm" id="dkFbClr">Clear record</button></div><div id="dkFb"></div>`)}
         ${panel('Calls', `<div class="tblwrap"><table class="tbl"><thead><tr><th>When</th><th>Symbol</th><th>Call</th><th class="r">Vote</th><th class="r">Price</th><th class="r">+1D</th><th class="r">+5D</th><th class="r">+21D</th><th>Trader</th></tr></thead><tbody>${ev.rows.slice(0, 80).map(e => { const f = h => U.isNum(e.fwd[h]) ? `<span class="${Math.sign(e.score) * e.fwd[h] > 0 && Math.abs(e.score) >= 20 ? 'up' : Math.abs(e.score) >= 20 ? 'down' : 'muted'}">${U.fmtPct(e.fwd[h], 1)}</span>` : '<span class="muted">…</span>'; return `<tr class="clk" data-sym="${esc(e.sym)}"><td class="small">${new Date(logGet().find(x => x.bar === e.t && x.sym === e.sym)?.t || e.t).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' })}${e.quick ? ' <span class="muted">q</span>' : ''}</td><td class="key">${esc(e.sym)}</td><td><span class="dk-chip ${FCLS[e.call] || ''}">${esc(e.call || e.label)}</span></td><td class="r ${scCls(e.score)}">${sc(e.score)}</td><td class="r">${px(e.price)}</td><td class="r">${f(1)}</td><td class="r">${f(5)}</td><td class="r">${f(21)}</td><td class="small">${esc(e.setup)}${e.verdict ? ' · ' + esc(e.verdict) : ''}</td></tr>`; }).join('')}</tbody></table></div><p class="hint">Green: the price moved the way the vote pointed. "q" marks quick-scan calls. Click a row to open that security.</p>`, { tools: '<button class="btn ghost sm" id="dkJCsv">CSV</button> <button class="btn ghost sm" id="dkJClr">Clear</button>' })}`;
       $('#dkJCsv').addEventListener('click', () => this.journalCsv(ev));
+      this.fundTestWire();
       $('#dkJClr').addEventListener('click', e => { const b = e.target; if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = 'Sure? Clear all'; setTimeout(() => { if (b.isConnected) { b.dataset.sure = ''; b.textContent = 'Clear'; } }, 4000); return; } U.store.set('deskJournal2', []); U.store.set('deskTrack', {}); this.renderJournal(body); });
       body.onclick = e => { const tr = e.target.closest('tr[data-sym]'); if (tr) { this.leaveTab(); this.tab = 'committee'; U.store.set('deskTab', 'committee'); $$('#dkTabs button').forEach(x => x.classList.toggle('on', x.dataset.t === 'committee')); if (!APP.setSym(tr.dataset.sym, false)) return; this.show(); } };
+    },
+    // ---------------------------------------------------------------- fundamental analyst: point-in-time test
+    // Results are pooled across every stock tested (kept in this browser), because one stock gives only 3–4 annual reports.
+    fundTestWire() {
+      const run = async syms => {
+        const out = $('#dkFb'); syms = syms.map(s => HUB.resolve(s)).filter(Boolean).slice(0, 25); if (!syms.length) return;
+        if (typeof FINCALC === 'undefined') { out.innerHTML = '<div class="empty err">The ratio engine is not loaded.</div>'; return; }
+        const bench = await soft(HUB.history('^GSPC', '1D'), 20000); if (!bench) { out.innerHTML = '<div class="empty err">Could not load the S&P 500 history to measure excess returns.</div>'; return; }
+        const pool = U.store.get('fundBT', {}), errs = [];
+        for (let i = 0; i < syms.length; i++) {
+          const s = syms[i]; if (!$('#dkFb')) return; out.innerHTML = `<div class="muted small">Replaying ${esc(s)} (${i + 1} of ${syms.length})…</div>`;
+          try {
+            const [stm, info, bars] = await Promise.all([FINCALC.load(s, 'annual'), soft(HUB.profile(s), 12000), HUB.history(s, '1D')]);
+            const r = AG.fundBacktest({ stm, ratiosFn: FINCALC.ratios, info: info || {}, bars, bench });
+            pool[s] = { sector: info && info.sector, rows: r.rows.map(x => ({ period: x.period, date: x.date, score: x.score, pe: x.pe, ex: x.ex, fwd: x.fwd, top: x.top })) };
+            if (!r.rows.length) errs.push(`${s}: no gradable report (too little price history after the reports)`);
+          } catch (e) { errs.push(`${s}: ${e.message}`); }
+        }
+        U.store.set('fundBT', pool); this.fundTestPaint(errs);
+      };
+      $('#dkFbGo').addEventListener('click', () => run($('#dkFbSyms').value.split(/[\s,]+/).filter(Boolean)));
+      $('#dkFbSyms').addEventListener('keydown', e => { if (e.key === 'Enter') $('#dkFbGo').click(); });
+      $('#dkFbWl').addEventListener('click', () => run((APP.state.watch || U.store.get('watch', []) || []).map(w => typeof w === 'string' ? w : w.sym).filter(s => HUB.meta(s).cls === 'EQ')));
+      $('#dkFbClr').addEventListener('click', () => { U.store.set('fundBT', {}); this.fundTestPaint([]); });
+      this.fundTestPaint([]);
+    },
+    fundTestPaint(errs) {
+      const out = $('#dkFb'); if (!out) return;
+      const pool = U.store.get('fundBT', {}), rows = Object.entries(pool).flatMap(([sym, v]) => (v.rows || []).map(r => ({ ...r, sym, sector: v.sector })));
+      if (!rows.length) { out.innerHTML = `<p class="hint">Replays the fundamental analyst at every past annual report of the stocks you pick, using only what was public then (statements published ~75 days after the year end, P/E at that day's price), and grades each score on the next 3, 6 and 12 months against the S&P 500. Start with a handful of stocks from different sectors.</p>${errs.map(e => `<div class="warnbox small">${esc(e)}</div>`).join('')}`; return; }
+      const sm = AG.gradeFund(rows), H = [[63, '3 months'], [126, '6 months'], [252, '12 months']], pct = v => U.isNum(v) ? (v * 100).toFixed(0) + '%' : '—';
+      const syms = Object.keys(pool).length, s63 = sm[63];
+      const verdict = !s63.n ? 'No report is old enough to grade yet.' : s63.n < 30 ? `${s63.n} graded calls across ${syms} stock${syms > 1 ? 's' : ''}: far too few to separate skill from luck (you would need about 100 for a 55% hit rate to mean something). Add more stocks.` : s63.hit >= 0.55 && s63.ic > 0.05 ? 'The analyst\'s scores have lined up with later market-relative returns: positive scores tended to beat the S&P 500.' : s63.hit <= 0.45 || s63.ic < -0.05 ? 'The analyst\'s scores have pointed the WRONG way: high scores tended to lag the market. Weight it down.' : 'No clear relation between the scores and later market-relative returns.';
+      out.innerHTML = `<div class="kvgrid c4">${H.map(([h, l]) => kv(`Right · ${l} vs S&P 500`, sm[h].n ? `${pct(sm[h].hit)} of ${sm[h].n}` : '—', sm[h].hit >= 0.55 ? 'up' : sm[h].hit < 0.45 ? 'down' : '')).join('')}${kv('Stocks · reports', `${syms} · ${rows.length}`)}
+        ${H.map(([h, l]) => kv(`Avg signed excess · ${l}`, U.isNum(sm[h].avg) ? U.fmtPct(sm[h].avg, 1) : '—', U.cls(sm[h].avg))).join('')}${kv('Rank correlation · 3m', U.isNum(sm[63].ic) ? sm[63].ic.toFixed(2) : '—', U.cls(sm[63].ic))}</div>
+        <p class="small" style="margin:8px 0">${esc(verdict)}</p>
+        <div class="tblwrap" style="max-height:340px"><table class="tbl"><thead><tr><th>Stock</th><th>Year end</th><th>Scored on</th><th class="r">Score</th><th class="r">P/E then</th><th class="r">3m vs S&P</th><th class="r">6m vs S&P</th><th class="r">12m vs S&P</th><th>Main reasons</th></tr></thead><tbody>
+        ${rows.sort((a, b) => b.date.localeCompare(a.date)).map(r => `<tr><td class="key">${esc(r.sym)}</td><td>${esc(r.period.slice(0, 7))}</td><td>${esc(r.date)}</td><td class="r ${U.cls(r.score)}">${r.score > 0 ? '+' : ''}${r.score}</td><td class="r">${U.isNum(r.pe) ? r.pe.toFixed(1) : '—'}</td>${[63, 126, 252].map(h => `<td class="r ${U.isNum(r.ex[h]) ? (Math.sign(r.score) * r.ex[h] > 0 && Math.abs(r.score) >= 10 ? 'up' : Math.abs(r.score) >= 10 ? 'down' : '') : 'muted'}">${U.isNum(r.ex[h]) ? U.fmtPct(r.ex[h], 1) : '…'}</td>`).join('')}<td class="muted small">${esc((r.top || []).join(' · '))}</td></tr>`).join('')}</tbody></table></div>
+        ${errs.map(e => `<div class="warnbox small">${esc(e)}</div>`).join('')}
+        <p class="hint">Green = the score's sign matched the return relative to the S&P 500 (scores within ±10 are not graded). Rank correlation (Spearman) above about 0.05 across many stocks is what professional quant funds consider a useful signal. Limits: Yahoo keeps only about four annual reports per company, so each stock adds three or four observations; the sector benchmarks are today's, not those of each year; reports of the same year are not independent (one market regime).</p>`;
     },
     lessons(ev, names) {
       const L = [], o5 = ev.overall[5], o21 = ev.overall[21];
@@ -13566,8 +14251,11 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
         L.push({ t: `Committee calls were right ${(o5.hit * 100).toFixed(0)}% of the time over the next week (${o5.n} graded)${o5.n < 20 ? ': too few to mean much yet' : ''}.`, k: o5.hit >= 0.55 ? 'good' : o5.hit < 0.45 ? 'warn' : 'info' });
         if (o21.n >= 10) L.push({ t: `Over a month the hit rate is ${(o21.hit * 100).toFixed(0)}% with an average signed move of ${U.fmtPct(o21.avg, 2)}.`, k: o21.avg > 0 ? 'good' : 'warn' });
       }
-      const ranked = Object.keys(names).map(id => ({ id, s: ev.byAnalyst[id][5] })).filter(x => x.s.n >= 8).sort((a, b) => b.s.hit - a.s.hit);
+      const ranked = Object.keys(names).filter(id => id !== 'fund').map(id => ({ id, s: ev.byAnalyst[id][5] })).filter(x => x.s.n >= 8).sort((a, b) => b.s.hit - a.s.hit);
       if (ranked.length >= 2) { const b = ranked[0], w = ranked[ranked.length - 1]; L.push({ t: `Best so far: the ${names[b.id]} analyst (${(b.s.hit * 100).toFixed(0)}% right over a week, ${b.s.n} calls). Weakest: ${names[w.id]} (${(w.s.hit * 100).toFixed(0)}%, ${w.s.n} calls).`, k: 'info' }); }
+      const fo = ev.byAnalyst.fund && ev.byAnalyst.fund.own;
+      if (fo && fo.n) L.push({ t: `The fundamental analyst is graded on the next 3 months against the S&P 500: right ${(fo.hit * 100).toFixed(0)}% of ${fo.n} graded calls, average ${U.fmtPct(fo.avg, 2)} vs the market${fo.n < 20 ? ' (too few to judge; see the point-in-time test below for a longer record)' : ''}.`, k: fo.n < 20 ? 'info' : fo.hit >= 0.55 ? 'good' : fo.hit < 0.45 ? 'warn' : 'info' });
+      else L.push({ t: 'No fundamental call is 3 months old yet. The point-in-time test below replays the analyst on past annual reports instead of waiting.', k: 'info' });
       const hi = ev.buckets[2][5], lo = ev.buckets[0][5];
       if (hi.n >= 8 && lo.n >= 8) L.push(hi.hit > lo.hit + 0.05 ? { t: `Strong votes (60+) were right ${(hi.hit * 100).toFixed(0)}% vs ${(lo.hit * 100).toFixed(0)}% for weak ones (20–40): conviction has carried information.`, k: 'good' } : { t: `Strong votes were not more accurate than weak ones (${(hi.hit * 100).toFixed(0)}% vs ${(lo.hit * 100).toFixed(0)}%): treat the score's size with suspicion.`, k: 'warn' });
       const syms = new Set(ev.rows.map(r => r.sym)); if (syms.size === 1 && ev.rows.length > 10) L.push({ t: 'Every call is on one security, so the record mostly reflects how that security trended. Run the desk on a varied watchlist for a fairer test.', k: 'warn' });
@@ -14406,7 +15094,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
   const S = {
     sc: 'hormuz', over: {}, h: 21, target: 'spx', day: 21, playing: false, mc: null, det: null, busy: false, cmp: ['taiwan', 'rusnato'],
     probs: U.store.get(KEY + 'p', {}), calib: null, radar: null, heat: null, radarErr: null, radarAt: 0, tilt: U.store.get(KEY + 'tilt', { on: true, k: 0.5 }), port: U.store.get(KEY + 'port', 'SPY 40000\nQQQ 20000\nXLE 10000\nGLD 10000\nEEM 20000'), pstress: null, sel: null,
-    hist: null, jumps: [], emerging: [], archive: null, auto: U.store.get(KEY + 'auto', { on: false }),
+    hist: null, jumps: [], emerging: [], archive: null, auto: U.store.get(KEY + 'auto', { on: false }), view: U.store.get(KEY + 'view', 'all'), focusSym: null,
   };
   { const sv = U.store.get(KEY, null); if (sv && C.scenario(sv.sc)) { S.sc = sv.sc; S.over = sv.over || {}; S.h = HZ.includes(sv.h) ? sv.h : 21; S.target = C.node(sv.target) ? sv.target : 'spx'; } }
   const save = () => U.store.set(KEY, { sc: S.sc, over: S.over, h: S.h, target: S.target });
@@ -14693,7 +15381,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     const safe = f => { try { f(); } catch (e) { console.error('GSIM ' + f.name, e); } };   // one broken panel must not blank the rest
     safe(drawNet); safe(() => nodeCard(S.sel || S.target)); safe(drawImpact);
     if (S.mc) safe(drawFan);
-    safe(drawTornado); safe(drawSurface); safe(drawRadar); safe(drawRiver); safe(drawMatrix);
+    safe(drawTornado); safe(drawSurface); safe(drawRadar); safe(drawRiver); safe(drawMatrix); safe(drawFocus);
     $$('#gsBrief [data-hist]').forEach(a => a.addEventListener('click', e => { e.preventDefault(); if (SCREENS_HIST()) { SCREENS_HIST().focus = a.dataset.hist; APP.open('HIST'); } }));
   }
   const SCREENS_HIST = () => APP.SCREENS.HIST;
@@ -14724,6 +15412,48 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     APP.saveFile(`agula-${S.sc}-${hl(S.h)}.csv`, lines.join('\n'));
   }
 
+  // ---------------------------------------------------------------- views: narrow the page to one question at a time
+  const VIEWS = [['all', 'ALL', 'Every panel'], ['focus', 'YOUR MARKET', 'One security under every scenario, and the chains that move it'], ['news', 'NEWS RADAR', 'Which scenarios the headlines are about right now'],
+    ['impact', 'IMPACT', 'Reading, impact table, ranges, sensitivity, comparison'], ['mech', 'MECHANICS', 'Causal network, response surface, causal river'], ['port', 'PORTFOLIO', 'Your holdings under this scenario'], ['check', 'MODEL CHECK', 'Links against market history, and the model\'s limits']];
+  const VIEW_OF = { gsBrief: 'impact focus', gsFocus: 'focus', gsRad: 'news', gsNet: 'mech', gsNode: 'mech', gsImpact: 'impact', gsFan: 'impact', gsTor: 'impact', gsSurf: 'mech', gsRiver: 'mech', gsRadar: 'impact', gsPort: 'port', gsMatBox: 'impact', gsCal: 'check', gsHow: 'check' };
+  function applyView() {
+    const v = S.view;
+    Object.entries(VIEW_OF).forEach(([id, views]) => { const el = document.getElementById(id), sec = el && el.closest('.pnl'); if (sec) sec.classList.toggle('vhide', v !== 'all' && !views.split(' ').includes(v)); });
+    $$('#gsView button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
+    // canvases sized while hidden have no width: draw again now that they are visible
+    requestAnimationFrame(() => { drawResults(); if (v === 'all' || v === 'news') drawRadarNews(); });
+  }
+  // ---------------------------------------------------------------- your market: one security under every scenario
+  function focusNode() {
+    const sym = S.focusSym || APP.state.sym || 'SPY', m = HUB.meta(sym), r = C.nodeFor(sym, m.cls, `${m.sector || ''} ${m.industry || ''}`);
+    return { sym, r, n: r ? C.node(r.id) : null };
+  }
+  function drawFocus() {
+    const box = $('#gsFocus'); if (!box) return;
+    const { sym, r, n } = focusNode(), inp = $('#gsFocusSym'); if (inp && document.activeElement !== inp) inp.value = sym;
+    $('#gsFocusT').textContent = `Your market · ${sym}${n ? ' → ' + n.label : ''}`;
+    if (!r || !n) { $('#gsFocusHow').textContent = ''; box.innerHTML = `<div class="empty small">The model has no market for ${esc(sym)} (${esc(HUB.meta(sym).cls || 'unknown class')}). Try a stock, an ETF, an index, gold, oil, the dollar or Bitcoin.</div>`; return; }
+    $('#gsFocusHow').textContent = `modelled as ${n.label}: ${r.how}`;
+    const h = S.h, ti = C.IDX[n.id], eff = effProbs();
+    const rows = C.SCENARIOS.filter(x => x.id !== 'custom' || x.id === S.sc).map(x => {
+      const o = x.id === S.sc ? S.over : {}, X = C.run(x, o).X[ti], v = X[h], ex = C.extreme(X, Math.max(h, 63)), p = x.id === 'custom' ? null : (eff[x.id] ?? priorOf(x.id)), heat = S.heat && S.heat[x.id] ? S.heat[x.id].heat : null;
+      return { x, v, ex, p, heat, w: U.isNum(p) ? p * v : null };
+    }).sort((a, b) => Math.abs(b.v) - Math.abs(a.v));
+    const ew = rows.reduce((t, q) => t + (q.w || 0), 0), worst = rows.reduce((a, b) => (b.v < a.v ? b : a)), best = rows.reduce((a, b) => (b.v > a.v ? b : a));
+    const lo = Math.min(0, ...rows.map(q => Math.min(q.v, q.ex.v))), hi = Math.max(0, ...rows.map(q => Math.max(q.v, q.ex.v))), X = x => ((x - lo) / (hi - lo || 1) * 100).toFixed(1);
+    const tp = C.topPaths(sc(), n.id, S.over, 6, 6), lab = id => esc((C.node(id) || {}).label || id);
+    const chain = p => p.nodes.map((id, k) => `<span class="${k === 0 ? 'key' : k === p.nodes.length - 1 ? '' : 'muted'}">${lab(id)}</span>`).join(' <span class="muted">→</span> ');
+    const hot = rows.filter(q => q.heat != null).sort((a, b) => b.heat - a.heat)[0];
+    box.innerHTML = `<div class="kvgrid c2">${kv(`Probability-weighted move · ${hl(h)}`, fv(n.id, ew), U.cls(ew))}${kv('Worst scenario', `${esc(worst.x.name)} ${fv(n.id, worst.v)}`, 'down')}${kv('Best scenario', `${esc(best.x.name)} ${fv(n.id, best.v)}`, best.v > 0 ? 'up' : '')}${kv('Hottest in the news', hot ? `${esc(hot.x.name)} · heat ${hot.heat}` : '—')}</div>
+      <div class="tblwrap mt"><table class="tbl gsimp"><thead><tr><th>Scenario</th><th class="r">Probability${S.tilt.on && S.heat ? ' (news-adjusted)' : ''}</th><th class="r">News heat</th><th class="r">Move at ${hl(h)}</th><th>Worst point (bar) and the ${hl(h)} value (dot)</th><th class="r">Worst point</th><th class="r">Prob. × move</th></tr></thead><tbody>
+      ${rows.map(q => `<tr class="clk ${q.x.id === S.sc ? 'self' : ''}" data-fsc="${q.x.id}"><td class="key">${esc(q.x.name)}</td><td class="r">${U.isNum(q.p) ? U.fmtPct(q.p, 1, false) : '—'}</td><td class="r ${q.heat >= 60 ? 'down' : q.heat >= 30 ? 'key' : 'muted'}">${q.heat ?? '—'}</td><td class="r ${U.cls(q.v)}"><b>${fv(n.id, q.v)}</b></td>
+        <td><div class="gsrange"><i class="zero" style="left:${X(0)}%"></i><i class="bar" style="left:${Math.min(X(0), X(q.ex.v))}%;width:${Math.max(1, Math.abs(X(q.ex.v) - X(0)))}%"></i><i class="dot" style="left:${X(q.v)}%"></i></div></td>
+        <td class="r ${U.cls(q.ex.v)}">${fv(n.id, q.ex.v)} <span class="muted small">d${q.ex.day}</span></td><td class="r ${U.cls(q.w)}">${U.isNum(q.w) ? fv(n.id, q.w) : '—'}</td></tr>`).join('')}</tbody></table></div>
+      <div class="subh mt">How “${esc(sc().name)}” reaches ${esc(n.label)} · strongest causal chains</div>
+      ${tp.paths.length ? `<table class="tbl"><tbody>${tp.paths.map(p => `<tr><td>${chain(p)}</td><td class="r ${U.cls(p.value)}" style="white-space:nowrap">${fv(n.id, p.value)}</td></tr>`).join('')}</tbody></table><p class="hint">First-order effect of each chain (shock size × the elasticities along it), ${tp.count} chains in all. Their sum ${fv(n.id, tp.linear)} ignores timing, fade and caps, so it differs from the full run. Click a scenario row to switch to it.</p>` : '<p class="muted small">No causal chain from this scenario reaches this market.</p>'}
+      <p class="hint">Each row is a full model run of that scenario at its default settings (the selected one with your edits). “Prob. × move” is the scenario's probability times its move; their sum is the probability-weighted figure above. This ranks the risks to one market; it is not a forecast of its price.</p>`;
+  }
+
   APP.register('GSIM', {
     title: 'Geopolitical scenario simulator', global: true,
     render(root) {
@@ -14741,7 +15471,9 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
             <span id="gsBusy"></span><span style="flex:1"></span>
             <button class="btn ghost sm" id="gsCsv">Export CSV</button><button class="btn ghost sm" id="gsHist">Compare with history</button>
           </div></div>
+          <div class="seg gsviews" id="gsView" role="tablist" aria-label="Show only part of the simulator">${VIEWS.map(([v, l, t]) => `<button data-v="${v}" class="${v === S.view ? 'on' : ''}" title="${esc(t)}">${l}</button>`).join('')}</div>
           ${panel('Reading', '<div class="interp" id="gsBrief"></div>', { badge: 'SCENARIO · NOT A FORECAST' })}
+          ${panel('<span id="gsFocusT">Your market</span>', `<div class="row"><label class="muted small" for="gsFocusSym">Security</label><input class="txt" id="gsFocusSym" style="width:120px" placeholder="AAPL, XOM, GLD…"><span class="muted small" id="gsFocusHow"></span></div><div id="gsFocus" class="mt"></div>`, { badge: 'EVERY SCENARIO · ONE MARKET' })}
           ${panel('Live news radar · which scenarios the headlines are about', '<div id="gsRad"></div>', { badge: 'GOOGLE NEWS · 10 MIN' })}
           <div class="grid gsnet">
             ${panel('Causal network in 3D', `<div class="cv xl gsnetcv"><canvas id="gsNet" aria-label="Three-dimensional causal network. Drag to rotate."></canvas></div>
@@ -14764,7 +15496,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
           </div>
           ${panel('All scenarios side by side', '<div id="gsMatBox"></div>', { id: 'gsMatP' })}
           ${panel('Do the model\'s links match market history?', '<p class="note">The simulator\'s elasticities are priors written from economic reasoning. This check measures the same relationships in ten years of weekly prices and flags the ones that disagree.</p><button class="btn sm" id="gsCalBtn">Check against market history</button><div id="gsCal" class="mt"></div>')}
-          ${panel('How the model works, and where it is weak', `<div class="interp"><p>Each scenario sets the size of <b>channels</b> (oil supply lost, shipping disruption, sanctions, fear, …) that build, hold and fade over time. Every channel feeds <b>macro factors</b> (oil, gas, wheat, dollar, yields, VIX, inflation, growth) and those feed <b>markets</b>, through ${C.EDGES.length} directed links, each with a size (elasticity), a delay in trading days and a confidence. Moves are softly capped so extremes cannot run away, and links with a delay can create feedback loops (dollar ↔ oil).</p>
+          ${panel('How the model works, and where it is weak', `<div class="interp" id="gsHow"><p>Each scenario sets the size of <b>channels</b> (oil supply lost, shipping disruption, sanctions, fear, …) that build, hold and fade over time. Every channel feeds <b>macro factors</b> (oil, gas, wheat, dollar, yields, VIX, inflation, growth) and those feed <b>markets</b>, through ${C.EDGES.length} directed links, each with a size (elasticity), a delay in trading days and a confidence. Moves are softly capped so extremes cannot run away, and links with a delay can create feedback loops (dollar ↔ oil).</p>
               <p>The ranges come from re-running the model 600 times with randomised link sizes (wider for low-confidence links), randomised severity, timing and fade, and market noise that scales with fear.</p>
               <p><b>Weak spots.</b> The links are priors, not estimates fitted to crises; the real world has regime changes, policy responses (stock releases, central-bank action) and second-round effects that are only roughly represented; equity moves in particular are less reliable than commodity or rate moves. Use the tornado to see which assumptions matter, the calibration table to challenge them, and the ranges (not the single path) to judge risk.</p></div>`)}
         </div></div>`;
@@ -14779,11 +15511,15 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       });
       $('#gsCmp1').addEventListener('change', e => { S.cmp[0] = e.target.value; drawRadar(); }); $('#gsCmp2').addEventListener('change', e => { S.cmp[1] = e.target.value; drawRadar(); });
       $('#gsCsv').addEventListener('click', exportCsv);
+      $('#gsView').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; S.view = b.dataset.v; U.store.set(KEY + 'view', S.view); applyView(); });
+      $('#gsFocusSym').addEventListener('keydown', e => { if (e.key !== 'Enter') return; const r = HUB.resolve(e.target.value); if (!r) { APP.toast(HUB.why(e.target.value), 'err'); return; } S.focusSym = r; if (HUB.ensureMeta) HUB.ensureMeta([r]); drawFocus(); setTimeout(drawFocus, 1500); });
+      $('#gsFocus').addEventListener('click', e => { const tr = e.target.closest('tr[data-fsc]'); if (tr) pickScenario(tr.dataset.fsc); });
       $('#gsHist').addEventListener('click', () => { const h = APP.SCREENS.HIST; if (h) { h.focusScenario = sc(); APP.open('HIST'); } });
       $('#gsCalBtn').addEventListener('click', () => calibrate().catch(e => { $('#gsCal').innerHTML = `<div class="empty small err">${esc(e.message)}</div>`; }));
       $('#gsStress').addEventListener('click', () => stress().catch(e => { $('#gsPortOut').innerHTML = `<div class="empty small err">${esc(e.message)}</div>`; }));
       $('#gsImpact').addEventListener('click', e => { const tr = e.target.closest('tr[data-t]'); if (tr) { S.target = tr.dataset.t; S.sel = null; $('#gsTarget').value = S.target; sync(); } });
       renderControls(); runDet(); S.day = Math.min(S.day || 0, 252); $('#gsDay').value = S.day; drawResults(); setBusy(); runMC(true);
+      applyView();
       drawRadarNews(); markScenarioHeat(); if (!S.heat || Date.now() - S.radarAt > 5 * 60e3) loadRadar(false);
       clearInterval(S.radT); S.radT = setInterval(() => { if (!document.hidden) loadRadar(true); }, 10 * 60e3);
     },
@@ -15010,7 +15746,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
   }
   async function faDraw(root, sym) {
     const top = $('#faTop'); top.innerHTML = '<div class="empty"><span class="spin"></span> Loading statements…</div>';
-    let j; try { j = await load(sym, FA.freq); } catch (e) { top.innerHTML = NODATA(sym, e); return; }
+    let j; try { j = await load(sym, FA.freq); if (!j || !j.statements || !j.periods) throw new Error('No financial statements came back for ' + sym + '.'); } catch (e) { top.innerHTML = NODATA(sym, e); return; }
     if (APP.state.screen !== 'FA' || APP.state.sym !== sym) return; FA.data = j;
     top.innerHTML = `<div class="row fatool"><div class="seg" id="faFreq"><button data-v="annual" class="${FA.freq === 'annual' ? 'on' : ''}">Annual</button><button data-v="quarterly" class="${FA.freq === 'quarterly' ? 'on' : ''}">Quarterly + TTM</button></div>
       <div class="seg" id="faStmt"><button data-v="income" class="${FA.stmt === 'income' ? 'on' : ''}">Income statement</button><button data-v="balance" class="${FA.stmt === 'balance' ? 'on' : ''}">Balance sheet</button><button data-v="cashflow" class="${FA.stmt === 'cashflow' ? 'on' : ''}">Cash flow</button></div>
@@ -15026,6 +15762,9 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     $('#faCsv').addEventListener('click', () => { const rows = j.statements[FA.stmt] || []; APP.saveFile(`${sym}-${FA.stmt}-${FA.freq}.csv`, ['line,' + j.periods.join(','), ...rows.map(r => '"' + r.label + '",' + r.values.map(v => v == null ? '' : v).join(','))].join('\n')); });
     faChart(j);
   }
+  // shared with DESK's fundamental analyst (and its point-in-time test): statements loader and ratio engine
+  globalThis.FINCALC = { load, ratios, line };
+
   APP.register('FA', { title: 'Financial statements', render(root, { sym }) { shell(root, 'fa'); return faDraw(root, sym); }, onSym() { APP.open('FA'); } });
 
   // ================================================================= ratio engine
@@ -16008,13 +16747,137 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
 })();
 
 /* ============================================================================
+   Agula Terminal — DAY: intraday playbook for one security
+   Today's session with VWAP bands, the opening range and the prior day's levels · the morning read ·
+   an honest opening-range-breakout backtest in R on this security's own recent sessions · gap fills ·
+   relative volume against the same time of day · time-of-day returns · a day-trade position sizer.
+   Data: Yahoo intraday bars (5-minute for about a month, 1-minute for about a week), usually delayed.
+   Engine: day_engine.js. A description of recent sessions, not a forecast and not advice.
+   ========================================================================== */
+'use strict';
+
+(() => {
+  const { panel, kv, $, $$ } = APP;
+  const esc = U.esc, D = DAYE;
+  const errBox = e => `<div class="empty err">${esc(e.message || e)}</div>`;
+  const pc = (v, d = 1) => U.isNum(v) ? (v >= 0 ? '+' : '−') + (Math.abs(v) * 100).toFixed(d) + '%' : '—';
+  const pu = (v, d = 0) => U.isNum(v) ? (v * 100).toFixed(d) + '%' : '—';
+  const r2 = v => U.isNum(v) ? (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2) + 'R' : '—';
+  const f2 = v => U.isNum(v) ? v.toFixed(2) : v === Infinity ? '∞' : '—';
+  const px = v => U.isNum(v) ? U.fmtPx(v) : '—';
+  const hm = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const mm = m => `+${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}`;
+  const DEF = { tf: '5m', minutes: 30, stop: 'opposite', target: 0, dir: 'both', costBps: 2, account: 25000, riskPct: 0.5 };
+  const cfgGet = () => ({ ...DEF, ...U.store.get('dayCfg', {}) });
+  const seg = (id, key, opts, cfg) => `<div class="seg" id="${id}">${opts.map(([v, l, t]) => `<button data-v="${v}" class="${String(cfg[key]) === String(v) ? 'on' : ''}"${t ? ` title="${esc(t)}"` : ''}>${l}</button>`).join('')}</div>`;
+  let seq = 0, S = null;
+
+  APP.register('DAY', {
+    title: 'Day trading playbook · VWAP, opening range, gaps, relative volume, time of day',
+    async render(root, { sym }) {
+      const my = ++seq, m = HUB.meta(sym), cfg = cfgGet();
+      root.innerHTML = `<div class="toolbar">
+        <span class="muted small">Bars</span>${seg('dyTf', 'tf', [['5m', '5 MIN', 'About one month of sessions'], ['1m', '1 MIN', 'About one week: fewer sessions, finer detail']], cfg)}
+        <span class="muted small">Opening range</span>${seg('dyOr', 'minutes', [[5, '5m'], [15, '15m'], [30, '30m'], [60, '60m']], cfg)}
+        <span class="muted small">Stop</span>${seg('dyStop', 'stop', [['opposite', 'OTHER SIDE'], ['mid', 'MIDDLE']], cfg)}
+        <span class="muted small">Target</span>${seg('dyTgt', 'target', [[0, 'CLOSE', 'Hold to the session close'], [1, '1R'], [2, '2R'], [3, '3R']], cfg)}
+        <span class="muted small">Side</span>${seg('dyDir', 'dir', [['both', 'BOTH'], ['long', 'LONG'], ['short', 'SHORT']], cfg)}
+        <span class="muted small">Costs/side</span><input class="num" type="number" id="dyCost" min="0" max="50" step="0.5" value="${cfg.costBps}" style="width:58px"><span class="muted small">bp</span>
+        <button class="btn ghost sm" id="dyGo">Refresh</button></div><div id="dyBody">${panel('Day trading playbook', '<div class="muted small">Loading intraday bars…</div>')}</div>`;
+      const go = async () => {
+        cfg.costBps = U.clamp(+$('#dyCost').value || 0, 0, 50); U.store.set('dayCfg', cfg);
+        $('#dyBody').innerHTML = panel('Day trading playbook', '<div class="muted small">Loading intraday bars…</div>');
+        try {
+          const bars = (await HUB.history(sym, cfg.tf)).filter(b => b.o > 0 && b.c > 0); if (my !== seq) return;
+          const a = D.analyse(bars, { cls: m.cls, minutes: cfg.minutes, stop: cfg.stop, target: cfg.target, dir: cfg.dir, costBps: cfg.costBps });
+          S = { sym, cls: m.cls, cfg, a }; this.paint();
+        } catch (e) { if (my === seq) $('#dyBody').innerHTML = panel('Day trading playbook', errBox(e)); }
+      };
+      const wire = (id, key, num) => $('#' + id).addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; cfg[key] = num ? +b.dataset.v : b.dataset.v; $$('#' + id + ' button').forEach(x => x.classList.toggle('on', x === b)); go(); });
+      wire('dyTf', 'tf'); wire('dyOr', 'minutes', true); wire('dyStop', 'stop'); wire('dyTgt', 'target', true); wire('dyDir', 'dir');
+      $('#dyGo').addEventListener('click', go); $('#dyCost').addEventListener('change', go);
+      go();
+    },
+    onSym() { APP.open('DAY'); },
+    destroy() { seq++; },
+
+    paint() {
+      const { sym, cfg, a } = S, cols = CK.colors(), T = a.today, k = T.bars.length - 1, body = $('#dyBody');
+      const tone = t => t > 0 ? 'up' : t < 0 ? 'down' : '';
+      const sum = a.sum, prof = a.prof, last = a.trades.slice(-12).reverse();
+      const status = a.live ? `<span class="up">LIVE SESSION</span> · ${T.bars.length} bars since ${hm(T.t0)}` : `<span class="muted">LAST SESSION ${esc(T.day)}</span> · market closed or feed delayed`;
+      body.innerHTML = `
+      <div class="grid g2">
+        ${panel(`${esc(sym)} · today's session`, `<p class="muted small" style="margin:0 0 6px">${status} · ${a.bm}-minute bars · ${a.done.length} completed sessions in the sample</p>
+          <div class="cv xl"><canvas id="dyPx"></canvas></div>
+          <div class="kvgrid c4 mt">${kv('Last', px(a.px))}${kv('vs prior close', pc(a.px / a.prev.c - 1, 2), U.cls(a.px / a.prev.c - 1))}${kv('Opening gap', pc(a.gap, 2), U.cls(a.gap))}${kv(a.vw.weighted ? 'vs VWAP' : 'vs TWAP', U.isNum(a.z) ? (a.z >= 0 ? '+' : '') + a.z.toFixed(1) + 'σ' : '—', U.cls(a.z))}
+          ${kv('Avg daily range', pu(a.adr, 2))}${kv('Range used', pu(a.used, 0), a.used >= 1 ? 'down' : '')}${kv('Rel. volume', a.rv && U.isNum(a.rv.now) ? a.rv.now.toFixed(2) + '×' : '—', a.rv && a.rv.now >= 1.5 ? 'up' : '')}${kv('Proj. volume', a.rv && U.isNum(a.rv.projected) ? U.fmtBig(a.rv.projected, 1) : '—')}</div>`)}
+        ${panel('Morning read', `<ul class="dyread">${a.read.map(r => `<li class="${tone(r.tone)}">${esc(r.t)}</li>`).join('')}</ul>
+          <h4 class="subh">Key levels</h4><div class="tblwrap"><table class="tbl"><thead><tr><th>Level</th><th class="r">Price</th><th class="r">From last</th></tr></thead><tbody>
+          ${a.levels.map(l => `<tr${Math.abs(l.dist) < 0.0015 ? ' class="hl"' : ''}><td class="key">${esc(l.name)}</td><td class="r">${px(l.v)}</td><td class="r ${U.cls(l.dist)}">${pc(l.dist, 2)}</td></tr>`).join('')}</tbody></table></div>`)}
+      </div>
+      <div class="grid g2">
+        ${panel(`Opening-range breakout · ${cfg.minutes}-minute range`, `<div class="kvgrid c3">${kv('Trades', String(sum.n || 0))}${kv('Win rate', pu(sum.win))}${kv('Avg per trade', r2(sum.avgR), U.cls(sum.avgR))}${kv('t-statistic', U.isNum(sum.t) ? sum.t.toFixed(2) : '—', Math.abs(sum.t) >= 2 ? U.cls(sum.t) : '')}
+          ${kv('Profit factor', f2(sum.pf))}${kv('Avg win / loss', r2(sum.avgWin) + ' / ' + r2(sum.avgLoss))}${kv('Total', r2(sum.totalR), U.cls(sum.totalR))}${kv('Drawdown', r2(sum.maxDDR), 'down')}
+          ${kv('1st half', r2(a.early.avgR), U.cls(a.early.avgR))}${kv('2nd half', r2(a.late.avgR), U.cls(a.late.avgR))}${kv('Up / down first', `${prof.upFirst} / ${prof.dnFirst}`)}${kv('Broke both', prof.n ? pu(prof.both / prof.n) : '—')}
+          ${kv('Up-breaks held', pu(prof.followUp))}${kv('Down-breaks held', pu(prof.followDn))}${kv('Median run', U.isNum(prof.medExt) ? prof.medExt.toFixed(2) + '× range' : '—')}${kv('No break', String(prof.none))}</div>
+          <div class="cv"><canvas id="dyEq"></canvas></div>
+          <p class="hint">Rule: the first bar after the range that <b>closes</b> beyond it is the signal; the trade fills at the <b>next bar's open</b>; "held" = the session closed beyond the side that broke first; "median run" = how far past the range price went, in range widths; the stop (${cfg.stop === 'mid' ? 'middle of the range' : 'other side of the range'}) is checked inside every bar and assumed hit first when a bar touches both stop and target; exit ${cfg.target ? `at ${cfg.target}R or ` : ''}at the session close; ${cfg.costBps} bp charged on each side. R = profit ÷ the risk planned at entry. With ${sum.n || 0} trades, an average under about ±0.2R is noise.</p>`)}
+        ${panel('Recent trades', last.length ? `<div class="tblwrap"><table class="tbl"><thead><tr><th>Day</th><th>Side</th><th class="r">Entry</th><th class="r">Stop</th><th class="r">Exit</th><th>Why</th><th class="r">R</th></tr></thead><tbody>
+          ${last.map(t => `<tr><td>${esc(t.day)} ${hm(t.tIn)}</td><td class="${t.side > 0 ? 'up' : 'down'}">${t.side > 0 ? 'LONG' : 'SHORT'}</td><td class="r">${px(t.entry)}</td><td class="r">${px(t.stop)}</td><td class="r">${px(t.exit)}</td><td class="muted">${t.why}</td><td class="r ${U.cls(t.R)}">${r2(t.R)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty small">No opening-range trades with these settings.</div>')}
+      </div>
+      <div class="grid g2">
+        ${panel('Relative volume · today vs the same time on past sessions', a.rv ? '<div class="cv"><canvas id="dyRv"></canvas></div><p class="hint">Cumulative volume since the open against the average of past sessions at the same minute. Above 1.5× the stock is "in play": news or flows are moving it and trends carry further. Below 0.7× moves tend to stall.</p>' : '<div class="empty small">No live session with volume (closed market, or a feed without volume such as indices and FX).</div>')}
+        ${panel('Opening gaps · how often they filled the same session', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Gap size</th><th class="r">Cases</th><th class="r">Gap-ups</th><th class="r">Filled</th><th class="r">Median time to fill</th><th class="r">Day kept going the gap's way</th></tr></thead><tbody>
+          ${a.gp.buckets.map(b => `<tr${U.isNum(a.gap) && Math.abs(a.gap) >= b.lo && Math.abs(a.gap) < b.hi ? ' class="hl"' : ''}><td class="key">${b.label}</td><td class="r">${b.n}</td><td class="r">${b.up}</td><td class="r">${pu(b.fill)}</td><td class="r">${U.isNum(b.medMins) ? Math.round(b.medMins) + ' min' : '—'}</td><td class="r">${pu(b.cont)}</td></tr>`).join('')}</tbody></table></div>
+          <p class="hint">Filled = price traded back to the prior session's close before this session ended. The highlighted row is today's gap. Small gaps usually fill; large gaps on news often do not.</p>`)}
+      </div>
+      ${panel('Time of day · average return by half-hour from the open', `<div class="cv"><canvas id="dyTod"></canvas></div>
+        <div class="tblwrap"><table class="tbl"><thead><tr><th>From the open</th>${a.tod.map(x => `<th class="r">${mm(x.from)}</th>`).join('')}</tr></thead><tbody>
+        <tr><td class="key">Hit rate (up)</td>${a.tod.map(x => `<td class="r">${pu(x.hit)}</td>`).join('')}</tr>
+        <tr><td class="key">t-stat</td>${a.tod.map(x => `<td class="r ${Math.abs(x.t) >= 2 ? U.cls(x.t) : 'muted'}">${U.isNum(x.t) ? x.t.toFixed(1) : '—'}</td>`).join('')}</tr>
+        <tr><td class="key">Volatility</td>${a.tod.map(x => `<td class="r">${pu(x.vol, 2)}</td>`).join('')}</tr></tbody></table></div>
+        <p class="hint">With ${a.done.length} sessions and ${a.tod.length} half-hours, about ${(a.tod.length * 0.05).toFixed(1)} of them would show |t| ≥ 2 by luck alone. Use this to see WHEN the stock moves (volatility row) more than which way.</p>`)}
+      ${panel('Size a day trade', `<div class="fields"><div class="field"><label>Account ($)</label><input class="num" type="number" id="dyAcct" step="1000" value="${cfg.account}"></div><div class="field"><label>Risk per trade (%)</label><input class="num" type="number" id="dyRisk" step="0.1" min="0.05" max="2" value="${cfg.riskPct}"></div>
+        <div class="field"><label>Entry</label><input class="num" type="number" id="dyEntry" step="any" value="${a.or ? +(a.px >= (a.or.hi + a.or.lo) / 2 ? a.or.hi : a.or.lo).toPrecision(6) : +a.px.toPrecision(6)}"></div><div class="field"><label>Stop</label><input class="num" type="number" id="dyStopPx" step="any" value="${a.or ? +(a.px >= (a.or.hi + a.or.lo) / 2 ? (cfg.stop === 'mid' ? (a.or.hi + a.or.lo) / 2 : a.or.lo) : (cfg.stop === 'mid' ? (a.or.hi + a.or.lo) / 2 : a.or.hi)).toPrecision(6) : ''}"></div></div><div id="dySize"></div>
+        <p class="hint">Pre-filled with today's opening-range break on the side price is on. Risk is capped at 2% of the account; the size is also capped by the account value (no margin). Slippage on a stop in a fast market can exceed the planned risk.</p>`)}
+      <p class="hint">Yahoo intraday bars are usually delayed about 15 minutes and cover only the regular session; one month of 5-minute bars is roughly 20 sessions, which is a small sample. These are measurements of recent behaviour, not forecasts.</p>`;
+
+      // today's chart: price, VWAP and bands, opening range and prior-day levels
+      const B = T.bars, vw = a.vw, ser = (f, name, color, o = {}) => ({ name, data: B.map((b, i) => [b.t, f(i)]).filter(p => U.isNum(p[1])), color, ...o });
+      const hl = [{ y: a.prev.h, color: cols.dim, label: 'prior high' }, { y: a.prev.l, color: cols.dim, label: 'prior low' }, { y: a.prev.c, color: cols.muted, label: 'prior close' }];
+      if (a.or) hl.push({ y: a.or.hi, color: cols.key, label: 'OR high', dash: [2, 3] }, { y: a.or.lo, color: cols.key, label: 'OR low', dash: [2, 3] });
+      const pad = (T.h - T.l) * 0.6, near = hl.filter(l => l.y >= T.l - pad && l.y <= T.h + pad);   // levels far from today's range would squash the chart; they stay in the table
+      const vl = a.or ? [{ x: B[a.or.end].t, color: cols.key, label: `${cfg.minutes}m` }] : [];
+      CK.xy($('#dyPx'), { series: [ser(i => B[i].c, 'Price', cols.text, { width: 1.8 }), ser(i => vw.vwap[i], vw.weighted ? 'VWAP' : 'TWAP', cols.accent, { width: 1.6 }),
+        ser(i => vw.vwap[i] + vw.sd[i], '±1σ', cols.up, { dash: [4, 4], width: 1 }), ser(i => vw.vwap[i] - vw.sd[i], '', cols.up, { dash: [4, 4], width: 1 }),
+        ser(i => vw.vwap[i] + 2 * vw.sd[i], '±2σ', cols.down, { dash: [2, 4], width: 1 }), ser(i => vw.vwap[i] - 2 * vw.sd[i], '', cols.down, { dash: [2, 4], width: 1 })],
+        hlines: near, vlines: vl, xFmt: hm, yFmt: v => U.fmtPx(v), legend: true });
+      if (sum.n) CK.xy($('#dyEq'), { series: [{ name: 'Cumulative R', data: sum.equity.map((v, i) => [i + 1, v]), color: sum.totalR >= 0 ? cols.up : cols.down, width: 2, fill: true }], hlines: [{ y: 0, color: cols.dim }], xFmt: v => '#' + Math.round(v), yFmt: v => v.toFixed(1) + 'R', legend: false });
+      if (a.rv) CK.xy($('#dyRv'), { series: [{ name: 'Relative volume', data: a.rv.curve.map(p => [p.m, p.rv]), color: cols.key, width: 2 }], hlines: [{ y: 1, color: cols.dim, label: 'normal' }, { y: 1.5, color: cols.up, label: 'in play' }], xFmt: v => mm(Math.round(v)), yFmt: v => v.toFixed(1) + '×', legend: false });
+      CK.bars($('#dyTod'), { values: a.tod.map(x => x.mean * 1e4), labels: a.tod.map(x => mm(x.from)), fmt: v => v.toFixed(1) + 'bp', colors: a.tod.map(x => Math.abs(x.t) >= 2 ? (x.mean >= 0 ? cols.up : cols.down) : cols.dim) });
+
+      const sz = () => {
+        const acct = +$('#dyAcct').value || 0, risk = U.clamp(+$('#dyRisk').value || 0, 0, 2), e = +$('#dyEntry').value, s = +$('#dyStopPx').value;
+        cfg.account = acct; cfg.riskPct = risk; U.store.set('dayCfg', cfg);
+        const p = D.size(acct, risk, e, s), side = e >= s ? 1 : -1;
+        $('#dySize').innerHTML = p ? `<div class="kvgrid c4">${kv('Side', side > 0 ? 'LONG' : 'SHORT', side > 0 ? 'up' : 'down')}${kv('Quantity', U.fmt(p.qty, 0) + (p.capped ? ' (capped by account)' : ''))}${kv('Position value', '$' + U.fmt(p.notional, 0))}${kv('Loss at stop', '−$' + U.fmt(p.risk, 0), 'down')}
+          ${kv('1R target', px(e + side * Math.abs(e - s)))}${kv('2R target', px(e + side * 2 * Math.abs(e - s)))}${kv('Stop distance', pu(Math.abs(e - s) / e, 2))}${kv('Stop vs daily range', U.isNum(a.adr) ? (Math.abs(e - s) / e / a.adr).toFixed(2) + '× ADR' : '—')}</div>` : '<div class="empty small">Enter an entry and a different stop price.</div>';
+      };
+      ['#dyAcct', '#dyRisk', '#dyEntry', '#dyStopPx'].forEach(id => $(id).addEventListener('input', sz)); sz();
+    },
+  });
+})();
+
+/* ============================================================================
    Agula Terminal — MENU directory, Bloomberg-style menu bar with dropdowns, and CALC (financial calculators)
    ========================================================================== */
 'use strict';
 
 const MENUS = [
   ['Markets', [['MON', 'Market monitor', 'World indices, yields, FX, commodities, crypto, heatmap'], ['WEI', 'World indices', 'By region with 1W / 1M / YTD / 1Y'], ['IMAP', 'Equity heatmap', 'S&P sectors sized by market cap'], ['MOST', 'Movers and volume', 'Most active, gainers, losers, 52-week highs and lows'], ['GLCO', 'Commodities', 'Energy, metals, grains, softs, livestock'], ['CRYP', 'Crypto', 'Crypto monitor'], ['CRX', 'Crypto analytics', 'Cycle, stretch, drawdown, vol cone, correlation', true], ['FX', 'Currencies', 'Cross rates, converter, carry, forwards'], ['CURVE', 'Treasury curve', 'Fitted, zero and forward curves'], ['YAS', 'Bond analytics', 'Yield, duration, convexity, spreads'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['EVTS', 'Earnings calendar', 'Reports and estimates']]],
-  ['Equity', [['DES', 'Security overview', 'Quote, statistics, profile, news', true], ['CHART', 'Chart', 'Candles, overlays, indicators, compare', true], ['FA', 'Financial statements', 'Income, balance sheet, cash flow, annual / quarterly / TTM', true], ['RATIO', 'Ratio analysis', 'Margins, returns, leverage, DuPont, Altman Z, Piotroski', true], ['DCF', 'DCF valuation', 'Cost of capital, drivers, scenarios, Excel model', true], ['OPT', 'Options chain', 'Chains, Greeks, smile and surface', true], ['DRV', 'Option strategy lab', 'Optimal strategies under your view, payoff graphs, P&L grid', true], ['FUT', 'Futures & perpetuals', 'Curve vs 1W/1M, calendar spreads, carry + trend scan, seasonality, CFTC positioning, hedge, crypto funding'], ['HDS', 'Holders and insiders', 'Institutions, funds, insider transactions', true], ['DVD', 'Dividends and splits', 'History, growth, yield, payout', true], ['SCRN', 'Screener', 'Filter 65 US large caps'], ['CORR', 'Correlation', 'Matrix, clustering, rolling'], ['NEWS', 'News', 'By theme next to the prices it moves']]],
+  ['Equity', [['DES', 'Security overview', 'Quote, statistics, profile, news', true], ['FA', 'Financial statements', 'Income, balance sheet, cash flow, annual / quarterly / TTM', true], ['RATIO', 'Ratio analysis', 'Margins, returns, leverage, DuPont, Altman Z, Piotroski', true], ['DCF', 'DCF valuation', 'Cost of capital, drivers, scenarios, Excel model', true], ['OPT', 'Options chain', 'Chains, Greeks, smile and surface', true], ['DRV', 'Option strategy lab', 'Optimal strategies under your view, payoff graphs, P&L grid', true], ['FUT', 'Futures & perpetuals', 'Curve vs 1W/1M, calendar spreads, carry + trend scan, seasonality, CFTC positioning, hedge, crypto funding'], ['HDS', 'Holders and insiders', 'Institutions, funds, insider transactions', true], ['DVD', 'Dividends and splits', 'History, growth, yield, payout', true], ['SCRN', 'Screener', 'Filter 65 US large caps'], ['CORR', 'Correlation', 'Matrix, clustering, rolling'], ['NEWS', 'News', 'By theme next to the prices it moves']]],
+  ['Technical analysis', [['CHART', 'Technical analysis', 'Chart, 23-indicator summary, pivots, support/resistance, Fibonacci, patterns, timeframes', true], ['DAY', 'Day trading playbook', 'VWAP bands, opening-range backtest, gaps, relative volume', true], ['LAB', 'Strategy lab', 'Backtest rules out of sample, walk-forward, bootstrap', true], ['MOST', 'Scanner', 'Movers, unusual volume, 52-week highs and lows'], ['IMAP', 'Sector heatmap', 'Relative strength by sector, 1D to 1Y'], ['CORR', 'Correlation', 'Matrix, clustering, rolling correlation'], ['RISK', 'Risk and beta', 'Volatility cone, drawdowns, VaR', true], ['ALRT', 'Alerts', 'Price and move alerts on your levels']]],
   ['Macro & geopolitics', [['GEO', 'Geopolitical risk map', 'Countries, sea lanes and themes from the news'], ['GSIM', 'Scenario simulator', 'Causal model with 3D network, ranges, sensitivity, portfolio stress'], ['HIST', 'History of shocks', '45 events and the measured market reaction'], ['CTRY', 'Country profile', 'World Bank macro data and shock exposure'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['CURVE', 'Treasury curve', 'Rates backdrop'], ['NEWS', 'News', 'Wire by theme']]],
   ['Portfolio & trading', [['PORT', 'Portfolio risk', 'P&L, VaR, frontier, stress tests'], ['DESK', 'Trading desk', 'Seven analysts, debate, risk desks, final call, journal, paper bots', true], ['LAB', 'Strategy lab', 'Rank strategies, walk-forward, bootstrap, regimes', true], ['RISK', 'Risk and beta', 'Regression beta, VaR, drawdown, capture, vol cone', true], ['ALRT', 'Alerts', 'Price and move alerts'], ['LP', 'Launchpad', 'Tile layouts of any functions']]],
   ['Tools', [['CALC', 'Calculators', 'Time value, loans, position size, returns, Kelly'], ['MENU', 'Function directory', 'Every function and ready-made workflows'], ['HELP', 'Help and commands', 'Command syntax and keys'], ['SET', 'Settings', 'Theme, refresh, risk-free rate, server status']]],
@@ -16024,7 +16887,8 @@ const FLOWS = [
   ['What if a chokepoint closes?', ['GSIM', 'HIST', 'GEO', 'GLCO'], 'Run the scenario, compare with the closest past episodes, check the live news map and the commodity prices.'],
   ['Which countries are exposed to an oil shock?', ['CTRY', 'GSIM', 'FX', 'WEI'], 'Profile the country, run an energy scenario, look at its currency and index.'],
   ['Value a stock', ['DES', 'FA', 'RATIO', 'DCF', 'OPT'], 'Overview, statements, ratios, then a DCF, then the option market\'s view.'],
-  ['Find a trade, then size it', ['DESK', 'LAB', 'RISK', 'DRV'], 'Let the committee argue, check the rule out of sample, measure beta and VaR, then express the view with options.'],
+  ['Read a chart properly', ['CHART', 'DAY', 'LAB', 'ALRT'], 'Technical summary and levels on several timeframes, the intraday playbook, then test the rule out of sample before trusting it, and set alerts at the levels.'],
+  ['Find a trade, then size it', ['DESK', 'LAB', 'DAY', 'RISK', 'DRV'], 'Let the committee argue, check the rule out of sample, measure beta and VaR, then express the view with options.'],
   ['Futures macro sweep', ['FUT', 'GLCO', 'GSIM'], 'FUT SCAN for carry and trend across 18 markets, COT for crowding, then the geopolitical drivers.'],
   ['Crypto positioning check', ['CRX', 'FUT', 'DESK'], 'Cycle and drawdown, funding and open interest, then the committee call.'],
   ['Stress my portfolio', ['PORT', 'GSIM', 'HIST'], 'Standard risk, then the scenario simulator\'s portfolio test, then how past shocks hit.'],
