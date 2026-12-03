@@ -21,7 +21,7 @@
   const S = {
     sc: 'hormuz', over: {}, h: 21, target: 'spx', day: 21, playing: false, mc: null, det: null, busy: false, cmp: ['taiwan', 'rusnato'],
     probs: U.store.get(KEY + 'p', {}), calib: null, radar: null, heat: null, radarErr: null, radarAt: 0, tilt: U.store.get(KEY + 'tilt', { on: true, k: 0.5 }), port: U.store.get(KEY + 'port', 'SPY 40000\nQQQ 20000\nXLE 10000\nGLD 10000\nEEM 20000'), pstress: null, sel: null,
-    hist: null, jumps: [], emerging: [], archive: null, auto: U.store.get(KEY + 'auto', { on: false }),
+    hist: null, jumps: [], emerging: [], archive: null, auto: U.store.get(KEY + 'auto', { on: false }), view: U.store.get(KEY + 'view', 'all'), focusSym: null,
   };
   { const sv = U.store.get(KEY, null); if (sv && C.scenario(sv.sc)) { S.sc = sv.sc; S.over = sv.over || {}; S.h = HZ.includes(sv.h) ? sv.h : 21; S.target = C.node(sv.target) ? sv.target : 'spx'; } }
   const save = () => U.store.set(KEY, { sc: S.sc, over: S.over, h: S.h, target: S.target });
@@ -308,7 +308,7 @@
     const safe = f => { try { f(); } catch (e) { console.error('GSIM ' + f.name, e); } };   // one broken panel must not blank the rest
     safe(drawNet); safe(() => nodeCard(S.sel || S.target)); safe(drawImpact);
     if (S.mc) safe(drawFan);
-    safe(drawTornado); safe(drawSurface); safe(drawRadar); safe(drawRiver); safe(drawMatrix);
+    safe(drawTornado); safe(drawSurface); safe(drawRadar); safe(drawRiver); safe(drawMatrix); safe(drawFocus);
     $$('#gsBrief [data-hist]').forEach(a => a.addEventListener('click', e => { e.preventDefault(); if (SCREENS_HIST()) { SCREENS_HIST().focus = a.dataset.hist; APP.open('HIST'); } }));
   }
   const SCREENS_HIST = () => APP.SCREENS.HIST;
@@ -339,6 +339,48 @@
     APP.saveFile(`agula-${S.sc}-${hl(S.h)}.csv`, lines.join('\n'));
   }
 
+  // ---------------------------------------------------------------- views: narrow the page to one question at a time
+  const VIEWS = [['all', 'ALL', 'Every panel'], ['focus', 'YOUR MARKET', 'One security under every scenario, and the chains that move it'], ['news', 'NEWS RADAR', 'Which scenarios the headlines are about right now'],
+    ['impact', 'IMPACT', 'Reading, impact table, ranges, sensitivity, comparison'], ['mech', 'MECHANICS', 'Causal network, response surface, causal river'], ['port', 'PORTFOLIO', 'Your holdings under this scenario'], ['check', 'MODEL CHECK', 'Links against market history, and the model\'s limits']];
+  const VIEW_OF = { gsBrief: 'impact focus', gsFocus: 'focus', gsRad: 'news', gsNet: 'mech', gsNode: 'mech', gsImpact: 'impact', gsFan: 'impact', gsTor: 'impact', gsSurf: 'mech', gsRiver: 'mech', gsRadar: 'impact', gsPort: 'port', gsMatBox: 'impact', gsCal: 'check', gsHow: 'check' };
+  function applyView() {
+    const v = S.view;
+    Object.entries(VIEW_OF).forEach(([id, views]) => { const el = document.getElementById(id), sec = el && el.closest('.pnl'); if (sec) sec.classList.toggle('vhide', v !== 'all' && !views.split(' ').includes(v)); });
+    $$('#gsView button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
+    // canvases sized while hidden have no width: draw again now that they are visible
+    requestAnimationFrame(() => { drawResults(); if (v === 'all' || v === 'news') drawRadarNews(); });
+  }
+  // ---------------------------------------------------------------- your market: one security under every scenario
+  function focusNode() {
+    const sym = S.focusSym || APP.state.sym || 'SPY', m = HUB.meta(sym), r = C.nodeFor(sym, m.cls, `${m.sector || ''} ${m.industry || ''}`);
+    return { sym, r, n: r ? C.node(r.id) : null };
+  }
+  function drawFocus() {
+    const box = $('#gsFocus'); if (!box) return;
+    const { sym, r, n } = focusNode(), inp = $('#gsFocusSym'); if (inp && document.activeElement !== inp) inp.value = sym;
+    $('#gsFocusT').textContent = `Your market · ${sym}${n ? ' → ' + n.label : ''}`;
+    if (!r || !n) { $('#gsFocusHow').textContent = ''; box.innerHTML = `<div class="empty small">The model has no market for ${esc(sym)} (${esc(HUB.meta(sym).cls || 'unknown class')}). Try a stock, an ETF, an index, gold, oil, the dollar or Bitcoin.</div>`; return; }
+    $('#gsFocusHow').textContent = `modelled as ${n.label}: ${r.how}`;
+    const h = S.h, ti = C.IDX[n.id], eff = effProbs();
+    const rows = C.SCENARIOS.filter(x => x.id !== 'custom' || x.id === S.sc).map(x => {
+      const o = x.id === S.sc ? S.over : {}, X = C.run(x, o).X[ti], v = X[h], ex = C.extreme(X, Math.max(h, 63)), p = x.id === 'custom' ? null : (eff[x.id] ?? priorOf(x.id)), heat = S.heat && S.heat[x.id] ? S.heat[x.id].heat : null;
+      return { x, v, ex, p, heat, w: U.isNum(p) ? p * v : null };
+    }).sort((a, b) => Math.abs(b.v) - Math.abs(a.v));
+    const ew = rows.reduce((t, q) => t + (q.w || 0), 0), worst = rows.reduce((a, b) => (b.v < a.v ? b : a)), best = rows.reduce((a, b) => (b.v > a.v ? b : a));
+    const lo = Math.min(0, ...rows.map(q => Math.min(q.v, q.ex.v))), hi = Math.max(0, ...rows.map(q => Math.max(q.v, q.ex.v))), X = x => ((x - lo) / (hi - lo || 1) * 100).toFixed(1);
+    const tp = C.topPaths(sc(), n.id, S.over, 6, 6), lab = id => esc((C.node(id) || {}).label || id);
+    const chain = p => p.nodes.map((id, k) => `<span class="${k === 0 ? 'key' : k === p.nodes.length - 1 ? '' : 'muted'}">${lab(id)}</span>`).join(' <span class="muted">→</span> ');
+    const hot = rows.filter(q => q.heat != null).sort((a, b) => b.heat - a.heat)[0];
+    box.innerHTML = `<div class="kvgrid c2">${kv(`Probability-weighted move · ${hl(h)}`, fv(n.id, ew), U.cls(ew))}${kv('Worst scenario', `${esc(worst.x.name)} ${fv(n.id, worst.v)}`, 'down')}${kv('Best scenario', `${esc(best.x.name)} ${fv(n.id, best.v)}`, best.v > 0 ? 'up' : '')}${kv('Hottest in the news', hot ? `${esc(hot.x.name)} · heat ${hot.heat}` : '—')}</div>
+      <div class="tblwrap mt"><table class="tbl gsimp"><thead><tr><th>Scenario</th><th class="r">Probability${S.tilt.on && S.heat ? ' (news-adjusted)' : ''}</th><th class="r">News heat</th><th class="r">Move at ${hl(h)}</th><th>Worst point (bar) and the ${hl(h)} value (dot)</th><th class="r">Worst point</th><th class="r">Prob. × move</th></tr></thead><tbody>
+      ${rows.map(q => `<tr class="clk ${q.x.id === S.sc ? 'self' : ''}" data-fsc="${q.x.id}"><td class="key">${esc(q.x.name)}</td><td class="r">${U.isNum(q.p) ? U.fmtPct(q.p, 1, false) : '—'}</td><td class="r ${q.heat >= 60 ? 'down' : q.heat >= 30 ? 'key' : 'muted'}">${q.heat ?? '—'}</td><td class="r ${U.cls(q.v)}"><b>${fv(n.id, q.v)}</b></td>
+        <td><div class="gsrange"><i class="zero" style="left:${X(0)}%"></i><i class="bar" style="left:${Math.min(X(0), X(q.ex.v))}%;width:${Math.max(1, Math.abs(X(q.ex.v) - X(0)))}%"></i><i class="dot" style="left:${X(q.v)}%"></i></div></td>
+        <td class="r ${U.cls(q.ex.v)}">${fv(n.id, q.ex.v)} <span class="muted small">d${q.ex.day}</span></td><td class="r ${U.cls(q.w)}">${U.isNum(q.w) ? fv(n.id, q.w) : '—'}</td></tr>`).join('')}</tbody></table></div>
+      <div class="subh mt">How “${esc(sc().name)}” reaches ${esc(n.label)} · strongest causal chains</div>
+      ${tp.paths.length ? `<table class="tbl"><tbody>${tp.paths.map(p => `<tr><td>${chain(p)}</td><td class="r ${U.cls(p.value)}" style="white-space:nowrap">${fv(n.id, p.value)}</td></tr>`).join('')}</tbody></table><p class="hint">First-order effect of each chain (shock size × the elasticities along it), ${tp.count} chains in all. Their sum ${fv(n.id, tp.linear)} ignores timing, fade and caps, so it differs from the full run. Click a scenario row to switch to it.</p>` : '<p class="muted small">No causal chain from this scenario reaches this market.</p>'}
+      <p class="hint">Each row is a full model run of that scenario at its default settings (the selected one with your edits). “Prob. × move” is the scenario's probability times its move; their sum is the probability-weighted figure above. This ranks the risks to one market; it is not a forecast of its price.</p>`;
+  }
+
   APP.register('GSIM', {
     title: 'Geopolitical scenario simulator', global: true,
     render(root) {
@@ -356,7 +398,9 @@
             <span id="gsBusy"></span><span style="flex:1"></span>
             <button class="btn ghost sm" id="gsCsv">Export CSV</button><button class="btn ghost sm" id="gsHist">Compare with history</button>
           </div></div>
+          <div class="seg gsviews" id="gsView" role="tablist" aria-label="Show only part of the simulator">${VIEWS.map(([v, l, t]) => `<button data-v="${v}" class="${v === S.view ? 'on' : ''}" title="${esc(t)}">${l}</button>`).join('')}</div>
           ${panel('Reading', '<div class="interp" id="gsBrief"></div>', { badge: 'SCENARIO · NOT A FORECAST' })}
+          ${panel('<span id="gsFocusT">Your market</span>', `<div class="row"><label class="muted small" for="gsFocusSym">Security</label><input class="txt" id="gsFocusSym" style="width:120px" placeholder="AAPL, XOM, GLD…"><span class="muted small" id="gsFocusHow"></span></div><div id="gsFocus" class="mt"></div>`, { badge: 'EVERY SCENARIO · ONE MARKET' })}
           ${panel('Live news radar · which scenarios the headlines are about', '<div id="gsRad"></div>', { badge: 'GOOGLE NEWS · 10 MIN' })}
           <div class="grid gsnet">
             ${panel('Causal network in 3D', `<div class="cv xl gsnetcv"><canvas id="gsNet" aria-label="Three-dimensional causal network. Drag to rotate."></canvas></div>
@@ -379,7 +423,7 @@
           </div>
           ${panel('All scenarios side by side', '<div id="gsMatBox"></div>', { id: 'gsMatP' })}
           ${panel('Do the model\'s links match market history?', '<p class="note">The simulator\'s elasticities are priors written from economic reasoning. This check measures the same relationships in ten years of weekly prices and flags the ones that disagree.</p><button class="btn sm" id="gsCalBtn">Check against market history</button><div id="gsCal" class="mt"></div>')}
-          ${panel('How the model works, and where it is weak', `<div class="interp"><p>Each scenario sets the size of <b>channels</b> (oil supply lost, shipping disruption, sanctions, fear, …) that build, hold and fade over time. Every channel feeds <b>macro factors</b> (oil, gas, wheat, dollar, yields, VIX, inflation, growth) and those feed <b>markets</b>, through ${C.EDGES.length} directed links, each with a size (elasticity), a delay in trading days and a confidence. Moves are softly capped so extremes cannot run away, and links with a delay can create feedback loops (dollar ↔ oil).</p>
+          ${panel('How the model works, and where it is weak', `<div class="interp" id="gsHow"><p>Each scenario sets the size of <b>channels</b> (oil supply lost, shipping disruption, sanctions, fear, …) that build, hold and fade over time. Every channel feeds <b>macro factors</b> (oil, gas, wheat, dollar, yields, VIX, inflation, growth) and those feed <b>markets</b>, through ${C.EDGES.length} directed links, each with a size (elasticity), a delay in trading days and a confidence. Moves are softly capped so extremes cannot run away, and links with a delay can create feedback loops (dollar ↔ oil).</p>
               <p>The ranges come from re-running the model 600 times with randomised link sizes (wider for low-confidence links), randomised severity, timing and fade, and market noise that scales with fear.</p>
               <p><b>Weak spots.</b> The links are priors, not estimates fitted to crises; the real world has regime changes, policy responses (stock releases, central-bank action) and second-round effects that are only roughly represented; equity moves in particular are less reliable than commodity or rate moves. Use the tornado to see which assumptions matter, the calibration table to challenge them, and the ranges (not the single path) to judge risk.</p></div>`)}
         </div></div>`;
@@ -394,11 +438,15 @@
       });
       $('#gsCmp1').addEventListener('change', e => { S.cmp[0] = e.target.value; drawRadar(); }); $('#gsCmp2').addEventListener('change', e => { S.cmp[1] = e.target.value; drawRadar(); });
       $('#gsCsv').addEventListener('click', exportCsv);
+      $('#gsView').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; S.view = b.dataset.v; U.store.set(KEY + 'view', S.view); applyView(); });
+      $('#gsFocusSym').addEventListener('keydown', e => { if (e.key !== 'Enter') return; const r = HUB.resolve(e.target.value); if (!r) { APP.toast(HUB.why(e.target.value), 'err'); return; } S.focusSym = r; if (HUB.ensureMeta) HUB.ensureMeta([r]); drawFocus(); setTimeout(drawFocus, 1500); });
+      $('#gsFocus').addEventListener('click', e => { const tr = e.target.closest('tr[data-fsc]'); if (tr) pickScenario(tr.dataset.fsc); });
       $('#gsHist').addEventListener('click', () => { const h = APP.SCREENS.HIST; if (h) { h.focusScenario = sc(); APP.open('HIST'); } });
       $('#gsCalBtn').addEventListener('click', () => calibrate().catch(e => { $('#gsCal').innerHTML = `<div class="empty small err">${esc(e.message)}</div>`; }));
       $('#gsStress').addEventListener('click', () => stress().catch(e => { $('#gsPortOut').innerHTML = `<div class="empty small err">${esc(e.message)}</div>`; }));
       $('#gsImpact').addEventListener('click', e => { const tr = e.target.closest('tr[data-t]'); if (tr) { S.target = tr.dataset.t; S.sel = null; $('#gsTarget').value = S.target; sync(); } });
       renderControls(); runDet(); S.day = Math.min(S.day || 0, 252); $('#gsDay').value = S.day; drawResults(); setBusy(); runMC(true);
+      applyView();
       drawRadarNews(); markScenarioHeat(); if (!S.heat || Date.now() - S.radarAt > 5 * 60e3) loadRadar(false);
       clearInterval(S.radT); S.radT = setInterval(() => { if (!document.hidden) loadRadar(true); }, 10 * 60e3);
     },

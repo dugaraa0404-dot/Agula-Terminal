@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 os.environ.setdefault("AGULA_DATA_DIR", "/tmp/agula_test_data")
 import agula_server as S  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

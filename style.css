@@ -679,3 +679,26 @@ i.dn, .dn { color: var(--down); }
 .dyread li.up{color:var(--up)}
 .dyread li.down{color:var(--down)}
 .tbl tr.hl td{background:color-mix(in srgb,var(--key,#f5a524) 12%,transparent)}
+
+/* CHART · technical analysis hub */
+.ta-g{margin:0 0 10px}.ta-g.big{padding-bottom:8px;border-bottom:1px solid var(--line)}
+.ta-gh{display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px}.ta-g.big .ta-gh b{font:700 16px var(--f-mono)}
+.ta-bar{display:flex;height:6px;border-radius:3px;overflow:hidden;background:var(--grid)}.ta-bar i{display:block}.ta-bar .dn{background:var(--down)}.ta-bar .nu{background:var(--muted);opacity:.45}.ta-bar .up{background:var(--up)}
+.ta-ct{display:flex;justify-content:space-between;font:11px var(--f-mono);margin-top:3px}
+.ta-links{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px}
+.ta-link{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;background:var(--bg2,transparent);border:1px solid var(--line);border-radius:6px;padding:8px 10px;color:var(--text);cursor:pointer}
+.ta-link:hover{border-color:var(--key)}.ta-link b{color:var(--key);font:600 12px var(--f-mono)}.ta-link span{font-size:12.5px}.ta-link em{font-style:normal;font-size:11px;color:var(--muted)}
+
+/* GSIM views */
+.gsviews{margin:0 0 10px;flex-wrap:wrap}
+.pnl.vhide{display:none!important}
+.grid:has(> .pnl.vhide){grid-template-columns:1fr}
+
+/* NEWS detail */
+.nfilt{gap:8px;align-items:center}
+.ntone{font:600 11px var(--f-mono);margin-right:6px}
+.ndet{margin-left:auto;color:var(--key);font-size:11px;text-decoration:none}
+.ndig{border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+.nkw{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px}
+.nkw a{color:var(--text)}
+.ndet-h{font-size:14px;line-height:1.4}.ndet-h a{color:var(--text)}

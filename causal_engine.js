@@ -494,7 +494,29 @@ const CAUSAL = (() => {
   // factors used for the portfolio stress test, and the scenario nodes that supply their shock
   const STRESS_FACTORS = [['spx', 'S&P 500'], ['oil', 'Brent'], ['usd', 'US dollar'], ['y10', '10-yr yield'], ['au', 'Gold']];
 
-  const api = { NODES, EDGES, SCENARIOS, IDX, node, scenario, params, run, monteCarlo, tornado, topPaths, surface, matrix, extreme, describe, fmtV, calibrate, CHECKS, ridge, STRESS_FACTORS, HORIZONS, HLABEL, envelope, soft };
+  // ------------------------------------------------------------------ which model node stands for a tradable symbol
+  // Direct matches first (a node's own Yahoo symbol), then common ETFs and futures, then the asset class and, for stocks,
+  // the sector and industry text (from the profile) or the exchange suffix. Returns { id, how } or null.
+  const NODE_ALIAS = { SPY: 'spx', VOO: 'spx', IVV: 'spx', 'ES=F': 'spx', '^SPX': 'spx', QQQ: 'ndx', 'NQ=F': 'ndx', SMH: 'semis', 'CL=F': 'oil', USO: 'oil', BNO: 'oil', GLD: 'au', IAU: 'au', 'SI=F': 'au',
+    EWJ: 'n225', FXI: 'hsi', MCHI: 'hsi', EWT: 'twii', TSM: 'twii', EWY: 'kospi', VGK: 'stoxx', FEZ: 'stoxx', XOP: 'energy', XLE: 'energy', KRE: 'banks', KBE: 'banks', XLF: 'banks', ITA: 'defense', JETS: 'airlines', 'NG=F': 'gas', 'ZW=F': 'wht', COPX: 'cu', 'HG=F': 'cu', EEM: 'em' };
+  function nodeFor(sym, cls, sectorText = '') {
+    const direct = NODES.find(n => n.sym === sym); if (direct) return { id: direct.id, how: 'the model tracks this symbol directly' };
+    if (NODE_ALIAS[sym] && IDX[NODE_ALIAS[sym]] != null) return { id: NODE_ALIAS[sym], how: 'a fund or future that follows this market' };
+    if (cls === 'CRYPTO' && IDX.btc != null) return { id: 'btc', how: 'crypto is modelled through Bitcoin' };
+    if (cls === 'EQ' || cls === 'ETF') {
+      const sec = sectorText || '', pick = (id, how) => IDX[id] != null ? { id, how } : null;
+      const bySec = /semiconductor/i.test(sec) ? pick('semis', 'semiconductor company') : /aerospace|defen[cs]e/i.test(sec) ? pick('defense', 'aerospace and defence company') : /airline/i.test(sec) ? pick('airlines', 'airline')
+        : /marine shipping|shipping/i.test(sec) ? pick('ship', 'shipping company') : /energy|oil|gas/i.test(sec) ? pick('energy', 'energy company') : /financial|bank|insurance/i.test(sec) ? pick('banks', 'financial company')
+        : /technology|communication/i.test(sec) ? pick('ndx', 'technology company: modelled through the Nasdaq 100') : null;
+      if (bySec) return bySec;
+      const sfx = [[/\.T$/, 'n225', 'Tokyo listing'], [/\.HK$/, 'hsi', 'Hong Kong listing'], [/\.KS$/, 'kospi', 'Seoul listing'], [/\.TW$/, 'twii', 'Taiwan listing'], [/\.(DE|PA|AS|MI|MC)$/, 'stoxx', 'euro-area listing']].find(([re, id]) => re.test(sym) && IDX[id] != null);
+      if (sfx) return { id: sfx[1], how: sfx[2] };
+      return { id: 'spx', how: 'no closer match: modelled as the broad US market' };
+    }
+    return null;
+  }
+
+  const api = { NODES, EDGES, nodeFor, NODE_ALIAS, SCENARIOS, IDX, node, scenario, params, run, monteCarlo, tornado, topPaths, surface, matrix, extreme, describe, fmtV, calibrate, CHECKS, ridge, STRESS_FACTORS, HORIZONS, HLABEL, envelope, soft };
   return api;
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = CAUSAL;

@@ -13,31 +13,11 @@ const DeskEngine = (() => {
   const std = a => { if (a.length < 2) return NaN; const m = mean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) * (x - m), 0) / (a.length - 1)); };
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
-  // ------------------------------------------------------------- indicators (arrays aligned to bars; null until warmed up)
-  function sma(v, n) { const out = new Array(v.length).fill(null); let s = 0; for (let i = 0; i < v.length; i++) { s += v[i]; if (i >= n) s -= v[i - n]; if (i >= n - 1) out[i] = s / n; } return out; }
-  function rsi(c, n = 14) {
-    const out = new Array(c.length).fill(null); if (c.length <= n) return out;
-    let g = 0, l = 0; for (let i = 1; i <= n; i++) { const d = c[i] - c[i - 1]; if (d > 0) g += d; else l -= d; }
-    g /= n; l /= n; out[n] = l === 0 ? 100 : 100 - 100 / (1 + g / l);
-    for (let i = n + 1; i < c.length; i++) { const d = c[i] - c[i - 1]; g = (g * (n - 1) + Math.max(d, 0)) / n; l = (l * (n - 1) + Math.max(-d, 0)) / n; out[i] = l === 0 ? 100 : 100 - 100 / (1 + g / l); }
-    return out;
-  }
-  function atr(b, n = 14) {
-    const out = new Array(b.length).fill(null); if (b.length <= n) return out;
-    const tr = i => Math.max(b[i].h - b[i].l, Math.abs(b[i].h - b[i - 1].c), Math.abs(b[i].l - b[i - 1].c));
-    let a = 0; for (let i = 1; i <= n; i++) a += tr(i); a /= n; out[n] = a;
-    for (let i = n + 1; i < b.length; i++) { a = (a * (n - 1) + tr(i)) / n; out[i] = a; }
-    return out;
-  }
-  function ema(v, n) { const out = new Array(v.length).fill(null); if (v.length < n) return out; const k = 2 / (n + 1); let e = mean(v.slice(0, n)); out[n - 1] = e; for (let i = n; i < v.length; i++) { e = v[i] * k + e * (1 - k); out[i] = e; } return out; }
-  function macdHist(c) {
-    const f = ema(c, 12), s = ema(c, 26), line = c.map((_, i) => f[i] != null && s[i] != null ? f[i] - s[i] : null);
-    const first = line.findIndex(x => x != null), out = new Array(c.length).fill(null); if (first < 0) return out;
-    const sig = ema(line.slice(first), 9); sig.forEach((x, j) => { if (x != null) out[first + j] = line[first + j] - x; }); return out;
-  }
+  // ------------------------------------------------------------- indicators: the terminal's one shared set in quant.js
+  const QI = typeof Q !== 'undefined' ? Q : require('./quant.js');
+  const { sma, rsi, atr, ema } = QI, macdHist = c => QI.macd(c).hist;
   // highest high / lowest low of the n bars BEFORE bar i (so a breakout is a close beyond a level known at the time)
-  const priorHigh = (b, i, n) => { let m = -Infinity; for (let j = Math.max(0, i - n); j < i; j++) m = Math.max(m, b[j].h); return m; };
-  const priorLow = (b, i, n) => { let m = Infinity; for (let j = Math.max(0, i - n); j < i; j++) m = Math.min(m, b[j].l); return m; };
+  const { priorHigh, priorLow } = QI;
 
   function indicators(bars) {
     const c = bars.map(b => b.c);

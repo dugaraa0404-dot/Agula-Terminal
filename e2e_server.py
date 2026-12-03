@@ -4,7 +4,7 @@ import sys, os, pathlib, hashlib
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 os.environ.setdefault("AGULA_DATA_DIR", "/tmp/agula_e2e_data")
 import agula_server as S  # noqa: E402
 
