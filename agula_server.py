@@ -1046,6 +1046,75 @@ def get_fx_rates() -> dict:
 
 
 # =============================================================================
+# BMKT: bond-market monitor (sovereigns, credit spreads, inflation, term premium)
+# =============================================================================
+# Sovereign 10-year yields: OECD long-term interest rates (monthly) via FRED.
+BOND_SOVEREIGNS = [  # code, name, region
+    ("US", "United States", "Americas"), ("CA", "Canada", "Americas"), ("MX", "Mexico", "Americas"),
+    ("DE", "Germany", "Europe"), ("FR", "France", "Europe"), ("IT", "Italy", "Europe"), ("ES", "Spain", "Europe"),
+    ("PT", "Portugal", "Europe"), ("GR", "Greece", "Europe"), ("NL", "Netherlands", "Europe"), ("IE", "Ireland", "Europe"),
+    ("GB", "United Kingdom", "Europe"), ("CH", "Switzerland", "Europe"), ("SE", "Sweden", "Europe"), ("NO", "Norway", "Europe"),
+    ("PL", "Poland", "Europe"), ("JP", "Japan", "Asia-Pacific"), ("KR", "South Korea", "Asia-Pacific"),
+    ("AU", "Australia", "Asia-Pacific"), ("NZ", "New Zealand", "Asia-Pacific"), ("ZA", "South Africa", "Africa"),
+]
+# US daily series: real yields, breakevens, term premium, policy, ICE BofA option-adjusted spreads.
+BOND_SERIES = {
+    "DGS3MO": "3-month Treasury", "DGS2": "2-year Treasury", "DGS10": "10-year Treasury", "DGS30": "30-year Treasury",
+    "T10Y3M": "10y − 3m spread", "T10Y2Y": "10y − 2y spread",
+    "DFII5": "5-year TIPS real yield", "DFII10": "10-year TIPS real yield",
+    "T5YIE": "5-year breakeven inflation", "T10YIE": "10-year breakeven inflation", "T5YIFR": "5y5y forward inflation",
+    "THREEFYTP10": "10-year term premium (Kim–Wright)", "DFEDTARU": "Fed funds target (upper)", "SOFR": "SOFR",
+    "BAMLC0A0CM": "US investment grade (all)", "BAMLC0A1CAAA": "AAA", "BAMLC0A2CAA": "AA", "BAMLC0A3CA": "A", "BAMLC0A4CBBB": "BBB",
+    "BAMLH0A0HYM2": "US high yield (all)", "BAMLH0A1HYBB": "BB", "BAMLH0A2HYB": "B", "BAMLH0A3HYC": "CCC & lower",
+    "BAMLEMCBPIOAS": "Emerging-market corporates", "BAMLHE00EHYIOAS": "Euro high yield",
+    "BAMLC0A0CMEY": "US IG effective yield", "BAMLH0A0HYM2EY": "US HY effective yield",
+}
+
+
+def _thin(series: list[list], daily_keep: int = 300) -> list[list]:
+    """Keep the last `daily_keep` points as they are and every 5th point before: smaller payload, same shape."""
+    if len(series) <= daily_keep:
+        return series
+    head, tail = series[:-daily_keep], series[-daily_keep:]
+    return head[::5] + tail
+
+
+def get_bond_market(deadline: float = 45) -> dict:
+    def load():
+        t0 = time.time()
+        start_d = (date.today() - timedelta(days=10 * 366)).isoformat()
+        futs_s = {sid: POOL.submit(fred_series, sid, start_d) for sid in BOND_SERIES}
+        futs_v = {c: POOL.submit(fred_series, f"IRLTLT01{c}M156N", start_d) for c, _, _ in BOND_SOVEREIGNS}
+        series, missing = {}, []
+        for sid, f in futs_s.items():
+            try:
+                s = f.result(timeout=max(0.5, deadline - (time.time() - t0)))
+            except Exception as exc:
+                log.info("bond series %s failed: %s", sid, exc)
+                s = []
+            if s:
+                series[sid] = {"label": BOND_SERIES[sid], "data": _thin(s)}
+            else:
+                missing.append(sid)
+        sov = {}
+        for code, name, region in BOND_SOVEREIGNS:
+            try:
+                s = futs_v[code].result(timeout=max(0.5, deadline - (time.time() - t0)))
+            except Exception as exc:
+                log.info("sovereign %s failed: %s", code, exc)
+                s = []
+            if s:
+                sov[code] = {"name": name, "region": region, "series": s}
+            else:
+                missing.append(f"IRLTLT01{code}M156N")
+        if not series and not sov:
+            raise SourceError("FRED did not answer for any bond series. Try again in a minute.")
+        return {"series": series, "sovereigns": sov, "missing": missing, "asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "source": "FRED (St. Louis Fed): US Treasury, TIPS, breakevens, Kim–Wright term premium, ICE BofA option-adjusted spreads; OECD long-term rates for sovereigns"}
+    return cached("bondmkt", 2 * 3600, load)
+
+
+# =============================================================================
 # Damodaran (NYU Stern) data: cost of capital and industry benchmarks for the DCF
 # =============================================================================
 # Aswath Damodaran publishes, every January, industry averages for US companies
@@ -1896,6 +1965,11 @@ def api_surface(symbol: str, spot: float):
 @app.get("/api/curve")
 def api_curve():
     return guard(get_curve)
+
+
+@app.get("/api/bonds")
+def api_bonds():
+    return guard(get_bond_market)
 
 
 @app.get("/api/macro")

@@ -24,6 +24,7 @@
         ['CURVE', 'US Treasury curve from FRED: fitted, zero and forward curves, shifts, bond calculator, key-rate durations'],
         ['FX', 'Cross rates incl. MNT, converter, forwards from interest parity, carry-to-risk, correlations'],
         ['SCRN', 'Screener of 65 US large caps with filter expressions, factor score and scatter plot'],
+        ['BMKT', 'Bond market monitor: US Treasuries, real yields, breakevens, term premium, world sovereign 10y yields and Bund spreads, credit spreads by rating with percentiles and breakeven widening, bond ETFs and MOVE, orientation scores for duration / curve / credit with the research behind each factor, carry & roll, DV01-neutral curve trades and butterflies, a duration-timing backtest, data sources and tools (also SOV, CREDIT, OAS, TIPS, RATES)'],
         ['YAS', 'Bond yield & spread analysis: price ↔ yield, yield to call/worst, Macaulay/modified/effective duration, convexity, DV01, G/Z-spread, key rates, rate shocks, horizon return, breakeven, bond portfolio with immunization, plain-language interpretation'],
         ['ECO', 'US economic calendar and FRED macro dashboard (inflation, jobs, growth, credit)'],
         ['NEWS', 'Market news by theme (Fed, inflation, geopolitics, energy, Asia, tech, crypto, Mongolia) next to the prices each theme moves'],

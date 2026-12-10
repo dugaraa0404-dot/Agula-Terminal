@@ -238,3 +238,29 @@ def test_radar_archive_and_history(client, monkeypatch, tmp_path):
     S._RADAR_ARCHIVE.clear(); S._RADAR_STATE["loaded"] = False
     assert len(S.radar_history(7)) == 2                          # reloaded from disk
     assert client.get("/api/geo/radar/history", params={"days": 99}).status_code == 422
+
+
+def test_bond_market_endpoint(client, monkeypatch):
+    calls = []
+
+    def fake_fred(sid, start=None):
+        calls.append(sid)
+        if sid == "BAMLH0A3HYC" or sid.startswith("IRLTLT01GR"):
+            raise RuntimeError("down")             # a failing series is reported, not fatal
+        return [[f"2024-{m:02d}-01", 3.0 + m / 10] for m in range(1, 13)]
+    monkeypatch.setattr(S, "fred_series", fake_fred)
+    S._CACHE.pop("bondmkt", None)
+    r = client.get("/api/bonds")
+    assert r.status_code == 200
+    j = r.json()
+    assert "DGS10" in j["series"] and j["series"]["DGS10"]["label"] == "10-year Treasury"
+    assert "DE" in j["sovereigns"] and j["sovereigns"]["DE"]["region"] == "Europe"
+    assert "BAMLH0A3HYC" in j["missing"] and "IRLTLT01GRM156N" in j["missing"]
+    assert "GR" not in j["sovereigns"]
+    S._CACHE.pop("bondmkt", None)
+
+
+def test_thin_keeps_tail():
+    s = [[str(i), i] for i in range(1000)]
+    t = S._thin(s, 300)
+    assert t[-300:] == s[-300:] and len(t) == 140 + 300

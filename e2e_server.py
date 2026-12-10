@@ -137,6 +137,31 @@ def fake_http(url, *a, **k):
 S.http_get = fake_http
 
 
+# FRED: synthetic but plausible daily/monthly series (curve tenors, spreads, breakevens, sovereign yields)
+FRED_LEVEL = {"DGS1MO": 4.3, "DGS3MO": 4.2, "DGS6MO": 4.1, "DGS1": 3.9, "DGS2": 3.6, "DGS3": 3.6, "DGS5": 3.75, "DGS7": 3.95, "DGS10": 4.15, "DGS20": 4.6, "DGS30": 4.7,
+              "T10Y3M": -0.05, "T10Y2Y": 0.55, "DFII5": 1.4, "DFII10": 1.85, "T5YIE": 2.35, "T10YIE": 2.3, "T5YIFR": 2.25, "THREEFYTP10": 0.55, "DFEDTARU": 4.0, "SOFR": 3.95,
+              "BAMLC0A0CM": 0.85, "BAMLC0A1CAAA": 0.4, "BAMLC0A2CAA": 0.55, "BAMLC0A3CA": 0.75, "BAMLC0A4CBBB": 1.05, "BAMLH0A0HYM2": 3.0, "BAMLH0A1HYBB": 1.9, "BAMLH0A2HYB": 3.0,
+              "BAMLH0A3HYC": 8.5, "BAMLEMCBPIOAS": 1.9, "BAMLHE00EHYIOAS": 3.1, "BAMLC0A0CMEY": 4.9, "BAMLH0A0HYM2EY": 6.8}
+SOV_LEVEL = {"US": 4.2, "CA": 3.2, "MX": 9.4, "DE": 2.6, "FR": 3.4, "IT": 3.5, "ES": 3.2, "PT": 3.0, "GR": 3.3, "NL": 2.8, "IE": 2.9, "GB": 4.5, "CH": 0.3, "SE": 2.5, "NO": 3.9,
+             "PL": 5.4, "JP": 1.6, "KR": 2.9, "AU": 4.3, "NZ": 4.5, "ZA": 10.2}
+
+
+def fake_fred(sid, start=None):
+    rng = np.random.default_rng(int(hashlib.md5(sid.encode()).hexdigest()[:8], 16))
+    if sid.startswith("IRLTLT01"):
+        lvl, idx = SOV_LEVEL.get(sid[8:10], 3.0), pd.date_range(end=pd.Timestamp.today().normalize() - pd.offsets.MonthBegin(2), periods=120, freq="MS")
+        vol = 0.12
+    else:
+        lvl, idx, vol = FRED_LEVEL.get(sid, 3.0), pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=2500), 0.03 if sid.startswith("BAML") else 0.04
+    walk = np.cumsum(rng.normal(0, vol * max(abs(lvl), 0.3) ** 0.5 / 3, len(idx))); walk -= walk[-1]
+    vals = lvl + walk
+    if sid.startswith("BAML"):
+        vals = np.maximum(vals, lvl * 0.4)
+    return [[d.strftime("%Y-%m-%d"), round(float(v), 4)] for d, v in zip(idx, vals)]
+S.fred_series = fake_fred
+S.treasury_year = lambda year: (_ for _ in ()).throw(RuntimeError("offline"))
+
+
 import time as _t
 def fake_jget(url, params=None, timeout=8):
     now = int(_t.time() * 1000)

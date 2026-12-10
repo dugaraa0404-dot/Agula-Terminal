@@ -1047,6 +1047,75 @@ def get_fx_rates() -> dict:
 
 
 # =============================================================================
+# BMKT: bond-market monitor (sovereigns, credit spreads, inflation, term premium)
+# =============================================================================
+# Sovereign 10-year yields: OECD long-term interest rates (monthly) via FRED.
+BOND_SOVEREIGNS = [  # code, name, region
+    ("US", "United States", "Americas"), ("CA", "Canada", "Americas"), ("MX", "Mexico", "Americas"),
+    ("DE", "Germany", "Europe"), ("FR", "France", "Europe"), ("IT", "Italy", "Europe"), ("ES", "Spain", "Europe"),
+    ("PT", "Portugal", "Europe"), ("GR", "Greece", "Europe"), ("NL", "Netherlands", "Europe"), ("IE", "Ireland", "Europe"),
+    ("GB", "United Kingdom", "Europe"), ("CH", "Switzerland", "Europe"), ("SE", "Sweden", "Europe"), ("NO", "Norway", "Europe"),
+    ("PL", "Poland", "Europe"), ("JP", "Japan", "Asia-Pacific"), ("KR", "South Korea", "Asia-Pacific"),
+    ("AU", "Australia", "Asia-Pacific"), ("NZ", "New Zealand", "Asia-Pacific"), ("ZA", "South Africa", "Africa"),
+]
+# US daily series: real yields, breakevens, term premium, policy, ICE BofA option-adjusted spreads.
+BOND_SERIES = {
+    "DGS3MO": "3-month Treasury", "DGS2": "2-year Treasury", "DGS10": "10-year Treasury", "DGS30": "30-year Treasury",
+    "T10Y3M": "10y − 3m spread", "T10Y2Y": "10y − 2y spread",
+    "DFII5": "5-year TIPS real yield", "DFII10": "10-year TIPS real yield",
+    "T5YIE": "5-year breakeven inflation", "T10YIE": "10-year breakeven inflation", "T5YIFR": "5y5y forward inflation",
+    "THREEFYTP10": "10-year term premium (Kim–Wright)", "DFEDTARU": "Fed funds target (upper)", "SOFR": "SOFR",
+    "BAMLC0A0CM": "US investment grade (all)", "BAMLC0A1CAAA": "AAA", "BAMLC0A2CAA": "AA", "BAMLC0A3CA": "A", "BAMLC0A4CBBB": "BBB",
+    "BAMLH0A0HYM2": "US high yield (all)", "BAMLH0A1HYBB": "BB", "BAMLH0A2HYB": "B", "BAMLH0A3HYC": "CCC & lower",
+    "BAMLEMCBPIOAS": "Emerging-market corporates", "BAMLHE00EHYIOAS": "Euro high yield",
+    "BAMLC0A0CMEY": "US IG effective yield", "BAMLH0A0HYM2EY": "US HY effective yield",
+}
+
+
+def _thin(series: list[list], daily_keep: int = 300) -> list[list]:
+    """Keep the last `daily_keep` points as they are and every 5th point before: smaller payload, same shape."""
+    if len(series) <= daily_keep:
+        return series
+    head, tail = series[:-daily_keep], series[-daily_keep:]
+    return head[::5] + tail
+
+
+def get_bond_market(deadline: float = 45) -> dict:
+    def load():
+        t0 = time.time()
+        start_d = (date.today() - timedelta(days=10 * 366)).isoformat()
+        futs_s = {sid: POOL.submit(fred_series, sid, start_d) for sid in BOND_SERIES}
+        futs_v = {c: POOL.submit(fred_series, f"IRLTLT01{c}M156N", start_d) for c, _, _ in BOND_SOVEREIGNS}
+        series, missing = {}, []
+        for sid, f in futs_s.items():
+            try:
+                s = f.result(timeout=max(0.5, deadline - (time.time() - t0)))
+            except Exception as exc:
+                log.info("bond series %s failed: %s", sid, exc)
+                s = []
+            if s:
+                series[sid] = {"label": BOND_SERIES[sid], "data": _thin(s)}
+            else:
+                missing.append(sid)
+        sov = {}
+        for code, name, region in BOND_SOVEREIGNS:
+            try:
+                s = futs_v[code].result(timeout=max(0.5, deadline - (time.time() - t0)))
+            except Exception as exc:
+                log.info("sovereign %s failed: %s", code, exc)
+                s = []
+            if s:
+                sov[code] = {"name": name, "region": region, "series": s}
+            else:
+                missing.append(f"IRLTLT01{code}M156N")
+        if not series and not sov:
+            raise SourceError("FRED did not answer for any bond series. Try again in a minute.")
+        return {"series": series, "sovereigns": sov, "missing": missing, "asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "source": "FRED (St. Louis Fed): US Treasury, TIPS, breakevens, Kim–Wright term premium, ICE BofA option-adjusted spreads; OECD long-term rates for sovereigns"}
+    return cached("bondmkt", 2 * 3600, load)
+
+
+# =============================================================================
 # Damodaran (NYU Stern) data: cost of capital and industry benchmarks for the DCF
 # =============================================================================
 # Aswath Damodaran publishes, every January, industry averages for US companies
@@ -1897,6 +1966,11 @@ def api_surface(symbol: str, spot: float):
 @app.get("/api/curve")
 def api_curve():
     return guard(get_curve)
+
+
+@app.get("/api/bonds")
+def api_bonds():
+    return guard(get_bond_market)
 
 
 @app.get("/api/macro")
@@ -6072,6 +6146,14 @@ i.dn, .dn { color: var(--down); }
 .nkw{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px}
 .nkw a{color:var(--text)}
 .ndet-h{font-size:14px;line-height:1.4}.ndet-h a{color:var(--text)}
+/* BMKT: bond market monitor */
+.kvgrid.c5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+@media (max-width: 900px) { .kvgrid.c5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.bmo { border: 1px solid var(--line); padding: 10px 12px; background: var(--panel); }
+.bmo .row { justify-content: space-between; }
+.bmo-l { font: 700 18px var(--f-mono); margin: 6px 0 8px; }
+.bmo-bar { position: relative; height: 8px; border-radius: 4px; background: linear-gradient(90deg, var(--down), var(--line) 50%, var(--up)); margin-bottom: 4px; }
+.bmo-bar i { position: absolute; top: -4px; width: 4px; height: 16px; margin-left: -2px; background: var(--text); border-radius: 2px; }
 
 </style>
 </head>
@@ -7383,11 +7465,12 @@ const HUB = (() => {
 
   function rf() { if (U.isNum(settings.rfOverride)) return settings.rfOverride; return rfVal ?? 0.042; }
   function saveSettings(patch) { Object.assign(settings, patch); U.store.set('settings', settings); if ('refreshSec' in patch) schedule(true); }
+  const bonds = () => get('/api/bonds', {}, 60 * 60e3);
   curve().catch(() => {});
 
   return {
     API, settings, saveSettings, resolve, why, meta: metaOf, ensureMeta, cls, RATE, NAMES,
-    track, quote, refreshQuote, history, profile, fundamentals, news, book, expirations, chain, surface, universe, macro, calendar, fxRates, sparks, search, health, curve, headlines, damodaran, dcfWorkbook, rf,
+    track, quote, refreshQuote, history, profile, fundamentals, news, book, expirations, chain, surface, universe, macro, calendar, fxRates, sparks, search, health, curve, bonds, headlines, damodaran, dcfWorkbook, rf,
     perf, earnings, geo, geoCountry, geoReaction, statements, eventStudy, country, holders, dividends, futuresRoots, futuresCurve, futuresScan, futuresCot, cryptoDerivs, geoRadar, geoRadarHistory, bot,
     onTick: fn => { listeners.add(fn); return () => listeners.delete(fn); },
     status: () => ({ lastPoll, pollErr }), src: sym => /-USD$/.test(sym) ? 'YAHOO+BINANCE' : 'YAHOO', isLive: () => true,
@@ -10452,6 +10535,242 @@ const NEWSE = (() => {
 if (typeof module !== 'undefined' && module.exports) module.exports = NEWSE;
 
 /* ============================================================================
+   Agula Terminal — BMKT engine: bond-market analytics with no DOM and no network
+   Series statistics (change, percentile, z-score) · curve regime (bull/bear steepener or
+   flattener) · recession watch from the 10y–3m spread · carry and roll-down by tenor ·
+   DV01-neutral curve trades and butterflies · credit breakeven widening · a transparent
+   "orientation" score for duration, curve and credit, built from factors that published
+   research has linked to future bond returns · a duration-timing backtest on ETF prices.
+   Loads in the browser (as BONDE) and in Node for tests. It describes conditions; it does not
+   predict prices and is not investment advice.
+   ========================================================================== */
+'use strict';
+
+const BONDE = (() => {
+  const DAY = 864e5;
+  const isNum = x => typeof x === 'number' && isFinite(x);
+  const mean = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : NaN;
+  const sd = a => { if (a.length < 2) return NaN; const m = mean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / (a.length - 1)); };
+  const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+  const ts = d => typeof d === 'number' ? d : Date.parse(String(d).length === 10 ? d + 'T00:00:00Z' : d);
+
+  /** Clean a [[date, value]] series: drop bad points, sort by date. */
+  function clean(series) {
+    return (series || []).filter(p => p && isNum(+p[1]) && isFinite(ts(p[0]))).map(p => [ts(p[0]), +p[1]]).sort((a, b) => a[0] - b[0]);
+  }
+  /** The value on or before `t` (last observation carried forward). */
+  function asOf(s, t) {
+    let lo = 0, hi = s.length - 1, best = null;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (s[m][0] <= t) { best = s[m]; lo = m + 1; } else hi = m - 1; }
+    return best;
+  }
+  /** Percentile rank (0–100) of x within the values. */
+  function pctRank(vals, x) {
+    if (!vals.length) return NaN;
+    let below = 0, eq = 0; vals.forEach(v => { if (v < x) below++; else if (v === x) eq++; });
+    return (below + 0.5 * eq) / vals.length * 100;
+  }
+
+  /** Last value, changes over 1w / 1m / 3m / 1y, and where today sits in the window's history. */
+  function stats(series, windowYears = 10) {
+    const s = clean(series); if (!s.length) return null;
+    const [tL, last] = s[s.length - 1], back = d => { const p = asOf(s, tL - d * DAY); return p && p[0] < tL ? last - p[1] : null; };
+    const win = s.filter(p => p[0] >= tL - windowYears * 365.25 * DAY).map(p => p[1]);
+    const m = mean(win), v = sd(win);
+    return { last, date: new Date(tL).toISOString().slice(0, 10), d1w: back(7), d1m: back(30), d3m: back(91), d1y: back(365),
+      pct: pctRank(win, last), z: isNum(v) && v > 0 ? (last - m) / v : NaN, min: Math.min(...win), max: Math.max(...win), mean: m,
+      from: new Date(s.find(p => p[0] >= tL - windowYears * 365.25 * DAY)[0]).toISOString().slice(0, 10), n: win.length };
+  }
+
+  /**
+   * Classify the curve move between two dates from the change in a short and a long yield (in %).
+   * Bull = yields falling, bear = rising; steepener = long minus short widening.
+   */
+  function curveRegime(dShort, dLong, thresholdBp = 5) {
+    if (!isNum(dShort) || !isNum(dLong)) return null;
+    const dS = dShort * 100, dL = dLong * 100, slope = dL - dS;          // bp
+    if (Math.abs(slope) < thresholdBp) {
+      const lvl = (dS + dL) / 2;
+      return { name: Math.abs(lvl) < thresholdBp ? 'Unchanged' : lvl < 0 ? 'Parallel rally' : 'Parallel sell-off', slopeBp: slope, levelBp: lvl,
+        read: Math.abs(lvl) < thresholdBp ? 'No clear move in level or slope.' : lvl < 0 ? 'Yields fell about equally across the curve: a pure duration rally.' : 'Yields rose about equally across the curve: a pure duration sell-off.' };
+    }
+    const steep = slope > 0, lead = Math.abs(dS) > Math.abs(dL) ? 'short' : 'long';
+    let name, read;
+    if (steep && lead === 'short' && dS < 0) { name = 'Bull steepener'; read = 'Short yields fell most: markets are pricing rate cuts (often seen as growth slows or the Fed eases).'; }
+    else if (steep && dL > 0) { name = 'Bear steepener'; read = 'Long yields rose most: term premium, inflation or supply worries are lifting the long end.'; }
+    else if (!steep && dL < 0) { name = 'Bull flattener'; read = 'Long yields fell most: demand for duration, falling inflation expectations or a flight to safety.'; }
+    else if (!steep && dS > 0) { name = 'Bear flattener'; read = 'Short yields rose most: markets are pricing a tighter Fed (typical of a hiking cycle).'; }
+    else { name = steep ? 'Steepening twist' : 'Flattening twist'; read = 'Short and long yields moved in opposite directions.'; }
+    return { name, slopeBp: slope, levelBp: (dS + dL) / 2, read };
+  }
+
+  /**
+   * Recession watch from a term spread series (10y−3m, in %). Estrella & Mishkin (1996) found the
+   * 10y−3m spread one of the best single predictors of US recessions 2–6 quarters ahead.
+   */
+  function inversionWatch(series) {
+    const s = clean(series); if (s.length < 20) return null;
+    const last = s[s.length - 1][1], inv = last < 0;
+    let start = null, deepest = 0, lastInvEnd = null, runStart = null;
+    s.forEach(([t, v]) => { if (v < 0) { if (runStart == null) runStart = t; deepest = Math.min(deepest, v); } else if (runStart != null) { lastInvEnd = t; start = runStart; runStart = null; } });
+    if (runStart != null) start = runStart;
+    const days = start != null ? ((inv ? s[s.length - 1][0] : lastInvEnd) - start) / DAY : 0;
+    const sinceEnd = !inv && lastInvEnd ? (s[s.length - 1][0] - lastInvEnd) / DAY : null;
+    let phase, read;
+    if (inv) { phase = 'Inverted'; read = `The curve has been inverted for about ${Math.round(days / 30.4)} months. Historically US recessions followed inversions with a lag of roughly 6–24 months; the signal says the policy rate is restrictive, not when a downturn starts.`; }
+    else if (sinceEnd != null && sinceEnd < 730) { phase = 'Re-steepened after inversion'; read = `The spread turned positive about ${Math.round(sinceEnd / 30.4)} months ago after an inversion of about ${Math.round(days / 30.4)} months. In past cycles recessions often began around or after the un-inversion, usually as the Fed cut; watch labour data.`; }
+    else { phase = 'Normal (upward sloping)'; read = 'The curve slopes upward: no recession signal from the term spread.'; }
+    return { last, inverted: inv, phase, read, deepest, months: days / 30.4, sinceEndMonths: sinceEnd != null ? sinceEnd / 30.4 : null };
+  }
+
+  /** Modified duration of a par bond (semi-annual) with maturity t years and yield y (decimal). */
+  function parDuration(t, y) {
+    if (t <= 0) return 0; if (Math.abs(y) < 1e-9) return t;
+    const f = 2, n = t * f, v = Math.pow(1 + y / f, -n);
+    return (1 - v) / y;
+  }
+  /** Linear interpolation on [[t, y]] sorted by t (flat beyond the ends). */
+  function interp(curve, t) {
+    const c = curve; if (!c.length) return NaN; if (t <= c[0][0]) return c[0][1]; if (t >= c[c.length - 1][0]) return c[c.length - 1][1];
+    for (let i = 1; i < c.length; i++) if (t <= c[i][0]) { const [t0, y0] = c[i - 1], [t1, y1] = c[i]; return y0 + (y1 - y0) * (t - t0) / (t1 - t0); }
+    return NaN;
+  }
+
+  /**
+   * Carry and roll-down over `h` years for each tenor of a par curve (yields as decimals), financed at `funding`.
+   * carry = (yield − funding)·h; roll = (y(t) − y(t−h))·D(t−h): the price gain if the curve's shape stays the same.
+   * breakeven = how many bp yields can rise before carry + roll is lost (total ÷ duration).
+   */
+  function carryRoll(curve, funding, h = 0.25) {
+    const c = [...curve].filter(p => isNum(p[0]) && isNum(p[1])).sort((a, b) => a[0] - b[0]);
+    return c.filter(p => p[0] > h + 1e-9).map(([t, y]) => {
+      const yRolled = interp(c, t - h), D = parDuration(t, y), Dh = parDuration(t - h, yRolled);
+      const carry = (y - funding) * h, roll = (y - yRolled) * Dh, total = carry + roll;
+      return { t, y, D, carry, roll, total, perDur: total / D, beBp: total / Dh * 1e4 };
+    });
+  }
+
+  /**
+   * DV01-neutral two-leg curve trade. Steepener: buy the short leg, sell the long leg, sized so a parallel
+   * move nets to zero. `dv01Target` is the dollar DV01 of each leg. Flattener is the reverse.
+   */
+  function curveTrade(short, long, dv01Target = 10000, kind = 'steepener') {
+    const dvS = short.D * 1e-4, dvL = long.D * 1e-4;            // per $1 notional
+    const nS = dv01Target / dvS, nL = dv01Target / dvL, sign = kind === 'steepener' ? 1 : -1;
+    const spreadBp = (long.y - short.y) * 1e4;
+    return { kind, shortNotional: sign * nS, longNotional: -sign * nL, ratio: nS / nL, spreadBp, pnlPerBp: dv01Target,
+      read: `${kind === 'steepener' ? 'Buy' : 'Sell'} ${fmtM(nS)} of the ${short.t}y and ${kind === 'steepener' ? 'sell' : 'buy'} ${fmtM(nL)} of the ${long.t}y. A parallel move nets to about zero; each 1bp ${kind === 'steepener' ? 'widening' : 'narrowing'} of the ${short.t}s${long.t}s spread (now ${spreadBp.toFixed(0)}bp) makes about $${Math.round(dv01Target).toLocaleString('en-US')}.` };
+  }
+  /** 50/50 DV01-weighted butterfly: long the wings, short the body (or the reverse). Fly = 2·body − wings, in bp. */
+  function butterfly(w1, body, w2, dv01Body = 10000) {
+    const fly = (2 * body.y - w1.y - w2.y) * 1e4;
+    return { flyBp: fly, bodyNotional: -dv01Body / (body.D * 1e-4), w1Notional: dv01Body / 2 / (w1.D * 1e-4), w2Notional: dv01Body / 2 / (w2.D * 1e-4),
+      read: `${w1.t}s${body.t}s${w2.t}s fly = ${fly.toFixed(0)}bp. ${fly > 0 ? 'The belly is cheap (yields more than the wings): receiving the belly / selling the wings profits if it richens.' : 'The belly is rich (yields less than the wings): paying the belly profits if it cheapens.'}` };
+  }
+  const fmtM = n => '$' + (Math.abs(n) / 1e6).toFixed(1) + 'm';
+
+  /** How much a spread can widen (bp) over `h` years before the extra carry is wiped out. */
+  function creditBreakeven(oasPct, duration, h = 1) {
+    if (!isNum(oasPct) || !isNum(duration) || duration <= 0) return NaN;
+    return oasPct * 100 * h / duration;
+  }
+
+  /**
+   * Orientation: transparent factor scores in [−1, 1]. Each factor carries its value, contribution and
+   * the research that motivates it. Missing inputs are skipped, never guessed.
+   * inputs: { y10:stats, y2:stats, y3m:stats, real10:stats, be10:stats, tp10:stats, ff:number, hy:stats, ig:stats, ccc:stats, bb:stats, t10y3m:stats }
+   */
+  function orientation(x) {
+    const F = (group, name, raw, score, why, ref) => ({ group, name, raw, score: clamp(score, -1, 1), why, ref });
+    const out = [];
+    const ok = s => s && isNum(s.last);
+    // ---- duration (positive = favour longer duration)
+    if (ok(x.y10) && isNum(x.y10.d3m)) out.push(F('duration', '10y yield trend (3 months)', `${x.y10.d3m >= 0 ? '+' : ''}${(x.y10.d3m * 100).toFixed(0)}bp`, -x.y10.d3m / 0.5,
+      x.y10.d3m < 0 ? 'Yields are trending down: bond prices have positive momentum.' : 'Yields are trending up: bond prices have negative momentum.', 'Time-series momentum in bond futures (Moskowitz, Ooi & Pedersen 2012; Asness, Moskowitz & Pedersen 2013).'));
+    if (ok(x.t10y3m)) out.push(F('duration', 'Term spread 10y − 3m', `${(x.t10y3m.last * 100).toFixed(0)}bp`, x.t10y3m.last / 1.5,
+      x.t10y3m.last > 0 ? 'A steep curve has historically meant higher expected excess returns on long bonds.' : 'An inverted curve has historically meant low excess returns for extending duration (you give up carry).', 'Slope and forward rates predict bond excess returns (Fama & Bliss 1987; Campbell & Shiller 1991; Cochrane & Piazzesi 2005).'));
+    if (ok(x.tp10)) out.push(F('duration', 'Term premium 10y (Kim–Wright)', `${(x.tp10.last * 100).toFixed(0)}bp · pct ${x.tp10.pct.toFixed(0)}`, (x.tp10.pct - 50) / 50,
+      x.tp10.pct > 50 ? 'Investors are paid more than usual for holding duration risk.' : 'Investors are paid less than usual for duration risk: long bonds are expensive.', 'Term-premium models (Kim & Wright 2005; Adrian, Crump & Moench 2013).'));
+    if (ok(x.real10)) out.push(F('duration', '10y real yield (TIPS)', `${x.real10.last.toFixed(2)}% · pct ${x.real10.pct.toFixed(0)}`, (x.real10.pct - 50) / 50,
+      x.real10.pct > 50 ? 'Real yields are high versus their history: bonds look cheap on valuation.' : 'Real yields are low versus their history: bonds look expensive on valuation.', 'Value in fixed income: yields relative to history/inflation (Asness, Moskowitz & Pedersen 2013; Brooks & Moskowitz 2017).'));
+    if (ok(x.y2) && isNum(x.ff)) { const gap = x.y2.last - x.ff; out.push(F('duration', '2y yield vs fed funds', `${gap >= 0 ? '+' : ''}${(gap * 100).toFixed(0)}bp`, -gap / 0.75,
+      gap < 0 ? 'The 2-year sits below the policy rate: the market prices cuts, which has supported bond returns when it came true.' : 'The 2-year sits above the policy rate: the market prices hikes or no cuts.', 'Expectations hypothesis: the 2y ≈ expected average policy rate plus a small premium.')); }
+    if (ok(x.be10) && isNum(x.be10.d3m)) out.push(F('duration', '10y breakeven inflation trend', `${x.be10.d3m >= 0 ? '+' : ''}${(x.be10.d3m * 100).toFixed(0)}bp (3m)`, -x.be10.d3m / 0.3,
+      x.be10.d3m > 0 ? 'Inflation expectations are rising: a headwind for nominal bonds.' : 'Inflation expectations are falling: a tailwind for nominal bonds.', 'Breakevens = nominal − TIPS yield: market-implied inflation plus a risk premium.'));
+    // ---- curve (positive = favour steepeners)
+    if (ok(x.t10y3m)) out.push(F('curve', 'Curve slope vs history', `${(x.t10y3m.last * 100).toFixed(0)}bp · pct ${x.t10y3m.pct.toFixed(0)}`, (50 - x.t10y3m.pct) / 50,
+      x.t10y3m.pct < 50 ? 'The curve is flatter than usual: slope has tended to mean-revert, favouring steepeners.' : 'The curve is steeper than usual: further steepening has less room.', 'Level, slope and curvature explain almost all curve moves; slope mean-reverts over cycles (Litterman & Scheinkman 1991).'));
+    if (ok(x.y2) && isNum(x.ff)) { const gap = x.y2.last - x.ff; out.push(F('curve', 'Policy path priced in', `${(gap * 100).toFixed(0)}bp`, -gap / 0.75,
+      gap < 0 ? 'Cuts priced: easing cycles have usually produced bull steepeners.' : 'Hikes / hold priced: tightening cycles have usually produced bear flatteners.', 'Fed cycles and the curve: easing steepens from the front end.')); }
+    if (ok(x.tp10) && isNum(x.tp10.d3m)) out.push(F('curve', 'Term premium trend', `${x.tp10.d3m >= 0 ? '+' : ''}${(x.tp10.d3m * 100).toFixed(0)}bp (3m)`, x.tp10.d3m / 0.3,
+      x.tp10.d3m > 0 ? 'A rising term premium lifts the long end most (bear steepening pressure).' : 'A falling term premium compresses the long end (flattening pressure).', 'Term premium drives most long-end moves not explained by policy expectations (Adrian, Crump & Moench 2013).'));
+    // ---- credit (positive = favour taking credit risk)
+    if (ok(x.hy)) out.push(F('credit', 'High-yield spread (value)', `${(x.hy.last * 100).toFixed(0)}bp · pct ${x.hy.pct.toFixed(0)}`, (x.hy.pct - 50) / 50,
+      x.hy.pct > 50 ? 'Spreads are wider than usual: you are paid well for default risk.' : 'Spreads are tight versus history: little cushion if defaults rise.', 'Credit spreads mean-revert; wide spreads have preceded higher excess returns (e.g., Gilchrist & Zakrajšek 2012 on spreads and the cycle).'));
+    if (ok(x.hy) && isNum(x.hy.d3m)) out.push(F('credit', 'High-yield spread trend (3 months)', `${x.hy.d3m >= 0 ? '+' : ''}${(x.hy.d3m * 100).toFixed(0)}bp`, -x.hy.d3m / 0.75,
+      x.hy.d3m > 0 ? 'Spreads are widening: credit stress is building.' : 'Spreads are tightening: risk appetite is healthy.', 'Spread momentum and the excess bond premium lead activity (Gilchrist & Zakrajšek 2012).'));
+    if (ok(x.ccc) && ok(x.bb) && x.bb.last > 0) { const r = x.ccc.last / x.bb.last; out.push(F('credit', 'CCC ÷ BB spread ratio (quality)', r.toFixed(2) + '×', (4 - r) / 2,
+      r > 4 ? 'The weakest borrowers pay far more than solid high-yield names: markets are discriminating hard (late-cycle stress).' : 'The quality gap is moderate: no sign of a flight to quality inside high yield.', 'Quality decompression precedes default waves (rating-agency default studies; Moody\'s / S&P annual default reports).')); }
+    if (ok(x.t10y3m)) out.push(F('credit', 'Recession signal (10y − 3m)', x.t10y3m.last < 0 ? 'inverted' : 'positive', x.t10y3m.last < 0 ? -0.6 : 0.2,
+      x.t10y3m.last < 0 ? 'An inverted curve has preceded every US recession since the late 1960s: be selective with credit.' : 'No inversion: the term spread is not flashing a recession.', 'Estrella & Mishkin (1996); New York Fed recession-probability model.'));
+    const groups = {};
+    ['duration', 'curve', 'credit'].forEach(g => {
+      const fs = out.filter(f => f.group === g), sc = fs.length ? mean(fs.map(f => f.score)) : NaN;
+      const lab = !isNum(sc) ? 'No data' : g === 'duration' ? (sc > 0.25 ? 'Long duration' : sc < -0.25 ? 'Short duration' : 'Neutral duration') : g === 'curve' ? (sc > 0.25 ? 'Steepener bias' : sc < -0.25 ? 'Flattener bias' : 'Neutral curve') : (sc > 0.25 ? 'Add credit risk' : sc < -0.25 ? 'Reduce credit risk' : 'Neutral credit');
+      groups[g] = { score: sc, label: lab, n: fs.length, agree: fs.length ? fs.filter(f => Math.sign(f.score) === Math.sign(sc)).length / fs.length : NaN };
+    });
+    return { factors: out, groups };
+  }
+
+  /** Monthly closes (last bar of each calendar month) from {t, c} bars. */
+  function monthly(bars) {
+    const out = []; (bars || []).forEach(b => { const d = new Date(b.t), k = d.getUTCFullYear() * 12 + d.getUTCMonth(); if (out.length && out[out.length - 1].k === k) out[out.length - 1] = { k, t: b.t, c: b.c }; else out.push({ k, t: b.t, c: b.c }); });
+    return out;
+  }
+  /** Performance statistics of monthly returns. */
+  function perf(rets) {
+    if (!rets.length) return null;
+    let eq = 1, peak = 1, mdd = 0; const curve = rets.map(r => { eq *= 1 + r; peak = Math.max(peak, eq); mdd = Math.min(mdd, eq / peak - 1); return eq; });
+    const yrs = rets.length / 12, cagr = Math.pow(eq, 1 / yrs) - 1, vol = sd(rets) * Math.sqrt(12);
+    return { cagr, vol, sharpe: vol > 0 ? (mean(rets) * 12) / vol : NaN, mdd, total: eq - 1, curve, hit: rets.filter(r => r > 0).length / rets.length };
+  }
+  /**
+   * Duration-timing rule on monthly closes: hold the long-duration fund when its `lookback`-month return beats the
+   * short fund's (time-series momentum in duration), otherwise hold the short fund. The signal uses month-end
+   * closes and is applied to the following month: no look-ahead. `costBp` is charged on each switch.
+   */
+  function durationTiming(longBars, shortBars, lookback = 3, costBp = 5) {
+    const L = monthly(longBars), S = monthly(shortBars), sm = new Map(S.map(x => [x.k, x]));
+    const rows = L.filter(x => sm.has(x.k)).map(x => ({ k: x.k, t: x.t, l: x.c, s: sm.get(x.k).c }));
+    if (rows.length < lookback + 13) return null;
+    const strat = [], bh = [], sh = [], months = [], pos = [];
+    let prev = null, switches = 0;
+    for (let i = lookback; i < rows.length - 1; i++) {
+      const momL = rows[i].l / rows[i - lookback].l - 1, momS = rows[i].s / rows[i - lookback].s - 1, hold = momL > momS ? 'long' : 'short';
+      const rL = rows[i + 1].l / rows[i].l - 1, rS = rows[i + 1].s / rows[i].s - 1;
+      let r = hold === 'long' ? rL : rS; if (prev && prev !== hold) { r -= costBp / 1e4; switches++; } prev = hold;
+      strat.push(r); bh.push(rL); sh.push(rS); months.push(rows[i + 1].t); pos.push(hold);
+    }
+    const lastI = rows.length - 1, nowHold = rows[lastI].l / rows[lastI - lookback].l - 1 > rows[lastI].s / rows[lastI - lookback].s - 1 ? 'long' : 'short';
+    return { strat: perf(strat), longBH: perf(bh), shortBH: perf(sh), months, pos, switches, now: nowHold, timeInLong: pos.filter(p => p === 'long').length / pos.length };
+  }
+
+  /** Sovereign table: latest yield, change over 1/12 months, spread to a benchmark country (bp). */
+  function sovereigns(map, benchmark = 'US') {
+    const bench = map[benchmark] ? clean(map[benchmark].series) : [];
+    return Object.entries(map).map(([code, o]) => {
+      const s = clean(o.series); if (!s.length) return null;
+      const st = stats(o.series, 10), [t] = s[s.length - 1], b = asOf(bench, t);
+      const de = map.DE ? asOf(clean(map.DE.series), t) : null;
+      return { code, name: o.name, region: o.region, ...st, spreadBp: b ? (st.last - b[1]) * 100 : null, vsBundBp: de ? (st.last - de[1]) * 100 : null, spark: s.slice(-36).map(p => p[1]) };
+    }).filter(Boolean).sort((a, b) => b.last - a.last);
+  }
+
+  return { clean, asOf, pctRank, stats, curveRegime, inversionWatch, parDuration, interp, carryRoll, curveTrade, butterfly, creditBreakeven, orientation, monthly, perf, durationTiming, sovereigns };
+})();
+if (typeof module !== 'undefined' && module.exports) module.exports = BONDE;
+
+/* ============================================================================
    Agula Terminal — shell: command line, router, watchlist, tape, alerts
    ========================================================================== */
 'use strict';
@@ -10469,11 +10788,11 @@ const APP = (() => {
   const ALIAS = { GP: 'CHART', G: 'CHART', GIP: 'CHART', CN: 'DES', Q: 'DES', QUOTE: 'DES', VAL: 'DCF', VALUE: 'DCF', OPTIONS: 'OPT', OMON: 'OPT', RISK: 'PORT', PRT: 'PORT', YC: 'CURVE', FI: 'CURVE', GC: 'CURVE',
     FXC: 'FX', WCRS: 'FX', SCREEN: 'SCRN', EQS: 'SCRN', CAL: 'ECO', CALENDAR: 'ECO', MACRO: 'ECO', ECOW: 'ECO', MARKET: 'MON', TOP: 'NEWS', N: 'NEWS', HEADLINES: 'NEWS', WIRE: 'NEWS', SETTINGS: 'SET', '?': 'HELP',
     LAUNCHPAD: 'LP', BLP: 'LP', HEAT: 'IMAP', HEATMAP: 'IMAP', MOVERS: 'MOST', ACTIVE: 'MOST', ERN: 'EVTS', EARNINGS: 'EVTS', EA: 'EVTS', COMM: 'GLCO', COMMODITIES: 'GLCO', BTMM: 'CURVE',
-    CRYPTOS: 'CRYP', COINS: 'CRYP', COR: 'CORR', CORRELATION: 'CORR', MAP: 'GEO', GEOPOLITICS: 'GEO', GPR: 'GEO', ALERTS: 'ALRT', ALRTS: 'ALRT', BOND: 'YAS', BONDS: 'YAS', YA: 'YAS', DUR: 'YAS', DURATION: 'YAS', BOND_CALC: 'YAS', TRADE: 'DESK', BOT: 'DESK', BOTS: 'DESK', PAPER: 'DESK', EMSX: 'DESK', AGENT: 'DESK', AGENTS: 'DESK', BT: 'LAB', BACKTEST: 'LAB', STRAT: 'LAB', STRATEGY: 'LAB', STRATEGIES: 'LAB', OSA: 'DRV', OV: 'DRV', OPTSTRAT: 'DRV', STRATEGIES_OPT: 'DRV', DERIV: 'DRV', DERIVATIVES: 'DRV', FUTURES: 'FUT', CT: 'FUT', TERM: 'FUT', BASIS: 'FUT', PERP: 'FUT', PERPS: 'FUT', FUNDING: 'FUT', COT: 'FUT', CFTC: 'FUT', SEAS: 'FUT', SEASONALITY: 'FUT', CARRY: 'FUT', BETA: 'RISK', VAR: 'RISK', HRA: 'RISK', DRAWDOWN: 'RISK', CRYPTOA: 'CRX', ONCHAIN: 'CRX', HALVING: 'CRX', WORLD: 'WEI', INDICES: 'WEI', COMMITTEE: 'DESK', TA: 'CHART', TECH: 'CHART', TECHNICAL: 'CHART', TECHNICALS: 'CHART', PIVOT: 'CHART', PIVOTS: 'CHART', FIB: 'CHART', ICHIMOKU: 'CHART', PATTERNS: 'CHART', DAYTRADE: 'DAY', INTRADAY: 'DAY', ORB: 'DAY', VWAP: 'DAY', RVOL: 'DAY', GAPS: 'DAY', VERDICT: 'DESK', TRADEDESK: 'DESK',
+    CRYPTOS: 'CRYP', COINS: 'CRYP', COR: 'CORR', CORRELATION: 'CORR', MAP: 'GEO', GEOPOLITICS: 'GEO', GPR: 'GEO', ALERTS: 'ALRT', ALRTS: 'ALRT', BOND: 'YAS', BONDS: 'YAS', YA: 'YAS', DUR: 'YAS', DURATION: 'YAS', BOND_CALC: 'YAS', BMON: 'BMKT', BONDMKT: 'BMKT', BONDMARKET: 'BMKT', FIM: 'BMKT', SOV: 'BMKT', SOVEREIGN: 'BMKT', SOVEREIGNS: 'BMKT', WGB: 'BMKT', CREDIT: 'BMKT', SPREADS: 'BMKT', OAS: 'BMKT', BREAKEVEN: 'BMKT', BREAKEVENS: 'BMKT', TIPS: 'BMKT', TERMPREMIUM: 'BMKT', RATES: 'BMKT', TRADE: 'DESK', BOT: 'DESK', BOTS: 'DESK', PAPER: 'DESK', EMSX: 'DESK', AGENT: 'DESK', AGENTS: 'DESK', BT: 'LAB', BACKTEST: 'LAB', STRAT: 'LAB', STRATEGY: 'LAB', STRATEGIES: 'LAB', OSA: 'DRV', OV: 'DRV', OPTSTRAT: 'DRV', STRATEGIES_OPT: 'DRV', DERIV: 'DRV', DERIVATIVES: 'DRV', FUTURES: 'FUT', CT: 'FUT', TERM: 'FUT', BASIS: 'FUT', PERP: 'FUT', PERPS: 'FUT', FUNDING: 'FUT', COT: 'FUT', CFTC: 'FUT', SEAS: 'FUT', SEASONALITY: 'FUT', CARRY: 'FUT', BETA: 'RISK', VAR: 'RISK', HRA: 'RISK', DRAWDOWN: 'RISK', CRYPTOA: 'CRX', ONCHAIN: 'CRX', HALVING: 'CRX', WORLD: 'WEI', INDICES: 'WEI', COMMITTEE: 'DESK', TA: 'CHART', TECH: 'CHART', TECHNICAL: 'CHART', TECHNICALS: 'CHART', PIVOT: 'CHART', PIVOTS: 'CHART', FIB: 'CHART', ICHIMOKU: 'CHART', PATTERNS: 'CHART', DAYTRADE: 'DAY', INTRADAY: 'DAY', ORB: 'DAY', VWAP: 'DAY', RVOL: 'DAY', GAPS: 'DAY', VERDICT: 'DESK', TRADEDESK: 'DESK',
     FIN: 'FA', FS: 'FA', FINANCIALS: 'FA', STATEMENTS: 'FA', RATIOS: 'RATIO', FSA: 'RATIO', ALTMAN: 'RATIO', PIOTROSKI: 'RATIO', DUPONT: 'RATIO', HOLDERS: 'HDS', OWNERS: 'HDS', OWNERSHIP: 'HDS', INSIDERS: 'HDS', DIVIDENDS: 'DVD', DIVS: 'DVD', SPLITS: 'DVD',
     SIM: 'GSIM', SCENARIO: 'GSIM', SCENARIOS: 'GSIM', SIMULATOR: 'GSIM', WHATIF: 'GSIM', WARGAME: 'GSIM', HISTORY: 'HIST', EVENTS: 'HIST', TIMELINE: 'HIST', COUNTRY: 'CTRY', COUNTRIES: 'CTRY', WB: 'CTRY', DIRECTORY: 'MENU', FUNCTIONS: 'MENU', CALCULATOR: 'CALC', CALCULATORS: 'CALC', TVM: 'CALC', LOANCALC: 'CALC' };
   // Bloomberg's yellow market-sector keys -> the monitor for that market
-  const SECTORS = [['GOVT', 'YAS', 'Bonds: yield, duration and spread analysis (CURVE for the Treasury curve)'], ['EQUITY', 'IMAP', 'Equities: sector heatmap'], ['CMDTY', 'GLCO', 'Commodities monitor'], ['INDEX', 'WEI', 'World equity indices'],
+  const SECTORS = [['GOVT', 'BMKT', 'Bond market monitor: sovereigns, credit, inflation, direction (YAS to analyse one bond, CURVE for the Treasury curve)'], ['EQUITY', 'IMAP', 'Equities: sector heatmap'], ['CMDTY', 'GLCO', 'Commodities monitor'], ['INDEX', 'WEI', 'World equity indices'],
     ['CRNCY', 'FX', 'Currencies'], ['CRYPTO', 'CRYP', 'Crypto monitor']];
   // numbered "related functions" menu under every screen title (press 1-9)
   const RELATED = {
@@ -10481,7 +10800,7 @@ const APP = (() => {
     WEI: ['MON', 'IMAP', 'GEO', 'FX', 'CURVE', 'GLCO'], GLCO: ['WEI', 'GEO', 'FX', 'CURVE'], CRYP: ['CRX', 'FUT', 'WEI', 'CORR', 'DES'], IMAP: ['MOST', 'SCRN', 'WEI', 'EVTS', 'CORR'], MOST: ['IMAP', 'SCRN', 'EVTS', 'DES'],
     EVTS: ['ECO', 'MOST', 'DES', 'NEWS'], GEO: ['GSIM', 'HIST', 'CTRY', 'NEWS', 'GLCO', 'WEI', 'FX', 'ALRT'], FA: ['RATIO', 'HDS', 'DVD', 'DCF', 'DES', 'EVTS', 'NEWS', 'CHART'], RATIO: ['FA', 'DCF', 'HDS', 'DVD', 'DES', 'SCRN', 'CORR'], HDS: ['DES', 'FA', 'DVD', 'NEWS'], DVD: ['FA', 'RATIO', 'HDS', 'DES'],
     GSIM: ['HIST', 'GEO', 'CTRY', 'GLCO', 'PORT', 'FX', 'NEWS'], HIST: ['GSIM', 'GEO', 'CTRY', 'NEWS', 'WEI', 'GLCO'], CTRY: ['GSIM', 'GEO', 'FX', 'WEI', 'ECO', 'HIST'], MENU: ['HELP', 'CALC', 'SET'], CALC: ['YAS', 'PORT', 'DCF'], ALRT: ['DESK', 'MON', 'LP'], CORR: ['PORT', 'CHART', 'IMAP'],
-    NEWS: ['GEO', 'ECO', 'EVTS'], PORT: ['RISK', 'CORR', 'GSIM', 'DES'], DCF: ['DES', 'EVTS', 'SCRN'], OPT: ['DRV', 'DES', 'CHART', 'FUT'], CURVE: ['YAS', 'ECO', 'FX', 'WEI'], YAS: ['CURVE', 'ECO', 'FX', 'PORT'], FX: ['GEO', 'CURVE', 'WEI'], SCRN: ['IMAP', 'MOST', 'EVTS'],
+    NEWS: ['GEO', 'ECO', 'EVTS'], PORT: ['RISK', 'CORR', 'GSIM', 'DES'], DCF: ['DES', 'EVTS', 'SCRN'], OPT: ['DRV', 'DES', 'CHART', 'FUT'], CURVE: ['BMKT', 'YAS', 'ECO', 'FX', 'WEI'], YAS: ['BMKT', 'CURVE', 'ECO', 'FX', 'PORT'], BMKT: ['YAS', 'CURVE', 'ECO', 'FUT', 'FX', 'NEWS'], FX: ['GEO', 'CURVE', 'WEI'], SCRN: ['IMAP', 'MOST', 'EVTS'],
     ECO: ['EVTS', 'CURVE', 'NEWS'], LP: ['MON', 'DESK', 'GEO'],
   };
 
@@ -10836,6 +11155,7 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
         ['CURVE', 'US Treasury curve from FRED: fitted, zero and forward curves, shifts, bond calculator, key-rate durations'],
         ['FX', 'Cross rates incl. MNT, converter, forwards from interest parity, carry-to-risk, correlations'],
         ['SCRN', 'Screener of 65 US large caps with filter expressions, factor score and scatter plot'],
+        ['BMKT', 'Bond market monitor: US Treasuries, real yields, breakevens, term premium, world sovereign 10y yields and Bund spreads, credit spreads by rating with percentiles and breakeven widening, bond ETFs and MOVE, orientation scores for duration / curve / credit with the research behind each factor, carry & roll, DV01-neutral curve trades and butterflies, a duration-timing backtest, data sources and tools (also SOV, CREDIT, OAS, TIPS, RATES)'],
         ['YAS', 'Bond yield & spread analysis: price ↔ yield, yield to call/worst, Macaulay/modified/effective duration, convexity, DV01, G/Z-spread, key rates, rate shocks, horizon return, breakeven, bond portfolio with immunization, plain-language interpretation'],
         ['ECO', 'US economic calendar and FRED macro dashboard (inflation, jobs, growth, credit)'],
         ['NEWS', 'Market news by theme (Fed, inflation, geopolitics, energy, Asia, tech, crypto, Mongolia) next to the prices each theme moves'],
@@ -15072,6 +15392,279 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
 })();
 
 /* ============================================================================
+   Agula Terminal — BMKT: Bond Market Monitor
+   Where the bond market stands and which way it is leaning: US Treasuries, real yields and
+   breakevens, the term premium, world sovereign 10-year yields, credit spreads by rating,
+   bond ETFs, a transparent orientation score (duration / curve / credit) built from factors
+   published research links to bond returns, a trade lab (carry & roll, DV01-neutral curve
+   trades, butterflies, a duration-timing backtest), and a research & tools guide.
+   ========================================================================== */
+'use strict';
+
+(() => {
+  const { panel, kv, $, $$ } = APP;
+  const esc = U.esc, B = BONDE;
+  const ymd = t => new Date(t).toISOString().slice(0, 10), ym = t => new Date(t).toISOString().slice(0, 7);
+  const bp = (x, d = 0) => x == null || !isFinite(x) ? '—' : (x > 0 ? '+' : '') + x.toFixed(d) + 'bp';
+  const pctS = (x, d = 2) => x == null || !isFinite(x) ? '—' : x.toFixed(d) + '%';
+  const chgBp = x => x == null || !isFinite(x) ? '—' : `<span class="${U.cls(x)}">${bp(x * 100)}</span>`;
+  const chgBpInv = x => x == null || !isFinite(x) ? '—' : `<span class="${U.cls(-x)}">${bp(x * 100)}</span>`;   // for yields/spreads: up = bad for prices
+  const ord = n => { const v = Math.round(n), t = v % 100; return v + (t >= 11 && t <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][v % 10] || 'th'); };
+  const pctTag = p => !isFinite(p) ? '—' : `<span class="${p > 85 || p < 15 ? 'key' : 'muted'}" title="Where today sits in the series' own history (0 = lowest, 100 = highest)">${ord(p)}</span>`;   // highlight extremes
+
+  // bond ETFs: approximate effective durations (years), for orientation only — check the issuer's page for current figures
+  const ETFS = [['SGOV', 'T-bills 0–3m', 0.1], ['SHY', 'Treasury 1–3y', 1.9], ['IEI', 'Treasury 3–7y', 4.3], ['IEF', 'Treasury 7–10y', 7.0], ['TLT', 'Treasury 20y+', 16],
+    ['TIP', 'TIPS (inflation-linked)', 6.5], ['AGG', 'US aggregate', 6.0], ['LQD', 'IG corporates', 8.2], ['VCSH', 'Short IG corporates', 2.6], ['HYG', 'High yield', 3.0], ['JNK', 'High yield', 3.0],
+    ['EMB', 'EM sovereign (USD)', 6.8], ['MUB', 'Municipals', 6.0], ['BNDX', 'Intl govt/corp (hedged)', 7.0], ['BWX', 'Intl treasuries (unhedged)', 7.5], ['FLOT', 'Floating-rate IG', 0.1]];
+  // ICE BofA indices: approximate durations, used only for the breakeven-widening estimate
+  const CREDIT = [['BAMLC0A1CAAA', 'AAA', 'IG', 7.5], ['BAMLC0A2CAA', 'AA', 'IG', 6.5], ['BAMLC0A3CA', 'A', 'IG', 6.8], ['BAMLC0A4CBBB', 'BBB', 'IG', 6.7], ['BAMLC0A0CM', 'US IG (all)', 'IG', 6.8],
+    ['BAMLH0A1HYBB', 'BB', 'HY', 3.5], ['BAMLH0A2HYB', 'B', 'HY', 3.0], ['BAMLH0A3HYC', 'CCC & lower', 'HY', 2.8], ['BAMLH0A0HYM2', 'US HY (all)', 'HY', 3.2],
+    ['BAMLEMCBPIOAS', 'EM corporates', 'EM', 4.5], ['BAMLHE00EHYIOAS', 'Euro high yield', 'EUR', 3.0]];
+  const TABS = [['ov', 'Overview'], ['sov', 'Sovereigns'], ['cr', 'Credit'], ['inf', 'Inflation & real'], ['lab', 'Trade lab'], ['res', 'Research & tools']];
+
+  APP.register('BMKT', {
+    title: 'Bond Market Monitor · sovereigns, credit, inflation, direction', global: true,
+    async render(root) {
+      this.tab = this.tab || U.store.get('bmktTab', 'ov');
+      root.innerHTML = `<div class="toolbar"><div class="seg" id="bmTabs">${TABS.map(([k, l]) => `<button data-t="${k}" class="${this.tab === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+        <span class="muted small" id="bmSrc">Loading bond-market data (FRED, US Treasury)…</span></div><div id="bmBody"><div class="empty">Loading…</div></div>`;
+      $('#bmTabs').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (!b) return; this.tab = b.dataset.t; U.store.set('bmktTab', this.tab); $$('#bmTabs button').forEach(x => x.classList.toggle('on', x === b)); this.show(); });
+      HUB.track('screen', ['^MOVE', '^TNX', '^IRX', ...ETFS.map(e => e[0])]);
+      const [bd, cv] = await Promise.allSettled([HUB.bonds(), HUB.curve()]);
+      if (!$('#bmBody')) return;
+      this.d = bd.status === 'fulfilled' ? bd.value : null; this.cv = cv.status === 'fulfilled' ? cv.value : null;
+      this.err = bd.status === 'rejected' ? bd.reason.message : null;
+      this.prep();
+      $('#bmSrc').textContent = this.d ? `${this.d.source}. Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}` : `Bond data unavailable: ${this.err || 'unknown error'}. Treasury curve ${this.cv ? 'loaded' : 'also unavailable'}.`;
+      this.show();
+    },
+    destroy() { HUB.track('screen', []); },
+    onTick() { if (this.tab === 'ov') this.etfTape(); },
+    /** Turn raw payload into stats for every series. */
+    prep() {
+      const S = this.d ? this.d.series : {}, st = {};
+      Object.entries(S).forEach(([k, v]) => { st[k] = B.stats(v.data, 10); });
+      this.st = st;
+      const ff = st.DFEDTARU ? st.DFEDTARU.last : null;
+      this.orient = B.orientation({ y10: st.DGS10, y2: st.DGS2, y3m: st.DGS3MO, real10: st.DFII10, be10: st.T10YIE, tp10: st.THREEFYTP10, ff, hy: st.BAMLH0A0HYM2, ig: st.BAMLC0A0CM, ccc: st.BAMLH0A3HYC, bb: st.BAMLH0A1HYBB, t10y3m: st.T10Y3M });
+    },
+    ser(k) { return this.d && this.d.series[k] ? B.clean(this.d.series[k].data) : []; },
+    show() {
+      const body = $('#bmBody'); if (!body) return;
+      if (!this.d && !this.cv) { body.innerHTML = `<div class="empty err">${esc(this.err || 'No data.')} The server needs to reach fred.stlouisfed.org and home.treasury.gov.</div>`; return; }
+      ({ ov: () => this.overview(body), sov: () => this.sovereigns(body), cr: () => this.credit(body), inf: () => this.inflation(body), lab: () => this.lab(body), res: () => this.research(body) })[this.tab]();
+    },
+
+    // ------------------------------------------------------------------ OVERVIEW
+    overview(body) {
+      const st = this.st, g = k => st[k], cvNow = this.cv ? this.cv.now : null, y = t => cvNow ? (cvNow.find(p => p[0] === t) || [])[1] : null;
+      const strip = [['2y', g('DGS2'), 'pct'], ['10y', g('DGS10'), 'pct'], ['30y', g('DGS30'), 'pct'], ['2s10s', g('T10Y2Y'), 'bp'], ['3m10y', g('T10Y3M'), 'bp'], ['10y real', g('DFII10'), 'pct'],
+        ['10y breakeven', g('T10YIE'), 'pct'], ['Term premium', g('THREEFYTP10'), 'bp'], ['IG OAS', g('BAMLC0A0CM'), 'bp'], ['HY OAS', g('BAMLH0A0HYM2'), 'bp']].map(([l, s, u]) =>
+        kv(l, s ? (u === 'bp' ? (s.last * 100).toFixed(0) + 'bp' : pctS(s.last)) + ` <small>${chgBpInv(s.d1m)} 1m</small>` : '—')).join('');
+      const O = this.orient, card = (k, title) => { const gr = O.groups[k]; const w = isFinite(gr.score) ? (gr.score + 1) * 50 : 50;
+        return `<div class="bmo"><div class="row"><b>${title}</b><span class="badge">${gr.n} factors</span></div><div class="bmo-l ${gr.score > 0.25 ? 'up' : gr.score < -0.25 ? 'down' : 'key'}">${gr.label}</div>
+          <div class="bmo-bar"><i style="left:${w.toFixed(1)}%"></i></div><div class="row small muted"><span>${k === 'duration' ? 'short' : k === 'curve' ? 'flatten' : 'de-risk'}</span><span>score ${isFinite(gr.score) ? U.fmtSigned(gr.score, 2) : '—'}${isFinite(gr.agree) ? ` · ${(gr.agree * 100).toFixed(0)}% agree` : ''}</span><span>${k === 'duration' ? 'long' : k === 'curve' ? 'steepen' : 'add risk'}</span></div></div>`; };
+      const reg = (lbl, back) => { if (!this.cv || !this.cv[back]) return ''; const at = (arr, t) => (arr.find(p => p[0] === t) || [])[1]; const d2 = y(2) - at(this.cv[back], 2), d10 = y(10) - at(this.cv[back], 10);
+        const r = B.curveRegime(d2 * 100, d10 * 100); return r ? `<tr><td>${lbl}</td><td class="r">${chgBpInv(d2 * 100)}</td><td class="r">${chgBpInv(d10 * 100)}</td><td class="r">${bp(r.slopeBp)}</td><td class="wrap"><b>${r.name}</b><div class="small muted">${esc(r.read)}</div></td></tr>` : ''; };
+      const iw = B.inversionWatch(this.ser('T10Y3M').length ? this.d.series.T10Y3M.data : (this.cv ? this.cv.spreads.T10Y3M : []));
+      body.innerHTML = `<div class="kvgrid c5 strip">${strip}</div>
+        ${panel('Orientation: which way the evidence leans', `<div class="grid g3">${card('duration', 'Duration')}${card('curve', 'Curve')}${card('credit', 'Credit')}</div>
+          <div class="tblwrap mt"><table class="tbl"><thead><tr><th>Group</th><th>Factor</th><th class="r">Now</th><th class="r">Score</th><th>Reading</th><th>Evidence</th></tr></thead><tbody>${O.factors.map(f => `<tr><td class="muted">${f.group}</td><td>${esc(f.name)}</td><td class="r mono">${esc(f.raw)}</td><td class="r ${U.cls(f.score)}">${U.fmtSigned(f.score, 2)}</td><td class="wrap small">${esc(f.why)}</td><td class="wrap small muted">${esc(f.ref)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No factor data yet.</td></tr>'}</tbody></table></div>
+          <p class="hint">Each factor is scaled to −1…+1 and averaged with equal weights. These are tilts that historically paid on average over many years, with long losing stretches; they are not forecasts and not investment advice.</p>`)}
+        <div class="grid g2">${panel('Curve regime: how the 2y and 10y moved', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Over</th><th class="r">2y</th><th class="r">10y</th><th class="r">2s10s</th><th>Regime</th></tr></thead><tbody>${reg('1 week', 'w1')}${reg('1 month', 'm1')}${reg('1 year', 'y1')}</tbody></table></div>`)}
+          ${panel('Recession watch: 10y − 3m Treasury spread', `<div class="cv"><canvas id="bmInv"></canvas></div>${iw ? `<p class="note small"><b>${esc(iw.phase)}</b> · now ${bp(iw.last * 100)} · deepest ${bp(iw.deepest * 100)}. ${esc(iw.read)}</p>` : ''}`)}</div>
+        <div class="grid g2">${panel('Treasury curve today vs 1 month and 1 year ago', '<div class="cv"><canvas id="bmCv"></canvas></div>')}
+          ${panel('Credit spreads: investment grade and high yield', '<div class="cv"><canvas id="bmSp"></canvas></div>')}</div>
+        ${panel('Bond ETF tape', '<div id="bmEtf"><div class="empty small">Loading ETF history…</div></div><p class="hint">Durations are approximate and only for orientation; check the issuer\'s page. MOVE = ICE BofA Treasury implied-volatility index (the bond market\'s VIX).</p>')}`;
+      const col = CK.colors();
+      const inv = this.ser('T10Y3M').length ? this.ser('T10Y3M') : (this.cv ? B.clean(this.cv.spreads.T10Y3M) : []);
+      CK.xy($('#bmInv'), { series: [{ name: '10y − 3m (%)', data: inv, color: col.accent, fill: true }], hlines: [{ y: 0, label: 'inversion line', color: col.down }], xFmt: ym, yFmt: v => v.toFixed(1) });
+      if (this.cv) { const pts = a => a.map(p => [p[0], p[1] * 100]); CK.xy($('#bmCv'), { series: [{ name: 'Today', data: pts(this.cv.now), color: col.accent, width: 2.2, points: true }, { name: '1M ago', data: pts(this.cv.m1), color: col.muted, dash: [4, 3] }, { name: '1Y ago', data: pts(this.cv.y1), color: col.key, dash: [2, 2] }], xFmt: v => v + 'y', yFmt: v => v.toFixed(2) + '%' }); }
+      CK.xy($('#bmSp'), { series: [{ name: 'IG OAS (%)', data: this.ser('BAMLC0A0CM'), color: col.accent }, { name: 'HY OAS (%)', data: this.ser('BAMLH0A0HYM2'), color: col.down }], xFmt: ym, yFmt: v => v.toFixed(1) });
+      this.loadEtfs();
+    },
+    async loadEtfs() {
+      if (!this.etfHist) {
+        this.etfHist = {};
+        await Promise.all(ETFS.map(async ([s]) => { try { this.etfHist[s] = await HUB.history(s, '1D'); } catch (e) { this.etfHist[s] = null; } }));
+      }
+      this.etfTape();
+    },
+    etfTape() {
+      const box = $('#bmEtf'); if (!box || !this.etfHist) return;
+      const ret = (bars, days) => { if (!bars || bars.length < 2) return null; const L = U.last(bars), p = B.asOf(bars.map(b => [b.t, b.c]), L.t - days * 864e5); return p ? L.c / p[1] - 1 : null; };
+      const ytd = bars => { if (!bars || !bars.length) return null; const L = U.last(bars), y0 = Date.UTC(new Date(L.t).getUTCFullYear(), 0, 1), p = [...bars].reverse().find(b => b.t < y0); return p ? L.c / p.c - 1 : null; };
+      const mv = HUB.quote('^MOVE');
+      box.innerHTML = `${mv ? `<div class="row small mb"><span class="muted">MOVE index</span> <b class="mono">${U.fmt(mv.last, 1)}</b> <span class="${U.cls(mv.chgPct || 0)}">${U.fmtPct(mv.chgPct || 0, 2)}</span> <span class="muted">${mv.last > 120 ? '· stressed bond volatility' : mv.last < 80 ? '· calm bond market' : '· normal range'}</span></div>` : ''}
+        <div class="tblwrap"><table class="tbl"><thead><tr><th>ETF</th><th>Exposure</th><th class="r">Dur.≈</th><th class="r">Last</th><th class="r">1D</th><th class="r">1M</th><th class="r">YTD</th><th class="r">1Y</th><th class="r">1Y ÷ dur.</th></tr></thead><tbody>${ETFS.map(([s, n, dur]) => {
+          const h = this.etfHist[s], q = HUB.quote(s), last = q ? q.last : h && h.length ? U.last(h).c : null, r1y = ret(h, 365), c = (x) => `<td class="r ${U.cls(x)}">${x == null ? '—' : U.fmtPct(x, 2)}</td>`;
+          return `<tr><td class="clk" data-sym="${s}"><b>${s}</b></td><td class="small">${esc(n)}</td><td class="r muted">${dur}</td><td class="r">${last == null ? '—' : U.fmt(last, 2)}</td>${c(q && q.chgPct != null ? q.chgPct : ret(h, 1))}${c(ret(h, 30))}${c(ytd(h))}${c(r1y)}<td class="r small muted">${r1y == null || dur < 0.5 ? '—' : U.fmtPct(r1y / dur, 2)}</td></tr>`; }).join('')}</tbody></table></div>`;
+      box.querySelectorAll('[data-sym]').forEach(el => el.addEventListener('click', () => APP.open('DES', el.dataset.sym)));
+    },
+
+    // ------------------------------------------------------------------ SOVEREIGNS
+    sovereigns(body) {
+      const sov = this.d ? this.d.sovereigns : {};
+      if (!Object.keys(sov).length) { body.innerHTML = '<div class="empty">Sovereign yields are unavailable (OECD long-term rates on FRED did not answer).</div>'; return; }
+      const rows = B.sovereigns(sov, 'US'), region = this.sovReg || 'All', shown = rows.filter(r => region === 'All' || r.region === region);
+      const regions = ['All', ...new Set(rows.map(r => r.region))];
+      const de = rows.find(r => r.code === 'DE'), us = rows.find(r => r.code === 'US'), jp = rows.find(r => r.code === 'JP');
+      body.innerHTML = `<div class="kvgrid c5 strip">${[us, de, rows.find(r => r.code === 'GB'), jp, rows.find(r => r.code === 'IT')].filter(Boolean).map(r => kv(`${r.name} 10y`, pctS(r.last) + ` <small>${chgBpInv(r.d1y)} 1y</small>`)).join('')}${de && us ? kv('UST − Bund', bp((us.last - de.last) * 100)) : ''}</div>
+        <div class="grid g2">${panel('10-year government bond yields', `<div class="seg mb" id="bmReg">${regions.map(r => `<button data-r="${r}" class="${r === region ? 'on' : ''}">${r}</button>`).join('')}</div>
+          <div class="tblwrap"><table class="tbl"><thead><tr><th>Country</th><th class="r">10y</th><th class="r">1m</th><th class="r">1y</th><th class="r">vs UST</th><th class="r">vs Bund</th><th class="r">10y pct</th><th>3 years</th><th class="r">As of</th></tr></thead><tbody>${shown.map((r, i) => `<tr><td>${esc(r.name)}</td><td class="r"><b>${pctS(r.last)}</b></td><td class="r">${chgBpInv(r.d1m)}</td><td class="r">${chgBpInv(r.d1y)}</td><td class="r">${bp(r.spreadBp)}</td><td class="r">${r.code === 'DE' ? '—' : bp(r.vsBundBp)}</td><td class="r">${pctTag(r.pct)}</td><td class="sp"><canvas class="spk" data-i="${i}"></canvas></td><td class="r small muted">${ym(Date.parse(r.date))}</td></tr>`).join('')}</tbody></table></div>`)}
+          <div class="stack">${panel('Yield ranking', '<div class="cv"><canvas id="bmSovBar"></canvas></div>')}${panel('Euro-area spreads over German Bunds', '<div class="cv"><canvas id="bmEur"></canvas></div><p class="hint">Periphery spreads are the euro area\'s stress gauge: they widened sharply in 2011–12 and 2020 and compress when the ECB backstops (TPI, OMT, PEPP).</p>')}</div></div>
+        ${panel('Reading the sovereign map', `<div class="interp small"><p><b>Level.</b> A 10-year yield ≈ expected average policy rate over 10 years + a term premium. High-yield sovereigns (EM, high-inflation economies) pay for inflation and currency risk; very low yields (Japan, Switzerland) reflect low inflation and, in Japan's case, decades of central-bank yield control.</p>
+          <p><b>Spreads vs Bund / UST.</b> Inside the euro area, the spread to Germany is mostly credit and redenomination risk because the currency is shared. Across currencies, a spread mixes credit risk with expected inflation and currency moves: compare on a currency-hedged basis before calling a bond "cheap".</p>
+          <p><b>Direction.</b> The 1-year change column shows whether the global rates cycle is synchronized. When most countries move the same way, global factors (US yields, oil, risk appetite) dominate; dispersion means local central banks are diverging, which is where relative-value trades live.</p>
+          <p class="muted">Data: OECD long-term interest rates (monthly averages of 10-year benchmark yields) via FRED; they arrive with a lag of about one month.</p></div>`)}`;
+      $('#bmReg').addEventListener('click', e => { const b = e.target.closest('[data-r]'); if (!b) return; this.sovReg = b.dataset.r; this.sovereigns(body); });
+      body.querySelectorAll('canvas.spk').forEach(c => CK.spark(c, shown[+c.dataset.i].spark, U.last(shown[+c.dataset.i].spark) <= shown[+c.dataset.i].spark[0]));
+      const col = CK.colors();
+      CK.bars($('#bmSovBar'), { labels: shown.map(r => r.code), values: shown.map(r => r.last), fmt: v => v.toFixed(2) + '%', colors: shown.map(r => r.code === 'US' ? col.accent : r.code === 'DE' ? col.key : col.muted) });
+      const deS = sov.DE ? B.clean(sov.DE.series) : [], spr = c => sov[c] ? B.clean(sov[c].series).map(([t, v]) => { const d = B.asOf(deS, t); return d ? [t, (v - d[1]) * 100] : null; }).filter(Boolean) : null;
+      CK.xy($('#bmEur'), { series: [['IT', 'Italy'], ['ES', 'Spain'], ['FR', 'France'], ['PT', 'Portugal'], ['GR', 'Greece']].map(([c, n], i) => ({ name: n, data: spr(c), color: col.series[i] })).filter(s => s.data), xFmt: ym, yFmt: v => v.toFixed(0) + 'bp' });
+    },
+
+    // ------------------------------------------------------------------ CREDIT
+    credit(body) {
+      const st = this.st, rows = CREDIT.map(([k, n, grp, dur]) => st[k] ? { k, n, grp, dur, ...st[k], be: B.creditBreakeven(st[k].last, dur) } : null).filter(Boolean);
+      if (!rows.length) { body.innerHTML = '<div class="empty">Credit spreads are unavailable (ICE BofA series on FRED did not answer).</div>'; return; }
+      const ccc = st.BAMLH0A3HYC, bb = st.BAMLH0A1HYBB, bbb = st.BAMLC0A4CBBB, hy = st.BAMLH0A0HYM2, ig = st.BAMLC0A0CM;
+      body.innerHTML = `<div class="kvgrid c5 strip">${kv('IG OAS', ig ? (ig.last * 100).toFixed(0) + 'bp' : '—')}${kv('HY OAS', hy ? (hy.last * 100).toFixed(0) + 'bp' : '—')}${kv('HY − IG', hy && ig ? ((hy.last - ig.last) * 100).toFixed(0) + 'bp' : '—')}${kv('BB − BBB (crossover)', bb && bbb ? ((bb.last - bbb.last) * 100).toFixed(0) + 'bp' : '—')}${kv('CCC ÷ BB', ccc && bb ? (ccc.last / bb.last).toFixed(2) + '×' : '—')}
+        ${kv('IG yield', st.BAMLC0A0CMEY ? pctS(st.BAMLC0A0CMEY.last) : '—')}${kv('HY yield', st.BAMLH0A0HYM2EY ? pctS(st.BAMLH0A0HYM2EY.last) : '—')}${kv('HY spread share of yield', hy && st.BAMLH0A0HYM2EY ? U.fmtPct(hy.last / st.BAMLH0A0HYM2EY.last, 0, false) : '—')}${kv('EM corp OAS', st.BAMLEMCBPIOAS ? (st.BAMLEMCBPIOAS.last * 100).toFixed(0) + 'bp' : '—')}${kv('Euro HY OAS', st.BAMLHE00EHYIOAS ? (st.BAMLHE00EHYIOAS.last * 100).toFixed(0) + 'bp' : '—')}</div>
+        ${panel('Spread ladder by rating (option-adjusted spread over Treasuries)', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Index</th><th></th><th class="r">OAS</th><th class="r">1w</th><th class="r">1m</th><th class="r">3m</th><th class="r">1y</th><th class="r">Range (history)</th><th class="r">Percentile</th><th class="r">z</th><th class="r">Dur.≈</th><th class="r">1y breakeven widening</th></tr></thead><tbody>${rows.map(r => `<tr><td><b>${esc(r.n)}</b></td><td class="muted small">${r.grp}</td><td class="r"><b>${(r.last * 100).toFixed(0)}bp</b></td><td class="r">${chgBpInv(r.d1w)}</td><td class="r">${chgBpInv(r.d1m)}</td><td class="r">${chgBpInv(r.d3m)}</td><td class="r">${chgBpInv(r.d1y)}</td><td class="r small muted">${(r.min * 100).toFixed(0)}–${(r.max * 100).toFixed(0)}bp</td><td class="r">${pctTag(r.pct)}</td><td class="r">${isFinite(r.z) ? U.fmtSigned(r.z, 1) : '—'}</td><td class="r muted">${r.dur}</td><td class="r">${isFinite(r.be) ? r.be.toFixed(0) + 'bp' : '—'}</td></tr>`).join('')}</tbody></table></div>
+          <p class="hint">Percentile and z-score are measured over the history FRED serves for each index (from ${esc(rows[0].from)}; ICE limits how far back FRED publishes). Breakeven widening = spread ÷ duration: how far the spread can widen over a year before the extra yield over Treasuries is lost. Durations are approximate index figures.</p>`)}
+        <div class="grid g2">${panel('High yield by rating', '<div class="cv"><canvas id="bmHy"></canvas></div>')}${panel('Investment grade by rating', '<div class="cv"><canvas id="bmIg"></canvas></div>')}</div>
+        ${panel('How credit investors read this', `<div class="interp small"><p><b>Spread = expected default loss + a risk premium.</b> Historically, realized default losses explain only part of corporate spreads, especially for investment grade (the "credit spread puzzle"): much of the spread pays for liquidity, tail risk and the tendency of defaults to cluster in recessions.</p>
+          <p><b>Tight vs wide.</b> Low spread percentiles leave little cushion: the breakeven column shows how small a widening wipes out a year of carry. Wide spreads have historically been followed by better excess returns, but they widen most exactly when the economy turns, so the entry point matters.</p>
+          <p><b>Quality signals.</b> A rising CCC ÷ BB ratio means investors are separating weak from solid borrowers (decompression), often ahead of default waves. The BB − BBB "crossover" gap prices the cliff at the investment-grade line: fallen angels are often sold by forced sellers and have tended to recover afterwards.</p>
+          <p><b>Leading indicator.</b> Gilchrist &amp; Zakrajšek (2012) split spreads into expected default and an "excess bond premium"; a rising premium has predicted slower growth and lower equity returns.</p></div>`)}`;
+      const col = CK.colors(), mk = ks => ks.map(([k, n], i) => ({ name: n, data: this.ser(k), color: col.series[i] })).filter(s => s.data.length);
+      CK.xy($('#bmHy'), { series: mk([['BAMLH0A1HYBB', 'BB'], ['BAMLH0A2HYB', 'B'], ['BAMLH0A3HYC', 'CCC']]), xFmt: ym, yFmt: v => v.toFixed(1) + '%' });
+      CK.xy($('#bmIg'), { series: mk([['BAMLC0A1CAAA', 'AAA'], ['BAMLC0A2CAA', 'AA'], ['BAMLC0A3CA', 'A'], ['BAMLC0A4CBBB', 'BBB']]), xFmt: ym, yFmt: v => v.toFixed(2) + '%' });
+    },
+
+    // ------------------------------------------------------------------ INFLATION & REAL YIELDS
+    inflation(body) {
+      const st = this.st, row = (k, l) => st[k] ? `<tr><td>${l}</td><td class="r"><b>${pctS(st[k].last)}</b></td><td class="r">${chgBp(st[k].d1m)}</td><td class="r">${chgBp(st[k].d3m)}</td><td class="r">${chgBp(st[k].d1y)}</td><td class="r">${pctTag(st[k].pct)}</td><td class="r small muted">${st[k].date}</td></tr>` : '';
+      const n10 = st.DGS10, r10 = st.DFII10, b10 = st.T10YIE, tp = st.THREEFYTP10;
+      body.innerHTML = `<div class="kvgrid c5 strip">${kv('10y nominal', n10 ? pctS(n10.last) : '—')}${kv('= 10y real (TIPS)', r10 ? pctS(r10.last) : '—')}${kv('+ 10y breakeven', b10 ? pctS(b10.last) : '—')}${kv('5y5y forward inflation', st.T5YIFR ? pctS(st.T5YIFR.last) : '—')}${kv('10y term premium', tp ? (tp.last * 100).toFixed(0) + 'bp' : '—')}</div>
+        <div class="grid g2">${panel('Real yields and breakevens', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Series</th><th class="r">Now</th><th class="r">1m</th><th class="r">3m</th><th class="r">1y</th><th class="r">10y pct</th><th class="r">Date</th></tr></thead><tbody>${row('DFII5', '5y real yield (TIPS)')}${row('DFII10', '10y real yield (TIPS)')}${row('T5YIE', '5y breakeven inflation')}${row('T10YIE', '10y breakeven inflation')}${row('T5YIFR', '5y5y forward inflation')}${row('THREEFYTP10', '10y term premium (Kim–Wright)')}</tbody></table></div>
+            <p class="note small mt">${b10 && st.T5YIFR ? `Long-run inflation expectations (5y5y) at ${pctS(st.T5YIFR.last)} are ${Math.abs(st.T5YIFR.last - 2.3) < 0.35 ? 'anchored near the Fed\'s 2% PCE target (CPI-based breakevens usually run ~0.2–0.4pt above PCE)' : st.T5YIFR.last > 2.65 ? 'above the range consistent with the 2% target: a de-anchoring warning' : 'below the usual range: markets doubt inflation will reach target'}.` : ''} ${r10 ? `A ${pctS(r10.last)} real yield is ${r10.last > 2 ? 'high by post-2008 standards: TIPS lock in a real return well above the 2010s average' : r10.last < 0.5 ? 'low: real returns on safe bonds are thin' : 'moderate'}.` : ''}</p>`)}
+          ${panel('10y nominal = real + breakeven', '<div class="cv"><canvas id="bmDec"></canvas></div>')}</div>
+        <div class="grid g2">${panel('Breakeven inflation', '<div class="cv"><canvas id="bmBe"></canvas></div>')}${panel('10-year term premium (Kim–Wright)', '<div class="cv"><canvas id="bmTp"></canvas></div><p class="hint">The extra yield for locking money up for 10 years instead of rolling bills. It was negative for much of the late 2010s (QE, low inflation risk) and turns up when inflation uncertainty and bond supply rise.</p>')}</div>
+        ${panel('Using this', `<div class="interp small"><p><b>TIPS vs nominals.</b> If you expect inflation above the breakeven, TIPS beat nominal Treasuries of the same maturity; below it, nominals win. Breakevens also carry a liquidity discount and an inflation risk premium, so they are a noisy forecast.</p>
+          <p><b>Real yields drive valuations.</b> Long-duration assets (growth stocks, gold, long bonds) are most sensitive to the real yield. Sharp real-yield rises (2013 taper tantrum, 2022) hit all of them at once.</p>
+          <p><b>Why yields move.</b> Decompose a 10y move into breakeven (inflation news) and real yield (growth / policy / term premium). A sell-off led by real yields and the term premium is a "bear steepener" story about supply and uncertainty; one led by breakevens is about inflation.</p></div>`)}`;
+      const col = CK.colors();
+      CK.xy($('#bmDec'), { series: [{ name: '10y nominal', data: this.ser('DGS10'), color: col.accent, width: 2 }, { name: '10y real', data: this.ser('DFII10'), color: col.key }, { name: '10y breakeven', data: this.ser('T10YIE'), color: col.down }], hlines: [{ y: 0, color: col.dim }], xFmt: ym, yFmt: v => v.toFixed(1) + '%' });
+      CK.xy($('#bmBe'), { series: [{ name: '5y', data: this.ser('T5YIE'), color: col.accent }, { name: '10y', data: this.ser('T10YIE'), color: col.key }, { name: '5y5y fwd', data: this.ser('T5YIFR'), color: col.down }], hlines: [{ y: 2, label: '2% target (PCE)', color: col.dim }], xFmt: ym, yFmt: v => v.toFixed(1) + '%' });
+      CK.xy($('#bmTp'), { series: [{ name: 'Term premium (%)', data: this.ser('THREEFYTP10'), color: col.accent, fill: true }], hlines: [{ y: 0, color: col.dim }], xFmt: ym, yFmt: v => v.toFixed(2) });
+    },
+
+    // ------------------------------------------------------------------ TRADE LAB
+    lab(body) {
+      const L = this.labSt = this.labSt || U.store.get('bmktLab', { h: 0.25, a: 2, b: 10, dv: 10000, kind: 'steepener', lk: 3, pair: 'TLT/SHY' });
+      const cv = this.cv ? this.cv.now.filter(p => p[0] >= 0.25) : [], fund = (this.st.SOFR || this.st.DGS3MO || {}).last;
+      const funding = fund != null ? fund / 100 : cv.length ? cv[0][1] : 0.04;
+      const cr = cv.length ? B.carryRoll(cv, funding, L.h) : [];
+      const tenors = cv.map(p => p[0]).filter(t => t >= 1);
+      body.innerHTML = `<div class="grid g2">${panel('Carry & roll-down by Treasury tenor', `<div class="row mb"><span class="small muted">Horizon</span><div class="seg" id="bmH">${[[0.25, '3 months'], [0.5, '6 months'], [1, '12 months']].map(([v, l]) => `<button data-h="${v}" class="${L.h === v ? 'on' : ''}">${l}</button>`).join('')}</div><span class="small muted">funded at ${U.fmtPct(funding, 2, false)} (${this.st.SOFR ? 'SOFR' : '3m bill'})</span></div>
+            ${cr.length ? `<div class="tblwrap"><table class="tbl"><thead><tr><th class="r">Tenor</th><th class="r">Yield</th><th class="r">Mod. dur</th><th class="r">Carry</th><th class="r">Roll-down</th><th class="r">Total</th><th class="r">Per dur.</th><th class="r">BE rise</th></tr></thead><tbody>${cr.map(r => `<tr><td class="r">${r.t < 1 ? r.t * 12 + 'm' : r.t + 'y'}</td><td class="r">${U.fmtPct(r.y, 2, false)}</td><td class="r muted">${U.fmt(r.D, 2)}</td><td class="r ${U.cls(r.carry)}">${U.fmtPct(r.carry, 2)}</td><td class="r ${U.cls(r.roll)}">${U.fmtPct(r.roll, 2)}</td><td class="r ${U.cls(r.total)}"><b>${U.fmtPct(r.total, 2)}</b></td><td class="r">${U.fmtPct(r.perDur, 3)}</td><td class="r">${bp(r.beBp)}</td></tr>`).join('')}</tbody></table></div>
+            <p class="hint">Carry = (yield − funding) × horizon. Roll-down = the price gain from ageing down an unchanged curve. "Per unit of duration" ranks tenors by return per unit of rate risk; desks use it to pick where on the curve to own duration (Koijen, Moskowitz, Pedersen &amp; Vrugt 2018 show carry predicts returns across asset classes, bonds included).</p>` : '<div class="empty small">Needs the Treasury curve.</div>'}`)}
+          ${panel('Curve trade & butterfly sizer (DV01-neutral)', `<div class="fields" id="bmCt">
+              <div class="field"><label>Short leg</label><select data-k="a">${tenors.map(t => `<option ${L.a === t ? 'selected' : ''} value="${t}">${t}y</option>`).join('')}</select></div>
+              <div class="field"><label>Long leg</label><select data-k="b">${tenors.map(t => `<option ${L.b === t ? 'selected' : ''} value="${t}">${t}y</option>`).join('')}</select></div>
+              <div class="field"><label>Trade</label><select data-k="kind"><option value="steepener" ${L.kind === 'steepener' ? 'selected' : ''}>Steepener</option><option value="flattener" ${L.kind === 'flattener' ? 'selected' : ''}>Flattener</option></select></div>
+              <div class="field"><label>DV01 per leg ($ per bp)</label><input class="num" data-k="dv" type="number" step="1000" min="100" value="${L.dv}"></div></div><div id="bmCtOut" class="mt"></div>`)}</div>
+        ${panel('Bot lab: duration-timing backtest (time-series momentum)', `<div class="row mb"><span class="small muted">Pair</span><div class="seg" id="bmPair">${['TLT/SHY', 'IEF/SHY', 'TLT/SGOV', 'LQD/SHY', 'HYG/SHY'].map(p => `<button data-p="${p}" class="${L.pair === p ? 'on' : ''}">${p}</button>`).join('')}</div>
+            <span class="small muted">Lookback</span><div class="seg" id="bmLk">${[1, 3, 6, 12].map(m => `<button data-l="${m}" class="${L.lk === m ? 'on' : ''}">${m}m</button>`).join('')}</div></div>
+          <div id="bmBt"><div class="empty small">Loading 10 years of weekly prices…</div></div>
+          <p class="hint">Rule: at each month-end hold the first fund if its trailing return beats the second's, otherwise hold the second; trade at the next month's prices, 5bp per switch. Total-return effects of distributions depend on the price feed's adjustment. A historical test of a simple rule, not a promise: momentum in bonds has long flat spells and suffers at sharp reversals.</p>`)}`;
+      const save = () => U.store.set('bmktLab', L);
+      $('#bmH').addEventListener('click', e => { const b = e.target.closest('[data-h]'); if (b) { L.h = +b.dataset.h; save(); this.lab(body); } });
+      $('#bmPair').addEventListener('click', e => { const b = e.target.closest('[data-p]'); if (b) { L.pair = b.dataset.p; save(); this.lab(body); } });
+      $('#bmLk').addEventListener('click', e => { const b = e.target.closest('[data-l]'); if (b) { L.lk = +b.dataset.l; save(); this.lab(body); } });
+      const ctIn = $('#bmCt'); if (ctIn) ctIn.addEventListener('change', e => { const el = e.target.closest('[data-k]'); if (!el) return; L[el.dataset.k] = el.dataset.k === 'kind' ? el.value : +el.value; save(); this.curveTrade(cv); });
+      this.curveTrade(cv); this.backtest();
+    },
+    curveTrade(cv) {
+      const box = $('#bmCtOut'); if (!box) return; const L = this.labSt;
+      if (!cv.length) { box.innerHTML = '<div class="empty small">Needs the Treasury curve.</div>'; return; }
+      const leg = t => { const y = B.interp(cv, t); return { t, y, D: B.parDuration(t, y) }; };
+      if (!(L.b > L.a)) { box.innerHTML = '<div class="empty small err">The long leg must be longer than the short leg.</div>'; return; }
+      const tr = B.curveTrade(leg(L.a), leg(L.b), L.dv, L.kind), fly = B.butterfly(leg(2), leg(5), leg(10), L.dv);
+      const t1 = this.cv && this.cv.m1, slopeThen = t1 ? (B.interp(t1, L.b) - B.interp(t1, L.a)) * 1e4 : null;
+      box.innerHTML = `<div class="kvgrid c3">${kv(`${L.a}y notional`, (tr.shortNotional >= 0 ? 'Buy ' : 'Sell ') + '$' + U.fmt(Math.abs(tr.shortNotional) / 1e6, 2) + 'm', 'key')}${kv(`${L.b}y notional`, (tr.longNotional >= 0 ? 'Buy ' : 'Sell ') + '$' + U.fmt(Math.abs(tr.longNotional) / 1e6, 2) + 'm', 'key')}${kv('Hedge ratio', U.fmt(tr.ratio, 2) + '×')}
+          ${kv(`${L.a}s${L.b}s spread`, tr.spreadBp.toFixed(0) + 'bp')}${kv('1m change', slopeThen != null ? bp(tr.spreadBp - slopeThen) : '—')}${kv('P&L per bp of spread', '$' + U.fmt(L.dv, 0))}</div>
+        <p class="note small mt">${esc(tr.read)}</p>
+        <h4 class="mt">2s5s10s butterfly</h4><div class="kvgrid c3">${kv('Fly (2×5y − 2y − 10y)', fly.flyBp.toFixed(0) + 'bp', 'key')}${kv('5y body', '$' + U.fmt(Math.abs(fly.bodyNotional) / 1e6, 2) + 'm')}${kv('Wings 2y / 10y', '$' + U.fmt(Math.abs(fly.w1Notional) / 1e6, 1) + 'm / ' + U.fmt(Math.abs(fly.w2Notional) / 1e6, 1) + 'm')}</div>
+        <p class="note small">${esc(fly.read)} Sizes are cash-Treasury equivalents from par durations; with futures, divide each leg's DV01 by the contract's DV01 (CME publishes it) to get the contract count.</p>`;
+    },
+    async backtest() {
+      const box = $('#bmBt'); if (!box) return; const L = this.labSt, [a, b] = L.pair.split('/');
+      let ha, hb; try { [ha, hb] = await Promise.all([HUB.history(a, '1W'), HUB.history(b, '1W')]); } catch (e) { box.innerHTML = `<div class="empty small err">${esc(e.message)}</div>`; return; }
+      if (!$('#bmBt') || this.labSt.pair !== L.pair) return;
+      const r = B.durationTiming(ha, hb, L.lk, 5);
+      if (!r) { box.innerHTML = '<div class="empty small">Not enough shared history for this pair.</div>'; return; }
+      const row = (n, p) => `<tr><td>${n}</td><td class="r ${U.cls(p.cagr)}">${U.fmtPct(p.cagr, 2)}</td><td class="r">${U.fmtPct(p.vol, 1, false)}</td><td class="r">${U.fmt(p.sharpe, 2)}</td><td class="r down">${U.fmtPct(p.mdd, 1)}</td><td class="r">${U.fmtPct(p.hit, 0, false)}</td><td class="r ${U.cls(p.total)}">${U.fmtPct(p.total, 1)}</td></tr>`;
+      box.innerHTML = `<div class="grid g2"><div><div class="tblwrap"><table class="tbl"><thead><tr><th></th><th class="r">CAGR</th><th class="r">Vol</th><th class="r">Sharpe*</th><th class="r">Max DD</th><th class="r">Up months</th><th class="r">Total</th></tr></thead><tbody>${row('Timing rule', r.strat)}${row('Hold ' + a, r.longBH)}${row('Hold ' + b, r.shortBH)}</tbody></table></div>
+          <div class="kvgrid c3 mt">${kv('Signal now', `Hold <b>${r.now === 'long' ? a : b}</b>`, r.now === 'long' ? 'up' : 'key')}${kv('Time in ' + a, U.fmtPct(r.timeInLong, 0, false))}${kv('Switches', r.switches)}</div><p class="hint">*Sharpe here is mean ÷ volatility without subtracting cash, for comparison only.</p></div>
+        <div class="cv"><canvas id="bmBtC"></canvas></div></div>`;
+      const col = CK.colors(), ser = p => r.months.map((t, i) => [t, p.curve[i]]);
+      CK.xy($('#bmBtC'), { series: [{ name: 'Timing rule', data: ser(r.strat), color: col.accent, width: 2 }, { name: a, data: ser(r.longBH), color: col.down }, { name: b, data: ser(r.shortBH), color: col.muted, dash: [4, 3] }], xFmt: ym, yFmt: v => v.toFixed(2) + '×' });
+    },
+
+    // ------------------------------------------------------------------ RESEARCH & TOOLS
+    research(body) {
+      const studies = [
+        ['Litterman & Scheinkman (1991)', 'Common factors affecting bond returns', 'Three factors (level, slope, curvature) explain almost all Treasury curve moves; level alone most of it.', 'Why the screen tracks the 10y (level), 2s10s/3m10y (slope) and the 2s5s10s fly (curvature).'],
+        ['Fama & Bliss (1987); Campbell & Shiller (1991)', 'Forward rates and the slope', 'A steep curve predicts higher excess returns on long bonds, contrary to the pure expectations hypothesis.', 'Term-spread factor in the duration score.'],
+        ['Cochrane & Piazzesi (2005)', 'Bond risk premia', 'A single tent-shaped combination of forward rates predicts a large share of one-year excess bond returns.', 'Supports using forward/term-structure information, not the yield level alone.'],
+        ['Estrella & Mishkin (1996); NY Fed model', 'The yield curve as a recession predictor', 'The 10y − 3m spread is one of the best single predictors of US recessions 2–6 quarters ahead.', 'Recession watch and the credit score\'s inversion factor.'],
+        ['Kim & Wright (2005); Adrian, Crump & Moench (2013)', 'Term-premium models', 'Split long yields into expected short rates and a term premium; most long-end swings are term-premium moves.', 'Term-premium level and trend factors.'],
+        ['Gilchrist & Zakrajšek (2012)', 'Credit spreads and business cycles', 'The "excess bond premium" in corporate spreads predicts economic activity and equity returns.', 'Credit-spread trend factor; spread ladder.'],
+        ['Moskowitz, Ooi & Pedersen (2012)', 'Time-series momentum', 'Futures (bond futures included) that rose over the past months tended to keep rising; returns were strongest in crises.', 'The duration-timing backtest and the yield-trend factor.'],
+        ['Asness, Moskowitz & Pedersen (2013)', 'Value and momentum everywhere', 'Value and momentum premia exist in government bonds across countries and are negatively correlated with each other.', 'Combining real-yield value with momentum in one score.'],
+        ['Koijen, Moskowitz, Pedersen & Vrugt (2018)', 'Carry', 'Carry (yield plus roll-down) predicts returns in bonds, currencies, equities and commodities.', 'The carry & roll table ranks tenors by return per unit of duration.'],
+        ['Brooks & Moskowitz (2017)', 'Yield curve premia', 'Value, momentum and carry measures of the curve predict bond returns better than classic term-structure models alone.', 'Multi-factor orientation instead of a single signal.'],
+        ['Huang & Huang (2012) and the "credit spread puzzle"', 'How much of spreads is default?', 'Expected default losses explain only a small part of investment-grade spreads; the rest is risk and liquidity premia.', 'Why tight IG spreads can still pay, and why breakeven widening matters.'],
+      ];
+      const skills = [
+        ['Know your DV01', 'Size every position by its dollar change per basis point, not by notional. Curve trades and hedges are built DV01-neutral (Trade lab).'],
+        ['Carry first', 'Ask what you earn if nothing happens: carry + roll-down. A good trade has positive carry or a clear catalyst that pays for negative carry.'],
+        ['Trade the calendar', 'CPI, payrolls, FOMC, Treasury refunding and auction results move yields most. See ECO; weak auction tails (stop-through vs. tail) signal supply indigestion.'],
+        ['Watch positioning', 'CFTC Commitments of Traders for Treasury futures (FUT → COT) and the cash–futures basis show crowded trades; basis unwinds amplified the March 2020 sell-off.'],
+        ['Real vs nominal', 'Split every move into real yield and breakeven (Inflation tab) to know whether it is a growth/policy or an inflation story.'],
+        ['Respect volatility', 'Scale positions down when the MOVE index is high: the same DV01 risks more dollars when daily moves double.'],
+        ['Credit = equity-like tail', 'High yield behaves like a short put on the economy: harvest spread in calm times, cut exposure when spreads start widening from tight levels.'],
+        ['Rules over hunches', 'Automate entries/exits as the bot lab does: signal at the close, trade next period, include costs, judge by drawdown not just return.'],
+      ];
+      const tools = [
+        ['FRED (St. Louis Fed)', 'https://fred.stlouisfed.org/categories/22', 'Free: Treasury yields, TIPS, breakevens, ICE BofA spreads, OECD sovereign yields. This screen\'s main source.'],
+        ['US Treasury: daily yield curves', 'https://home.treasury.gov/policy-issues/financing-the-government/interest-rate-statistics', 'Official par, real and bill curves.'],
+        ['TreasuryDirect: auctions', 'https://www.treasurydirect.gov/auctions/upcoming/', 'Auction calendar and results (bid-to-cover, high yield, allotments).'],
+        ['NY Fed: ACM term premium & recession probability', 'https://www.newyorkfed.org/research/data_indicators/term-premia-tabs', 'Term-premium estimates and the yield-curve recession model.'],
+        ['CME FedWatch', 'https://www.cmegroup.com/markets/interest-rates/cme-fedwatch-tool.html', 'Fed-funds futures probabilities for each FOMC meeting.'],
+        ['FINRA TRACE (via FINRA Data)', 'https://www.finra.org/finra-data/fixed-income', 'Reported trades in US corporate and agency bonds: real prices and volumes.'],
+        ['MSRB EMMA', 'https://emma.msrb.org/', 'Municipal bond trades, official statements and disclosures.'],
+        ['ECB Data Portal', 'https://data.ecb.europa.eu/', 'Euro-area yield curves (AAA and all issuers) and policy rates.'],
+        ['BIS debt securities statistics', 'https://data.bis.org/topics/DSS', 'Size of bond markets by country, sector and currency.'],
+        ['SIFMA research', 'https://www.sifma.org/resources/archive/research/statistics/', 'US issuance, trading volumes and outstanding by sector.'],
+        ['Electronic venues: Tradeweb, MarketAxess, Bloomberg', 'https://www.tradeweb.com/', 'Where institutions trade; their public reports show electronic share, liquidity and spreads.'],
+        ['Open-source tools: QuantLib / QuantLib-Python', 'https://www.quantlib.org/', 'Curve building, bond and swap pricing, used to verify calculations like YAS\'s.'],
+      ];
+      body.innerHTML = `${panel('Research behind the signals', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Study</th><th>Topic</th><th>Finding</th><th>Used here</th></tr></thead><tbody>${studies.map(s => `<tr><td class="wrap"><b>${esc(s[0])}</b></td><td class="wrap small">${esc(s[1])}</td><td class="wrap small">${esc(s[2])}</td><td class="wrap small muted">${esc(s[3])}</td></tr>`).join('')}</tbody></table></div>
+          <p class="hint">Findings are summarized from the published papers; out-of-sample performance has generally been weaker than in the original samples, and all of these premia have had long losing periods.</p>`)}
+        <div class="grid g2">${panel('How professional bond traders work', `<div class="interp small">${skills.map(([h, t]) => `<p><b>${esc(h)}.</b> ${esc(t)}</p>`).join('')}</div>`)}
+          ${panel('Data sources, platforms and tools', `<div class="tblwrap"><table class="tbl"><tbody>${tools.map(([n, u, d]) => `<tr><td class="wrap"><a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(n)}</a></td><td class="wrap small muted">${esc(d)}</td></tr>`).join('')}</tbody></table></div>`)}</div>
+        ${panel('Inside Agula', `<div class="row wrap">${[['YAS', 'Analyse any bond: yield, duration, convexity, spreads'], ['CURVE', 'Treasury curve fit, zero and forward curves'], ['ECO', 'Release calendar: CPI, payrolls, FOMC'], ['FUT', 'Treasury futures term structure and COT positioning'], ['FX', 'Rate differentials and carry']].map(([c, d]) => `<button class="chipbtn" data-go="${c}"><b>${c}</b> · ${esc(d)}</button>`).join(' ')}</div>`)}`;
+      body.querySelectorAll('[data-go]').forEach(el => el.addEventListener('click', () => APP.open(el.dataset.go)));
+    },
+  });
+})();
+
+/* ============================================================================
    Agula Terminal — GSIM: geopolitical scenario simulator
    A causal graph (events → energy / shipping / sanctions / fear channels → prices, rates, FX → markets)
    with editable assumptions, Monte-Carlo ranges, sensitivity, 3D visuals and a portfolio stress test.
@@ -16875,7 +17468,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
 'use strict';
 
 const MENUS = [
-  ['Markets', [['MON', 'Market monitor', 'World indices, yields, FX, commodities, crypto, heatmap'], ['WEI', 'World indices', 'By region with 1W / 1M / YTD / 1Y'], ['IMAP', 'Equity heatmap', 'S&P sectors sized by market cap'], ['MOST', 'Movers and volume', 'Most active, gainers, losers, 52-week highs and lows'], ['GLCO', 'Commodities', 'Energy, metals, grains, softs, livestock'], ['CRYP', 'Crypto', 'Crypto monitor'], ['CRX', 'Crypto analytics', 'Cycle, stretch, drawdown, vol cone, correlation', true], ['FX', 'Currencies', 'Cross rates, converter, carry, forwards'], ['CURVE', 'Treasury curve', 'Fitted, zero and forward curves'], ['YAS', 'Bond analytics', 'Yield, duration, convexity, spreads'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['EVTS', 'Earnings calendar', 'Reports and estimates']]],
+  ['Markets', [['MON', 'Market monitor', 'World indices, yields, FX, commodities, crypto, heatmap'], ['WEI', 'World indices', 'By region with 1W / 1M / YTD / 1Y'], ['IMAP', 'Equity heatmap', 'S&P sectors sized by market cap'], ['MOST', 'Movers and volume', 'Most active, gainers, losers, 52-week highs and lows'], ['GLCO', 'Commodities', 'Energy, metals, grains, softs, livestock'], ['CRYP', 'Crypto', 'Crypto monitor'], ['CRX', 'Crypto analytics', 'Cycle, stretch, drawdown, vol cone, correlation', true], ['FX', 'Currencies', 'Cross rates, converter, carry, forwards'], ['CURVE', 'Treasury curve', 'Fitted, zero and forward curves'], ['BMKT', 'Bond market monitor', 'Sovereigns, credit spreads, inflation, orientation, trade lab'], ['YAS', 'Bond analytics', 'Yield, duration, convexity, spreads'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['EVTS', 'Earnings calendar', 'Reports and estimates']]],
   ['Equity', [['DES', 'Security overview', 'Quote, statistics, profile, news', true], ['FA', 'Financial statements', 'Income, balance sheet, cash flow, annual / quarterly / TTM', true], ['RATIO', 'Ratio analysis', 'Margins, returns, leverage, DuPont, Altman Z, Piotroski', true], ['DCF', 'DCF valuation', 'Cost of capital, drivers, scenarios, Excel model', true], ['OPT', 'Options chain', 'Chains, Greeks, smile and surface', true], ['DRV', 'Option strategy lab', 'Optimal strategies under your view, payoff graphs, P&L grid', true], ['FUT', 'Futures & perpetuals', 'Curve vs 1W/1M, calendar spreads, carry + trend scan, seasonality, CFTC positioning, hedge, crypto funding'], ['HDS', 'Holders and insiders', 'Institutions, funds, insider transactions', true], ['DVD', 'Dividends and splits', 'History, growth, yield, payout', true], ['SCRN', 'Screener', 'Filter 65 US large caps'], ['CORR', 'Correlation', 'Matrix, clustering, rolling'], ['NEWS', 'News', 'By theme next to the prices it moves']]],
   ['Technical analysis', [['CHART', 'Technical analysis', 'Chart, 23-indicator summary, pivots, support/resistance, Fibonacci, patterns, timeframes', true], ['DAY', 'Day trading playbook', 'VWAP bands, opening-range backtest, gaps, relative volume', true], ['LAB', 'Strategy lab', 'Backtest rules out of sample, walk-forward, bootstrap', true], ['MOST', 'Scanner', 'Movers, unusual volume, 52-week highs and lows'], ['IMAP', 'Sector heatmap', 'Relative strength by sector, 1D to 1Y'], ['CORR', 'Correlation', 'Matrix, clustering, rolling correlation'], ['RISK', 'Risk and beta', 'Volatility cone, drawdowns, VaR', true], ['ALRT', 'Alerts', 'Price and move alerts on your levels']]],
   ['Macro & geopolitics', [['GEO', 'Geopolitical risk map', 'Countries, sea lanes and themes from the news'], ['GSIM', 'Scenario simulator', 'Causal model with 3D network, ranges, sensitivity, portfolio stress'], ['HIST', 'History of shocks', '45 events and the measured market reaction'], ['CTRY', 'Country profile', 'World Bank macro data and shock exposure'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['CURVE', 'Treasury curve', 'Rates backdrop'], ['NEWS', 'News', 'Wire by theme']]],
