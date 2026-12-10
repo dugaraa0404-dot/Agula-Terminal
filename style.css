@@ -710,3 +710,6 @@ i.dn, .dn { color: var(--down); }
 .bmo-l { font: 700 18px var(--f-mono); margin: 6px 0 8px; }
 .bmo-bar { position: relative; height: 8px; border-radius: 4px; background: linear-gradient(90deg, var(--down), var(--line) 50%, var(--up)); margin-bottom: 4px; }
 .bmo-bar i { position: absolute; top: -4px; width: 4px; height: 16px; margin-left: -2px; background: var(--text); border-radius: 2px; }
+.pbar { position: relative; display: inline-block; width: 68px; height: 15px; background: var(--line); border-radius: 2px; vertical-align: middle; overflow: hidden; }
+.pbar i { position: absolute; left: 0; top: 0; bottom: 0; opacity: .45; } .pbar.up i { background: var(--up); } .pbar.down i { background: var(--down); } .pbar.key i { background: var(--key); }
+.pbar em { position: relative; font: 600 10px var(--f-mono); font-style: normal; padding-left: 4px; line-height: 15px; color: var(--text); }

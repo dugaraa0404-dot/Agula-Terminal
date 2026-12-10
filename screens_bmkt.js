@@ -27,12 +27,12 @@
   const CREDIT = [['BAMLC0A1CAAA', 'AAA', 'IG', 7.5], ['BAMLC0A2CAA', 'AA', 'IG', 6.5], ['BAMLC0A3CA', 'A', 'IG', 6.8], ['BAMLC0A4CBBB', 'BBB', 'IG', 6.7], ['BAMLC0A0CM', 'US IG (all)', 'IG', 6.8],
     ['BAMLH0A1HYBB', 'BB', 'HY', 3.5], ['BAMLH0A2HYB', 'B', 'HY', 3.0], ['BAMLH0A3HYC', 'CCC & lower', 'HY', 2.8], ['BAMLH0A0HYM2', 'US HY (all)', 'HY', 3.2],
     ['BAMLEMCBPIOAS', 'EM corporates', 'EM', 4.5], ['BAMLHE00EHYIOAS', 'Euro high yield', 'EUR', 3.0]];
-  const TABS = [['ov', 'Overview'], ['sov', 'Sovereigns'], ['cr', 'Credit'], ['inf', 'Inflation & real'], ['lab', 'Trade lab'], ['res', 'Research & tools']];
+  const TABS = [['ov', 'Overview'], ['sov', 'Sovereigns'], ['cr', 'Credit'], ['inf', 'Inflation & real'], ['lab', 'Trade lab'], ['fed', 'Fed odds'], ['basis', 'Futures basis'], ['mod', 'Models & odds'], ['alr', 'Alerts'], ['res', 'Research & tools']];
 
   APP.register('BMKT', {
     title: 'Bond Market Monitor · sovereigns, credit, inflation, direction', global: true,
     async render(root) {
-      this.tab = this.tab || U.store.get('bmktTab', 'ov');
+      this.tab = U.store.get('bmktTab', this.tab || 'ov'); if (!TABS.some(t => t[0] === this.tab)) this.tab = 'ov';
       root.innerHTML = `<div class="toolbar"><div class="seg" id="bmTabs">${TABS.map(([k, l]) => `<button data-t="${k}" class="${this.tab === k ? 'on' : ''}">${l}</button>`).join('')}</div>
         <span class="muted small" id="bmSrc">Loading bond-market data (FRED, US Treasury)…</span></div><div id="bmBody"><div class="empty">Loading…</div></div>`;
       $('#bmTabs').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (!b) return; this.tab = b.dataset.t; U.store.set('bmktTab', this.tab); $$('#bmTabs button').forEach(x => x.classList.toggle('on', x === b)); this.show(); });
@@ -59,7 +59,7 @@
     show() {
       const body = $('#bmBody'); if (!body) return;
       if (!this.d && !this.cv) { body.innerHTML = `<div class="empty err">${esc(this.err || 'No data.')} The server needs to reach fred.stlouisfed.org and home.treasury.gov.</div>`; return; }
-      ({ ov: () => this.overview(body), sov: () => this.sovereigns(body), cr: () => this.credit(body), inf: () => this.inflation(body), lab: () => this.lab(body), res: () => this.research(body) })[this.tab]();
+      ({ ov: () => this.overview(body), sov: () => this.sovereigns(body), cr: () => this.credit(body), inf: () => this.inflation(body), lab: () => this.lab(body), fed: () => this.fed(body), basis: () => this.basis(body), mod: () => this.models(body), alr: () => this.alerts(body), res: () => this.research(body) })[this.tab]();
     },
 
     // ------------------------------------------------------------------ OVERVIEW

@@ -1064,12 +1064,20 @@ BOND_SERIES = {
     "T10Y3M": "10y − 3m spread", "T10Y2Y": "10y − 2y spread",
     "DFII5": "5-year TIPS real yield", "DFII10": "10-year TIPS real yield",
     "T5YIE": "5-year breakeven inflation", "T10YIE": "10-year breakeven inflation", "T5YIFR": "5y5y forward inflation",
-    "THREEFYTP10": "10-year term premium (Kim–Wright)", "DFEDTARU": "Fed funds target (upper)", "SOFR": "SOFR",
+    "THREEFYTP10": "10-year term premium (Kim–Wright)", "DFEDTARU": "Fed funds target (upper)", "DFEDTARL": "Fed funds target (lower)", "EFFR": "Effective fed funds rate", "SOFR": "SOFR",
     "BAMLC0A0CM": "US investment grade (all)", "BAMLC0A1CAAA": "AAA", "BAMLC0A2CAA": "AA", "BAMLC0A3CA": "A", "BAMLC0A4CBBB": "BBB",
     "BAMLH0A0HYM2": "US high yield (all)", "BAMLH0A1HYBB": "BB", "BAMLH0A2HYB": "B", "BAMLH0A3HYC": "CCC & lower",
     "BAMLEMCBPIOAS": "Emerging-market corporates", "BAMLHE00EHYIOAS": "Euro high yield",
     "BAMLC0A0CMEY": "US IG effective yield", "BAMLH0A0HYM2EY": "US HY effective yield",
 }
+
+
+# FOMC decision days (second day of each meeting). Past ones stay in the list: the odds calculation needs to know
+# which months contain a meeting. 2027: revised tentative schedule of Nov 12, 2026 (October 26-27 has no policy
+# decision; the December meeting moved to November 16-17). Edit here when the Fed confirms or changes dates.
+FOMC_DECISIONS = ["2026-01-28", "2026-03-18", "2026-04-29", "2026-06-17", "2026-07-29", "2026-09-16", "2026-10-28", "2026-12-09",
+                  "2027-01-27", "2027-03-17", "2027-04-28", "2027-06-09", "2027-07-28", "2027-09-15", "2027-11-17", "2028-01-26"]
+FOMC_SOURCE = "federalreserve.gov FOMC calendar (2027 revised Nov 12, 2026; tentative until confirmed)"
 
 
 def _thin(series: list[list], daily_keep: int = 300) -> list[list]:
@@ -1971,6 +1979,14 @@ def api_curve():
 @app.get("/api/bonds")
 def api_bonds():
     return guard(get_bond_market)
+
+
+@app.get("/api/bonds/fed")
+def api_bonds_fed():
+    """30-day fed funds futures and the FOMC decision calendar, for meeting-by-meeting odds."""
+    zq = guard(lambda: get_futures_curve("ZQ")) or {}
+    return {"contracts": zq.get("contracts", []), "decisions": FOMC_DECISIONS, "calendarSource": FOMC_SOURCE,
+            "source": "CME 30-day fed funds futures via Yahoo Finance (delayed)"}
 
 
 @app.get("/api/macro")
@@ -4800,7 +4816,10 @@ FUT_ROOTS = {
     "PL": ("Platinum", "NYM", [1, 4, 7, 10], "USD/oz", 5), "ZC": ("Corn", "CBT", [3, 5, 7, 9, 12], "USc/bu", 8),
     "ZW": ("Wheat", "CBT", [3, 5, 7, 9, 12], "USc/bu", 8), "ZS": ("Soybeans", "CBT", [1, 3, 5, 7, 8, 9, 11], "USc/bu", 8),
     "ES": ("E-mini S&P 500", "CME", [3, 6, 9, 12], "index pts", 5), "NQ": ("E-mini Nasdaq-100", "CME", [3, 6, 9, 12], "index pts", 5),
-    "ZN": ("10-year T-note", "CBT", [3, 6, 9, 12], "points", 4), "6E": ("Euro FX", "CME", [3, 6, 9, 12], "USD per EUR", 4),
+    "ZN": ("10-year T-note", "CBT", [3, 6, 9, 12], "points", 4), "ZT": ("2-year T-note", "CBT", [3, 6, 9, 12], "points", 3),
+    "ZF": ("5-year T-note", "CBT", [3, 6, 9, 12], "points", 3), "ZB": ("30-year T-bond", "CBT", [3, 6, 9, 12], "points", 3),
+    "UB": ("Ultra T-bond", "CBT", [3, 6, 9, 12], "points", 3), "ZQ": ("30-day fed funds", "CBT", list(range(1, 13)), "100 − avg rate", 14),
+    "6E": ("Euro FX", "CME", [3, 6, 9, 12], "USD per EUR", 4),
     "BTC": ("CME Bitcoin", "CME", list(range(1, 13)), "USD", 6), "ETH": ("CME Ether", "CME", list(range(1, 13)), "USD", 6),
 }
 FUT_ROOT_RE = re.compile(r"^[A-Z0-9]{1,4}$")
@@ -4920,7 +4939,7 @@ def api_futures_scan():
 
 # ---- COT: CFTC Commitments of Traders, legacy futures-only report (weekly, positions as of Tuesday, published Friday)
 CFTC_CODES = {"CL": "067651", "BZ": "06765T", "NG": "023651", "RB": "111659", "HO": "022651", "GC": "088691", "SI": "084691", "HG": "085692", "PL": "076651",
-              "ZC": "002602", "ZW": "001602", "ZS": "005602", "ES": "13874A", "NQ": "209742", "ZN": "043602", "6E": "099741", "BTC": "133741", "ETH": "146021"}
+              "ZC": "002602", "ZW": "001602", "ZS": "005602", "ES": "13874A", "NQ": "209742", "ZN": "043602", "ZT": "042601", "ZF": "044601", "ZB": "020601", "UB": "020604", "ZQ": "045601", "6E": "099741", "BTC": "133741", "ETH": "146021"}
 CFTC_URL = "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
 
 
@@ -6154,6 +6173,9 @@ i.dn, .dn { color: var(--down); }
 .bmo-l { font: 700 18px var(--f-mono); margin: 6px 0 8px; }
 .bmo-bar { position: relative; height: 8px; border-radius: 4px; background: linear-gradient(90deg, var(--down), var(--line) 50%, var(--up)); margin-bottom: 4px; }
 .bmo-bar i { position: absolute; top: -4px; width: 4px; height: 16px; margin-left: -2px; background: var(--text); border-radius: 2px; }
+.pbar { position: relative; display: inline-block; width: 68px; height: 15px; background: var(--line); border-radius: 2px; vertical-align: middle; overflow: hidden; }
+.pbar i { position: absolute; left: 0; top: 0; bottom: 0; opacity: .45; } .pbar.up i { background: var(--up); } .pbar.down i { background: var(--down); } .pbar.key i { background: var(--key); }
+.pbar em { position: relative; font: 600 10px var(--f-mono); font-style: normal; padding-left: 4px; line-height: 15px; color: var(--text); }
 
 </style>
 </head>
@@ -7466,11 +7488,12 @@ const HUB = (() => {
   function rf() { if (U.isNum(settings.rfOverride)) return settings.rfOverride; return rfVal ?? 0.042; }
   function saveSettings(patch) { Object.assign(settings, patch); U.store.set('settings', settings); if ('refreshSec' in patch) schedule(true); }
   const bonds = () => get('/api/bonds', {}, 60 * 60e3);
+  const fedFutures = () => get('/api/bonds/fed', {}, 10 * 60e3);
   curve().catch(() => {});
 
   return {
     API, settings, saveSettings, resolve, why, meta: metaOf, ensureMeta, cls, RATE, NAMES,
-    track, quote, refreshQuote, history, profile, fundamentals, news, book, expirations, chain, surface, universe, macro, calendar, fxRates, sparks, search, health, curve, bonds, headlines, damodaran, dcfWorkbook, rf,
+    track, quote, refreshQuote, history, profile, fundamentals, news, book, expirations, chain, surface, universe, macro, calendar, fxRates, sparks, search, health, curve, bonds, fedFutures, headlines, damodaran, dcfWorkbook, rf,
     perf, earnings, geo, geoCountry, geoReaction, statements, eventStudy, country, holders, dividends, futuresRoots, futuresCurve, futuresScan, futuresCot, cryptoDerivs, geoRadar, geoRadarHistory, bot,
     onTick: fn => { listeners.add(fn); return () => listeners.delete(fn); },
     status: () => ({ lastPoll, pollErr }), src: sym => /-USD$/.test(sym) ? 'YAHOO+BINANCE' : 'YAHOO', isLive: () => true,
@@ -9619,8 +9642,8 @@ const FUTE = (() => {
   const DAY = 864e5, dayKey = t => Math.floor(t / DAY);
 
   // contract size in dollars per 1.0 of the quoted price (grains are quoted in cents, so ÷100)
-  const MULT = { CL: 1000, BZ: 1000, NG: 10000, RB: 42000, HO: 42000, GC: 100, SI: 5000, HG: 25000, PL: 50, ZC: 50, ZW: 50, ZS: 50, ES: 50, NQ: 20, ZN: 1000, '6E': 125000, BTC: 5, ETH: 50 };
-  const SECTOR = { CL: 'Energy', BZ: 'Energy', NG: 'Energy', RB: 'Energy', HO: 'Energy', GC: 'Metals', SI: 'Metals', HG: 'Metals', PL: 'Metals', ZC: 'Grains', ZW: 'Grains', ZS: 'Grains', ES: 'Equity index', NQ: 'Equity index', ZN: 'Rates', '6E': 'FX', BTC: 'Crypto', ETH: 'Crypto' };
+  const MULT = { CL: 1000, BZ: 1000, NG: 10000, RB: 42000, HO: 42000, GC: 100, SI: 5000, HG: 25000, PL: 50, ZC: 50, ZW: 50, ZS: 50, ES: 50, NQ: 20, ZN: 1000, ZT: 2000, ZF: 1000, ZB: 1000, UB: 1000, ZQ: 4167, '6E': 125000, BTC: 5, ETH: 50 };
+  const SECTOR = { CL: 'Energy', BZ: 'Energy', NG: 'Energy', RB: 'Energy', HO: 'Energy', GC: 'Metals', SI: 'Metals', HG: 'Metals', PL: 'Metals', ZC: 'Grains', ZW: 'Grains', ZS: 'Grains', ES: 'Equity index', NQ: 'Equity index', ZN: 'Rates', ZT: 'Rates', ZF: 'Rates', ZB: 'Rates', UB: 'Rates', ZQ: 'Rates', '6E': 'FX', BTC: 'Crypto', ETH: 'Crypto' };
   const contractValue = (root, price) => isNum(price) && MULT[root] ? price * MULT[root] : null;
 
   // ------------------------------------------------------------- term structure
@@ -10771,6 +10794,253 @@ const BONDE = (() => {
 if (typeof module !== 'undefined' && module.exports) module.exports = BONDE;
 
 /* ============================================================================
+   Agula Terminal — rates engine: Fed meeting odds, Treasury futures basis, models, bond alerts
+   · Fed meeting odds from 30-day fed funds futures (the CME FedWatch method: each contract
+     settles on the month's average effective fed funds rate, so a meeting month splits into
+     days before and after the decision)
+   · Treasury futures: CME conversion factors, gross / net basis, carry, implied repo,
+     cheapest-to-deliver, futures DV01
+   · Models: normal yield cone (MOVE or realized vol), Vasicek short-rate model, NY Fed
+     recession probit, Diebold–Li dynamic Nelson–Siegel curve forecast, carry-based 12-month
+     return distributions, risk-neutral default probabilities
+   · Bond alerts on levels, percentiles and inversions
+   No DOM, no network: loads in the browser (as RATESE) and in Node for tests.
+   ========================================================================== */
+'use strict';
+
+const RATESE = (() => {
+  const DAY = 864e5;
+  const isNum = x => typeof x === 'number' && isFinite(x);
+  const mean = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : NaN;
+  const sd = a => { if (a.length < 2) return NaN; const m = mean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / (a.length - 1)); };
+  const utc = d => d instanceof Date ? d : new Date(String(d).length === 10 ? d + 'T00:00:00Z' : d);
+  const mi = d => d.getUTCFullYear() * 12 + d.getUTCMonth();
+  const daysIn = (y, m) => new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+
+  // ------------------------------------------------------------------ normal distribution
+  function normCdf(x) {   // Abramowitz–Stegun 7.1.26 via erf, |error| < 1.5e-7
+    const s = x < 0 ? -1 : 1, z = Math.abs(x) / Math.SQRT2, t = 1 / (1 + 0.3275911 * z);
+    const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-z * z);
+    return 0.5 * (1 + s * y);
+  }
+  function normInv(p) {   // Acklam's rational approximation
+    if (p <= 0) return -Infinity; if (p >= 1) return Infinity;
+    const a = [-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.3577518672690, -30.66479806614716, 2.506628277459239],
+      b = [-54.47609879822406, 161.5858368580409, -155.6989798598866, 66.80131188771972, -13.28068155288572],
+      c = [-0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783],
+      d = [0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416], pl = 0.02425;
+    if (p < pl) { const q = Math.sqrt(-2 * Math.log(p)); return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1); }
+    if (p > 1 - pl) { const q = Math.sqrt(-2 * Math.log(1 - p)); return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1); }
+    const q = p - 0.5, r = q * q;
+    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
+  }
+
+  // ------------------------------------------------------------------ Fed meeting odds
+  /**
+   * contracts: [{mi | label, price}] 30-day fed funds futures (price = 100 − average EFFR for the month).
+   * decisions: ISO dates of FOMC decision days (past ones too: they tell which months contain a meeting).
+   * effr: today's effective fed funds rate (%); target: {lo, hi} current target range (%). today: Date.
+   * Returns one row per upcoming meeting covered by the contracts.
+   */
+  function fedOdds({ contracts, decisions, effr, target, today = new Date(), step = 0.25 }) {
+    const avg = new Map(); (contracts || []).forEach(c => { if (isNum(c.mi) && isNum(c.price)) avg.set(c.mi, 100 - c.price); });
+    const all = (decisions || []).map(utc).sort((a, b) => a - b), meetMonths = new Set(all.map(mi));
+    const upcoming = all.filter(d => d > today && avg.has(mi(d)));
+    const spread = effr - target.lo;                                 // where EFFR trades inside the range
+    let prevEnd = effr, prevMi = null, dist = new Map([[round4(target.lo), 1]]);
+    const rows = [];
+    for (const d of upcoming) {
+      const M = mi(d), N = daysIn(d.getUTCFullYear(), d.getUTCMonth()), day = d.getUTCDate();
+      let start;
+      if (rows.length === 0) start = !meetMonths.has(M - 1) && avg.has(M - 1) ? avg.get(M - 1) : effr;
+      else start = prevMi !== M - 1 && !meetMonths.has(M - 1) && avg.has(M - 1) ? avg.get(M - 1) : prevEnd;
+      const useNext = !meetMonths.has(M + 1) && avg.has(M + 1);
+      if (!useNext && 1 - day / N < 0.25) break;                       // too few post-meeting days in the month: the estimate would amplify noise
+      const end = useNext ? avg.get(M + 1) : (avg.get(M) - start * day / N) / (1 - day / N);
+      const delta = end - prevEnd, x = delta / step, n = Math.floor(x + 1e-9), p = x - n;
+      // this meeting alone: two adjacent outcomes n·step and (n+1)·step with probabilities 1−p and p
+      const out = [[n * step, 1 - p], [(n + 1) * step, p]].filter(o => o[1] > 1e-6);
+      const pCut = out.filter(o => o[0] < -1e-9).reduce((s, o) => s + o[1], 0), pHike = out.filter(o => o[0] > 1e-9).reduce((s, o) => s + o[1], 0);
+      const nd = new Map(); dist.forEach((q, lo) => out.forEach(([ch, w]) => { const k = round4(lo + ch); nd.set(k, (nd.get(k) || 0) + q * w); })); dist = nd;
+      const bins = [...dist.entries()].map(([lo, q]) => ({ lo, hi: round4(lo + (target.hi - target.lo)), p: q })).filter(b => b.p > 0.0005).sort((a, b) => a.lo - b.lo);
+      const top = bins.reduce((m, b) => b.p > m.p ? b : m, bins[0]);
+      rows.push({ date: d.toISOString().slice(0, 10), implied: end, chgBp: delta * 100, cumBp: (end - effr) * 100, impliedLo: end - spread,
+        pCut, pHold: 1 - pCut - pHike, pHike, bins, mostLikely: top, cuts: -(end - effr) / step });
+      prevEnd = end; prevMi = M;
+    }
+    return rows;
+  }
+  const round4 = x => Math.round(x * 1e4) / 1e4;
+
+  // ------------------------------------------------------------------ Treasury bonds & futures
+  const addMonths = (d, k) => { const y = d.getUTCFullYear(), m = d.getUTCMonth() + k, day = d.getUTCDate(), dim = daysIn(y + Math.floor(m / 12), ((m % 12) + 12) % 12); return new Date(Date.UTC(y, m, Math.min(day, dim))); };
+  /** Semi-annual coupon dates around `settle` for a bond maturing on `mat` (end-of-month aware via day clamp). */
+  function couponPeriod(mat, settle) {
+    let n = 0, d = mat; while (d > settle) { n++; d = addMonths(mat, -6 * n); }
+    return { prev: d, next: addMonths(mat, -6 * (n - 1)), left: n };
+  }
+  function accrued(cpn, mat, settle) { const { prev, next } = couponPeriod(mat, settle); return cpn * 100 / 2 * (settle - prev) / (next - prev); }
+  /** Coupons paid strictly after a and up to b (per 100 face). */
+  function couponsBetween(cpn, mat, a, b) { let s = 0, k = 0, d = mat; while (d > a) { if (d <= b) s += cpn * 100 / 2; k++; d = addMonths(mat, -6 * k); } return s; }
+  /** Clean price per 100 at street yield y (semi-annual). */
+  function priceAt(cpn, mat, settle, y) {
+    const { prev, next, left } = couponPeriod(mat, settle), w = (settle - prev) / (next - prev), c = cpn * 100 / 2;
+    let pv = 0; for (let i = 1; i <= left; i++) pv += (c + (i === left ? 100 : 0)) / Math.pow(1 + y / 2, i - w);
+    return pv - c * w;
+  }
+  function yieldOf(cpn, mat, settle, clean) {
+    let lo = -0.05, hi = 0.5; for (let i = 0; i < 100; i++) { const m = (lo + hi) / 2; if (priceAt(cpn, mat, settle, m) > clean) lo = m; else hi = m; } return (lo + hi) / 2;
+  }
+  function modDur(cpn, mat, settle, y) { const h = 1e-4, p = priceAt(cpn, mat, settle, y), a = accrued(cpn, mat, settle); return (priceAt(cpn, mat, settle, y - h) - priceAt(cpn, mat, settle, y + h)) / (2 * h * (p + a)); }
+
+  // CME contract specs: deliverable remaining-maturity window (years, from the first day of the delivery month)
+  const FUT_SPEC = {
+    ZT: { name: '2-year note', min: 1 + 9 / 12, max: 2, quarterly: false, face: 200000, eom: true },
+    ZF: { name: '5-year note', min: 4 + 2 / 12, max: 5 + 3 / 12, quarterly: false, face: 100000, eom: true },
+    ZN: { name: '10-year note', min: 6.5, max: 8, quarterly: true, face: 100000, eom: false },
+    ZB: { name: 'Treasury bond', min: 15, max: 25 - 1 / 365, quarterly: true, face: 100000, eom: false },
+    UB: { name: 'Ultra bond', min: 25, max: 30, quarterly: true, face: 100000, eom: false },
+  };
+  /** CME conversion factor: price per 1 of a bond at a 6% yield, on the first day of the delivery month. */
+  function convFactor(cpn, mat, delivFirst, root) {
+    const quarterly = (FUT_SPEC[root] || {}).quarterly ?? true;
+    const total = (mat.getUTCFullYear() - delivFirst.getUTCFullYear()) * 12 + (mat.getUTCMonth() - delivFirst.getUTCMonth());
+    const n = Math.floor(total / 12); let z = total - 12 * n; if (quarterly) z = Math.floor(z / 3) * 3;
+    const v = z < 7 ? z : (quarterly ? 3 : z - 6);
+    const a = 1 / Math.pow(1.03, v / 6), b = (cpn / 2) * (6 - v) / 6, c = z < 7 ? 1 / Math.pow(1.03, 2 * n) : 1 / Math.pow(1.03, 2 * n + 1), d = cpn / 0.06 * (1 - c);
+    return Math.round((a * (cpn / 2 + c + d) - b) * 1e4) / 1e4;
+  }
+  function lastBusinessDay(y, m) { const d = new Date(Date.UTC(y, m + 1, 0)); while ([0, 6].includes(d.getUTCDay())) d.setUTCDate(d.getUTCDate() - 1); return d; }
+  /** An illustrative deliverable basket: par-coupon bonds maturing across the window, priced off `yieldAt(years)` (decimal). */
+  function modelBasket(root, delivFirst, settle, yieldAt) {
+    const sp = FUT_SPEC[root], out = [];
+    for (let k = Math.floor(sp.min * 12); k <= Math.ceil(sp.max * 12); k++) {
+      let mat = sp.eom ? new Date(Date.UTC(delivFirst.getUTCFullYear(), delivFirst.getUTCMonth() + k + 1, 0)) : new Date(Date.UTC(delivFirst.getUTCFullYear(), delivFirst.getUTCMonth() + k, 15));
+      if (!sp.eom && ![1, 4, 7, 10].includes(mat.getUTCMonth())) continue;          // bonds and 10-years mature Feb/May/Aug/Nov 15
+      const T = (mat - delivFirst) / DAY / 365.25; if (T < sp.min || T > sp.max) continue;
+      const y = yieldAt((mat - settle) / DAY / 365.25), cpn = Math.max(0.125, Math.round(y * 800) / 8) / 100;
+      out.push({ cpn, mat, price: priceAt(cpn, mat, settle, y), model: true });
+    }
+    return out;
+  }
+  /**
+   * Basis analytics for each deliverable bond. F = futures price, repo = financing rate (decimal, ACT/360),
+   * delivery = assumed delivery date (last business day of the delivery month by default).
+   */
+  function basisTable({ root, bonds, F, repo, settle, delivFirst, delivery }) {
+    delivery = delivery || lastBusinessDay(delivFirst.getUTCFullYear(), delivFirst.getUTCMonth());
+    const days = Math.max(1, Math.round((delivery - settle) / DAY));
+    const rows = bonds.map(b => {
+      const cf = convFactor(b.cpn, b.mat, delivFirst, root), ai0 = accrued(b.cpn, b.mat, settle), aiD = accrued(b.cpn, b.mat, delivery);
+      const cpns = couponsBetween(b.cpn, b.mat, settle, delivery), dirty = b.price + ai0;
+      const gross = b.price - F * cf, income = aiD - ai0 + cpns, financing = dirty * repo * days / 360, carry = income - financing, net = gross - carry;
+      const irr = (F * cf + aiD + cpns - dirty) / dirty * 360 / days;
+      const y = yieldOf(b.cpn, b.mat, settle, b.price), D = modDur(b.cpn, b.mat, settle, y), dv01 = D * dirty * 1e-4;
+      return { ...b, cf, ai0, aiD, gross, gross32: gross * 32, carry, net, net32: net * 32, irr, y, D, dv01 };
+    }).sort((a, b) => b.irr - a.irr);
+    const ctd = rows[0];
+    return { rows, ctd, days, delivery, futDv01: ctd ? ctd.dv01 / ctd.cf : NaN, futYield: ctd ? yieldOf(ctd.cpn, ctd.mat, delivery, F * ctd.cf) : NaN };
+  }
+
+  // ------------------------------------------------------------------ models
+  const clean = s => (s || []).filter(p => p && isNum(+p[1])).map(p => [typeof p[0] === 'number' ? p[0] : Date.parse(p[0] + (String(p[0]).length === 10 ? 'T00:00:00Z' : '')), +p[1]]).sort((a, b) => a[0] - b[0]);
+  const asOf = (s, t) => { let lo = 0, hi = s.length - 1, best = null; while (lo <= hi) { const m = (lo + hi) >> 1; if (s[m][0] <= t) { best = s[m]; lo = m + 1; } else hi = m - 1; } return best; };
+  /** Regular grid of values every `stepDays` over the last `years`. */
+  function grid(series, stepDays, years) {
+    const s = clean(series); if (!s.length) return [];
+    const end = s[s.length - 1][0], start = Math.max(s[0][0], end - years * 365.25 * DAY), out = [];
+    for (let t = start; t <= end + 1; t += stepDays * DAY) { const p = asOf(s, t); if (p) out.push([t, p[1]]); }
+    return out;
+  }
+  /** Annualized volatility of daily changes in bp, from the last `n` daily observations (series in %). */
+  function realizedVolBp(series, n = 250) {
+    const s = clean(series).filter((p, i, a) => i === 0 || p[0] - a[i - 1][0] < 4.5 * DAY).slice(-n - 1);
+    const d = []; for (let i = 1; i < s.length; i++) if (s[i][0] - s[i - 1][0] < 4.5 * DAY) d.push((s[i][1] - s[i - 1][1]) * 100);
+    return d.length > 20 ? sd(d) * Math.sqrt(252) : NaN;
+  }
+  /** Normal (Bachelier) yield distribution: percentiles and P(above level) at each horizon. */
+  function yieldCone(y0, volBp, driftBpYr = 0, months = [1, 3, 6, 12], pcts = [0.05, 0.25, 0.5, 0.75, 0.95]) {
+    return months.map(m => { const h = m / 12, mu = y0 + driftBpYr * h / 100, s = volBp * Math.sqrt(h) / 100;
+      return { m, mu, sd: s, q: pcts.map(p => mu + s * normInv(p)), pAbove: lvl => 1 - normCdf((lvl - mu) / s) }; });
+  }
+  /** Vasicek dr = a(b − r)dt + σ dW fitted by OLS on an AR(1) of a regularly sampled rate (decimal). */
+  function vasicekFit(series, stepDays = 7, years = 10) {
+    const g = grid(series, stepDays, years).map(p => p[1] / 100); if (g.length < 60) return null;
+    const x = g.slice(0, -1), y = g.slice(1), mx = mean(x), my = mean(y);
+    let sxy = 0, sxx = 0; x.forEach((v, i) => { sxy += (v - mx) * (y[i] - my); sxx += (v - mx) ** 2; });
+    let beta = sxy / sxx; const alpha = my - beta * mx, res = y.map((v, i) => v - alpha - beta * x[i]), dt = stepDays / 365.25;
+    beta = Math.min(Math.max(beta, 1e-6), 0.9999);
+    const a = -Math.log(beta) / dt, b = alpha / (1 - beta), s = sd(res) * Math.sqrt(2 * a / (1 - beta * beta));
+    return { a, b, sigma: s, halfLife: Math.log(2) / a, r0: g[g.length - 1], n: g.length };
+  }
+  function vasicekPath(f, r0, years) { return years.map(t => { const e = f.b + (r0 - f.b) * Math.exp(-f.a * t), v = f.sigma * f.sigma / (2 * f.a) * (1 - Math.exp(-2 * f.a * t)); return { t, mean: e, sd: Math.sqrt(v), lo: e - 1.645 * Math.sqrt(v), hi: e + 1.645 * Math.sqrt(v) }; }); }
+  /** Vasicek zero yields with no risk premium (λ = 0): what the curve would be under pure expectations + convexity. */
+  function vasicekCurve(f, r0, taus) {
+    const Rinf = f.b - f.sigma * f.sigma / (2 * f.a * f.a);
+    return taus.map(t => { const B = (1 - Math.exp(-f.a * t)) / f.a; return [t, Rinf - (Rinf - r0) * B / t + f.sigma * f.sigma * B * B / (4 * f.a * t)]; });
+  }
+  /** NY Fed probit (Estrella & Trubin 2006): P(recession in 12 months) from the 10y − 3m spread (percentage points). */
+  const recessionProb = spreadPct => normCdf(-0.5333 - 0.6330 * spreadPct);
+  /** Diebold & Li (2006): Nelson–Siegel factors with fixed λ, AR(1) per factor, h-month-ahead curve forecast. */
+  function dieboldLi(seriesByTenor, h = 12, lambda = 0.0609 * 12) {
+    const tenors = Object.keys(seriesByTenor).map(Number).sort((a, b) => a - b), gs = tenors.map(t => clean(seriesByTenor[t]));
+    if (tenors.length < 3 || gs.some(g => g.length < 50)) return null;
+    const L = t => { const x = lambda * t, e = Math.exp(-x), s = (1 - e) / x; return [1, s, s - e]; };
+    const X = tenors.map(L), end = Math.min(...gs.map(g => g[g.length - 1][0])), start = Math.max(...gs.map(g => g[0][0]));
+    const fac = [];
+    for (let k = 0; ; k++) {
+      const t = new Date(end); t.setUTCMonth(t.getUTCMonth() - k); if (t.getTime() < start) break;
+      const y = gs.map(g => (asOf(g, t.getTime()) || [])[1]); if (y.some(v => !isNum(v))) break;
+      fac.unshift(ols3(X, y));
+    }
+    if (fac.length < 36) return null;
+    const ar = [0, 1, 2].map(j => { const v = fac.map(f => f[j]), x = v.slice(0, -1), y = v.slice(1), mx = mean(x), my = mean(y);
+      let sxy = 0, sxx = 0; x.forEach((q, i) => { sxy += (q - mx) * (y[i] - my); sxx += (q - mx) ** 2; }); const phi = Math.min(0.999, sxy / sxx), c = my - phi * mx; return { phi, mu: c / (1 - phi) }; });
+    const now = fac[fac.length - 1], fc = now.map((f, j) => ar[j].mu + Math.pow(ar[j].phi, h) * (f - ar[j].mu));
+    const curve = f => t => L(t).reduce((s, l, j) => s + l * f[j], 0);
+    return { factors: now, forecast: fc, ar, months: fac.length, h, now: curve(now), fc: curve(fc), tenors };
+  }
+  function ols3(X, y) {   // (X'X)^-1 X'y for 3 regressors
+    const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], v = [0, 0, 0];
+    X.forEach((r, i) => { for (let a = 0; a < 3; a++) { v[a] += r[a] * y[i]; for (let b = 0; b < 3; b++) A[a][b] += r[a] * r[b]; } });
+    return solve3(A, v);
+  }
+  function solve3(A, v) {
+    const M = A.map((r, i) => [...r, v[i]]);
+    for (let c = 0; c < 3; c++) { let p = c; for (let r = c + 1; r < 3; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r; [M[c], M[p]] = [M[p], M[c]];
+      for (let r = 0; r < 3; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let k = c; k < 4; k++) M[r][k] -= f * M[c][k]; } }
+    return M.map((r, i) => r[3] / r[i]);
+  }
+  /** 12-month return distribution per tenor: mean = carry + roll-down (curve unchanged), sd = duration × yield vol. */
+  function returnOdds(rows, volBpAt) {
+    return rows.map(r => { const s = r.D * volBpAt(r.t) / 1e4; return { ...r, sd: s, pLoss: normCdf(-r.total / s), p5: r.total + s * normInv(0.05), p95: r.total + s * normInv(0.95) }; });
+  }
+  /** Risk-neutral annual default probability from a spread (decimal), with recovery R: λ ≈ s / (1 − R). */
+  const impliedPD = (spread, R = 0.4) => spread / (1 - R);
+
+  // ------------------------------------------------------------------ bond alerts
+  /**
+   * alerts: [{id, key, kind: 'level'|'pct', op: '>'|'<', value, last?: boolean}]; values: key -> {last, pct}.
+   * Fires when a condition turns true (edge-triggered); returns the alerts with updated state and the ones that fired.
+   */
+  function evalAlerts(alerts, values) {
+    const fired = [];
+    const next = (alerts || []).map(a => {
+      const v = values[a.key]; if (!v) return a;
+      const x = a.kind === 'pct' ? v.pct : v.last; if (!isNum(x)) return a;
+      const on = a.op === '>' ? x > a.value : x < a.value;
+      if (on && !a.state) fired.push({ ...a, x });
+      return { ...a, state: on, x, checked: Date.now() };
+    });
+    return { alerts: next, fired };
+  }
+
+  return { normCdf, normInv, fedOdds, couponPeriod, accrued, couponsBetween, priceAt, yieldOf, modDur, FUT_SPEC, convFactor, lastBusinessDay, modelBasket, basisTable,
+    grid, realizedVolBp, yieldCone, vasicekFit, vasicekPath, vasicekCurve, recessionProb, dieboldLi, returnOdds, impliedPD, evalAlerts };
+})();
+if (typeof module !== 'undefined' && module.exports) module.exports = RATESE;
+
+/* ============================================================================
    Agula Terminal — shell: command line, router, watchlist, tape, alerts
    ========================================================================== */
 'use strict';
@@ -10788,7 +11058,7 @@ const APP = (() => {
   const ALIAS = { GP: 'CHART', G: 'CHART', GIP: 'CHART', CN: 'DES', Q: 'DES', QUOTE: 'DES', VAL: 'DCF', VALUE: 'DCF', OPTIONS: 'OPT', OMON: 'OPT', RISK: 'PORT', PRT: 'PORT', YC: 'CURVE', FI: 'CURVE', GC: 'CURVE',
     FXC: 'FX', WCRS: 'FX', SCREEN: 'SCRN', EQS: 'SCRN', CAL: 'ECO', CALENDAR: 'ECO', MACRO: 'ECO', ECOW: 'ECO', MARKET: 'MON', TOP: 'NEWS', N: 'NEWS', HEADLINES: 'NEWS', WIRE: 'NEWS', SETTINGS: 'SET', '?': 'HELP',
     LAUNCHPAD: 'LP', BLP: 'LP', HEAT: 'IMAP', HEATMAP: 'IMAP', MOVERS: 'MOST', ACTIVE: 'MOST', ERN: 'EVTS', EARNINGS: 'EVTS', EA: 'EVTS', COMM: 'GLCO', COMMODITIES: 'GLCO', BTMM: 'CURVE',
-    CRYPTOS: 'CRYP', COINS: 'CRYP', COR: 'CORR', CORRELATION: 'CORR', MAP: 'GEO', GEOPOLITICS: 'GEO', GPR: 'GEO', ALERTS: 'ALRT', ALRTS: 'ALRT', BOND: 'YAS', BONDS: 'YAS', YA: 'YAS', DUR: 'YAS', DURATION: 'YAS', BOND_CALC: 'YAS', BMON: 'BMKT', BONDMKT: 'BMKT', BONDMARKET: 'BMKT', FIM: 'BMKT', SOV: 'BMKT', SOVEREIGN: 'BMKT', SOVEREIGNS: 'BMKT', WGB: 'BMKT', CREDIT: 'BMKT', SPREADS: 'BMKT', OAS: 'BMKT', BREAKEVEN: 'BMKT', BREAKEVENS: 'BMKT', TIPS: 'BMKT', TERMPREMIUM: 'BMKT', RATES: 'BMKT', TRADE: 'DESK', BOT: 'DESK', BOTS: 'DESK', PAPER: 'DESK', EMSX: 'DESK', AGENT: 'DESK', AGENTS: 'DESK', BT: 'LAB', BACKTEST: 'LAB', STRAT: 'LAB', STRATEGY: 'LAB', STRATEGIES: 'LAB', OSA: 'DRV', OV: 'DRV', OPTSTRAT: 'DRV', STRATEGIES_OPT: 'DRV', DERIV: 'DRV', DERIVATIVES: 'DRV', FUTURES: 'FUT', CT: 'FUT', TERM: 'FUT', BASIS: 'FUT', PERP: 'FUT', PERPS: 'FUT', FUNDING: 'FUT', COT: 'FUT', CFTC: 'FUT', SEAS: 'FUT', SEASONALITY: 'FUT', CARRY: 'FUT', BETA: 'RISK', VAR: 'RISK', HRA: 'RISK', DRAWDOWN: 'RISK', CRYPTOA: 'CRX', ONCHAIN: 'CRX', HALVING: 'CRX', WORLD: 'WEI', INDICES: 'WEI', COMMITTEE: 'DESK', TA: 'CHART', TECH: 'CHART', TECHNICAL: 'CHART', TECHNICALS: 'CHART', PIVOT: 'CHART', PIVOTS: 'CHART', FIB: 'CHART', ICHIMOKU: 'CHART', PATTERNS: 'CHART', DAYTRADE: 'DAY', INTRADAY: 'DAY', ORB: 'DAY', VWAP: 'DAY', RVOL: 'DAY', GAPS: 'DAY', VERDICT: 'DESK', TRADEDESK: 'DESK',
+    CRYPTOS: 'CRYP', COINS: 'CRYP', COR: 'CORR', CORRELATION: 'CORR', MAP: 'GEO', GEOPOLITICS: 'GEO', GPR: 'GEO', ALERTS: 'ALRT', ALRTS: 'ALRT', BOND: 'YAS', BONDS: 'YAS', YA: 'YAS', DUR: 'YAS', DURATION: 'YAS', BOND_CALC: 'YAS', BMON: 'BMKT', BONDMKT: 'BMKT', BONDMARKET: 'BMKT', FIM: 'BMKT', SOV: 'BMKT', SOVEREIGN: 'BMKT', SOVEREIGNS: 'BMKT', WGB: 'BMKT', CREDIT: 'BMKT', SPREADS: 'BMKT', OAS: 'BMKT', BREAKEVEN: 'BMKT', BREAKEVENS: 'BMKT', TIPS: 'BMKT', TERMPREMIUM: 'BMKT', RATES: 'BMKT', FEDWATCH: 'WIRP', FOMC: 'WIRP', FEDODDS: 'WIRP', RATEODDS: 'WIRP', CHEAPEST: 'CTD', IMPLIEDREPO: 'CTD', TBASIS: 'CTD', RATEMODELS: 'BMOD', VASICEK: 'BMOD', RECESSION: 'BMOD', TRADE: 'DESK', BOT: 'DESK', BOTS: 'DESK', PAPER: 'DESK', EMSX: 'DESK', AGENT: 'DESK', AGENTS: 'DESK', BT: 'LAB', BACKTEST: 'LAB', STRAT: 'LAB', STRATEGY: 'LAB', STRATEGIES: 'LAB', OSA: 'DRV', OV: 'DRV', OPTSTRAT: 'DRV', STRATEGIES_OPT: 'DRV', DERIV: 'DRV', DERIVATIVES: 'DRV', FUTURES: 'FUT', CT: 'FUT', TERM: 'FUT', BASIS: 'FUT', PERP: 'FUT', PERPS: 'FUT', FUNDING: 'FUT', COT: 'FUT', CFTC: 'FUT', SEAS: 'FUT', SEASONALITY: 'FUT', CARRY: 'FUT', BETA: 'RISK', VAR: 'RISK', HRA: 'RISK', DRAWDOWN: 'RISK', CRYPTOA: 'CRX', ONCHAIN: 'CRX', HALVING: 'CRX', WORLD: 'WEI', INDICES: 'WEI', COMMITTEE: 'DESK', TA: 'CHART', TECH: 'CHART', TECHNICAL: 'CHART', TECHNICALS: 'CHART', PIVOT: 'CHART', PIVOTS: 'CHART', FIB: 'CHART', ICHIMOKU: 'CHART', PATTERNS: 'CHART', DAYTRADE: 'DAY', INTRADAY: 'DAY', ORB: 'DAY', VWAP: 'DAY', RVOL: 'DAY', GAPS: 'DAY', VERDICT: 'DESK', TRADEDESK: 'DESK',
     FIN: 'FA', FS: 'FA', FINANCIALS: 'FA', STATEMENTS: 'FA', RATIOS: 'RATIO', FSA: 'RATIO', ALTMAN: 'RATIO', PIOTROSKI: 'RATIO', DUPONT: 'RATIO', HOLDERS: 'HDS', OWNERS: 'HDS', OWNERSHIP: 'HDS', INSIDERS: 'HDS', DIVIDENDS: 'DVD', DIVS: 'DVD', SPLITS: 'DVD',
     SIM: 'GSIM', SCENARIO: 'GSIM', SCENARIOS: 'GSIM', SIMULATOR: 'GSIM', WHATIF: 'GSIM', WARGAME: 'GSIM', HISTORY: 'HIST', EVENTS: 'HIST', TIMELINE: 'HIST', COUNTRY: 'CTRY', COUNTRIES: 'CTRY', WB: 'CTRY', DIRECTORY: 'MENU', FUNCTIONS: 'MENU', CALCULATOR: 'CALC', CALCULATORS: 'CALC', TVM: 'CALC', LOANCALC: 'CALC' };
   // Bloomberg's yellow market-sector keys -> the monitor for that market
@@ -10800,7 +11070,7 @@ const APP = (() => {
     WEI: ['MON', 'IMAP', 'GEO', 'FX', 'CURVE', 'GLCO'], GLCO: ['WEI', 'GEO', 'FX', 'CURVE'], CRYP: ['CRX', 'FUT', 'WEI', 'CORR', 'DES'], IMAP: ['MOST', 'SCRN', 'WEI', 'EVTS', 'CORR'], MOST: ['IMAP', 'SCRN', 'EVTS', 'DES'],
     EVTS: ['ECO', 'MOST', 'DES', 'NEWS'], GEO: ['GSIM', 'HIST', 'CTRY', 'NEWS', 'GLCO', 'WEI', 'FX', 'ALRT'], FA: ['RATIO', 'HDS', 'DVD', 'DCF', 'DES', 'EVTS', 'NEWS', 'CHART'], RATIO: ['FA', 'DCF', 'HDS', 'DVD', 'DES', 'SCRN', 'CORR'], HDS: ['DES', 'FA', 'DVD', 'NEWS'], DVD: ['FA', 'RATIO', 'HDS', 'DES'],
     GSIM: ['HIST', 'GEO', 'CTRY', 'GLCO', 'PORT', 'FX', 'NEWS'], HIST: ['GSIM', 'GEO', 'CTRY', 'NEWS', 'WEI', 'GLCO'], CTRY: ['GSIM', 'GEO', 'FX', 'WEI', 'ECO', 'HIST'], MENU: ['HELP', 'CALC', 'SET'], CALC: ['YAS', 'PORT', 'DCF'], ALRT: ['DESK', 'MON', 'LP'], CORR: ['PORT', 'CHART', 'IMAP'],
-    NEWS: ['GEO', 'ECO', 'EVTS'], PORT: ['RISK', 'CORR', 'GSIM', 'DES'], DCF: ['DES', 'EVTS', 'SCRN'], OPT: ['DRV', 'DES', 'CHART', 'FUT'], CURVE: ['BMKT', 'YAS', 'ECO', 'FX', 'WEI'], YAS: ['BMKT', 'CURVE', 'ECO', 'FX', 'PORT'], BMKT: ['YAS', 'CURVE', 'ECO', 'FUT', 'FX', 'NEWS'], FX: ['GEO', 'CURVE', 'WEI'], SCRN: ['IMAP', 'MOST', 'EVTS'],
+    NEWS: ['GEO', 'ECO', 'EVTS'], PORT: ['RISK', 'CORR', 'GSIM', 'DES'], DCF: ['DES', 'EVTS', 'SCRN'], OPT: ['DRV', 'DES', 'CHART', 'FUT'], CURVE: ['BMKT', 'YAS', 'ECO', 'FX', 'WEI'], YAS: ['BMKT', 'CURVE', 'ECO', 'FX', 'PORT'], BMKT: ['WIRP', 'CTD', 'BMOD', 'YAS', 'CURVE', 'ECO', 'FUT', 'NEWS'], WIRP: ['BMKT', 'CURVE', 'ECO', 'FUT'], CTD: ['BMKT', 'FUT', 'YAS', 'CURVE'], BMOD: ['BMKT', 'WIRP', 'CURVE', 'ECO'], FX: ['GEO', 'CURVE', 'WEI'], SCRN: ['IMAP', 'MOST', 'EVTS'],
     ECO: ['EVTS', 'CURVE', 'NEWS'], LP: ['MON', 'DESK', 'GEO'],
   };
 
@@ -11122,7 +11392,7 @@ const APP = (() => {
 
   const alerts = { list: () => state.alerts, add: addAlert, save: saveAlerts, text: alertText, log: alertLog, clearLog: () => U.store.set('alertLog', []),
     remove: id => { state.alerts = state.alerts.filter(a => String(a.id) !== String(id)); saveAlerts(); }, beep, notify };
-  return { init, register, open, setSym, toast, saveFile, panel, kv, srcBadge, renderStatus, renderWatch, renderTape, addWatch, addAlert, alerts, applyTheme, relatedOf, state, SCREENS, FKEYS, SECTORS, PANE, $, $$ };
+  return { init, register, open, setSym, toast, fire, saveFile, panel, kv, srcBadge, renderStatus, renderWatch, renderTape, addWatch, addAlert, alerts, applyTheme, relatedOf, state, SCREENS, FKEYS, SECTORS, PANE, $, $$ };
 })();
 
 /* World map for GEO: Natural Earth 1:110m countries (public domain, via world-atlas), Natural Earth projection. Generated by dev/geo/build_geo.mjs. */
@@ -11155,6 +11425,9 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
         ['CURVE', 'US Treasury curve from FRED: fitted, zero and forward curves, shifts, bond calculator, key-rate durations'],
         ['FX', 'Cross rates incl. MNT, converter, forwards from interest parity, carry-to-risk, correlations'],
         ['SCRN', 'Screener of 65 US large caps with filter expressions, factor score and scatter plot'],
+        ['WIRP', 'Fed meeting odds from 30-day fed funds futures: implied rate, cut/hold/hike probabilities and target-range distribution for each FOMC decision (also FEDWATCH, FOMC)'],
+        ['CTD', 'Treasury futures basis (ZT/ZF/ZN/ZB/UB): conversion factors, gross and net basis, carry, implied repo, cheapest-to-deliver, futures DV01; model basket or paste the real one'],
+        ['BMOD', 'Rates models & probabilities: 10y yield cone (MOVE or realized vol), Diebold–Li curve forecast, NY Fed recession probit, Vasicek short-rate model, 12-month return odds by tenor, spread-implied default probabilities'],
         ['BMKT', 'Bond market monitor: US Treasuries, real yields, breakevens, term premium, world sovereign 10y yields and Bund spreads, credit spreads by rating with percentiles and breakeven widening, bond ETFs and MOVE, orientation scores for duration / curve / credit with the research behind each factor, carry & roll, DV01-neutral curve trades and butterflies, a duration-timing backtest, data sources and tools (also SOV, CREDIT, OAS, TIPS, RATES)'],
         ['YAS', 'Bond yield & spread analysis: price ↔ yield, yield to call/worst, Macaulay/modified/effective duration, convexity, DV01, G/Z-spread, key rates, rate shocks, horizon return, breakeven, bond portfolio with immunization, plain-language interpretation'],
         ['ECO', 'US economic calendar and FRED macro dashboard (inflation, jobs, growth, credit)'],
@@ -15420,12 +15693,12 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
   const CREDIT = [['BAMLC0A1CAAA', 'AAA', 'IG', 7.5], ['BAMLC0A2CAA', 'AA', 'IG', 6.5], ['BAMLC0A3CA', 'A', 'IG', 6.8], ['BAMLC0A4CBBB', 'BBB', 'IG', 6.7], ['BAMLC0A0CM', 'US IG (all)', 'IG', 6.8],
     ['BAMLH0A1HYBB', 'BB', 'HY', 3.5], ['BAMLH0A2HYB', 'B', 'HY', 3.0], ['BAMLH0A3HYC', 'CCC & lower', 'HY', 2.8], ['BAMLH0A0HYM2', 'US HY (all)', 'HY', 3.2],
     ['BAMLEMCBPIOAS', 'EM corporates', 'EM', 4.5], ['BAMLHE00EHYIOAS', 'Euro high yield', 'EUR', 3.0]];
-  const TABS = [['ov', 'Overview'], ['sov', 'Sovereigns'], ['cr', 'Credit'], ['inf', 'Inflation & real'], ['lab', 'Trade lab'], ['res', 'Research & tools']];
+  const TABS = [['ov', 'Overview'], ['sov', 'Sovereigns'], ['cr', 'Credit'], ['inf', 'Inflation & real'], ['lab', 'Trade lab'], ['fed', 'Fed odds'], ['basis', 'Futures basis'], ['mod', 'Models & odds'], ['alr', 'Alerts'], ['res', 'Research & tools']];
 
   APP.register('BMKT', {
     title: 'Bond Market Monitor · sovereigns, credit, inflation, direction', global: true,
     async render(root) {
-      this.tab = this.tab || U.store.get('bmktTab', 'ov');
+      this.tab = U.store.get('bmktTab', this.tab || 'ov'); if (!TABS.some(t => t[0] === this.tab)) this.tab = 'ov';
       root.innerHTML = `<div class="toolbar"><div class="seg" id="bmTabs">${TABS.map(([k, l]) => `<button data-t="${k}" class="${this.tab === k ? 'on' : ''}">${l}</button>`).join('')}</div>
         <span class="muted small" id="bmSrc">Loading bond-market data (FRED, US Treasury)…</span></div><div id="bmBody"><div class="empty">Loading…</div></div>`;
       $('#bmTabs').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (!b) return; this.tab = b.dataset.t; U.store.set('bmktTab', this.tab); $$('#bmTabs button').forEach(x => x.classList.toggle('on', x === b)); this.show(); });
@@ -15452,7 +15725,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     show() {
       const body = $('#bmBody'); if (!body) return;
       if (!this.d && !this.cv) { body.innerHTML = `<div class="empty err">${esc(this.err || 'No data.')} The server needs to reach fred.stlouisfed.org and home.treasury.gov.</div>`; return; }
-      ({ ov: () => this.overview(body), sov: () => this.sovereigns(body), cr: () => this.credit(body), inf: () => this.inflation(body), lab: () => this.lab(body), res: () => this.research(body) })[this.tab]();
+      ({ ov: () => this.overview(body), sov: () => this.sovereigns(body), cr: () => this.credit(body), inf: () => this.inflation(body), lab: () => this.lab(body), fed: () => this.fed(body), basis: () => this.basis(body), mod: () => this.models(body), alr: () => this.alerts(body), res: () => this.research(body) })[this.tab]();
     },
 
     // ------------------------------------------------------------------ OVERVIEW
@@ -15662,6 +15935,216 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       body.querySelectorAll('[data-go]').forEach(el => el.addEventListener('click', () => APP.open(el.dataset.go)));
     },
   });
+})();
+
+/* ============================================================================
+   Agula Terminal — BMKT, part 2: Fed meeting odds · Treasury futures basis / CTD ·
+   models & probabilities · bond alerts (plus the background alert checker and the
+   WIRP / CTD shortcuts). Extends the BMKT screen defined in screens_bmkt.js.
+   ========================================================================== */
+'use strict';
+
+(() => {
+  const { panel, kv, $ } = APP;
+  const esc = U.esc, R = RATESE, B = BONDE, DAY = 864e5;
+  const ymd = t => new Date(t).toISOString().slice(0, 10), ym = t => new Date(t).toISOString().slice(0, 7);
+  const P = (x, d = 0) => x == null || !isFinite(x) ? '—' : (x * 100).toFixed(d) + '%';
+  const bp = (x, d = 0) => x == null || !isFinite(x) ? '—' : (x > 0 ? '+' : '') + x.toFixed(d) + 'bp';
+  const n32 = x => { if (!isFinite(x)) return '—'; const s = x < 0 ? '−' : '', a = Math.abs(x), w = Math.floor(a), f = (a - w) * 32; return `${s}${w}-${f.toFixed(1).padStart(4, '0')}`; };
+  const pctBar = (p, cls) => `<span class="pbar ${cls}"><i style="width:${(Math.max(0, Math.min(1, p)) * 100).toFixed(1)}%"></i><em>${P(p)}</em></span>`;
+  const statsOf = d => { const st = {}; Object.entries((d && d.series) || {}).forEach(([k, v]) => { st[k] = B.stats(v.data, 10); }); return st; };
+
+  // long-run average annual default rates by rating (approximate; S&P global corporate default studies, 1981 onward)
+  const HIST_PD = [['BAMLC0A1CAAA', 'AAA', 0.0000], ['BAMLC0A2CAA', 'AA', 0.0002], ['BAMLC0A3CA', 'A', 0.0005], ['BAMLC0A4CBBB', 'BBB', 0.0015], ['BAMLH0A1HYBB', 'BB', 0.006], ['BAMLH0A2HYB', 'B', 0.03], ['BAMLH0A3HYC', 'CCC & lower', 0.25]];
+  const ALERT_KEYS = [['T10Y3M', '10y − 3m spread (%)'], ['T10Y2Y', '10y − 2y spread (%)'], ['DGS2', '2-year yield (%)'], ['DGS10', '10-year yield (%)'], ['DGS30', '30-year yield (%)'], ['DFII10', '10y real yield (%)'],
+    ['T10YIE', '10y breakeven (%)'], ['T5YIFR', '5y5y inflation (%)'], ['THREEFYTP10', 'Term premium (%)'], ['BAMLC0A0CM', 'IG spread (%)'], ['BAMLC0A4CBBB', 'BBB spread (%)'], ['BAMLH0A0HYM2', 'HY spread (%)'],
+    ['BAMLH0A3HYC', 'CCC spread (%)'], ['BAMLEMCBPIOAS', 'EM corporate spread (%)'], ['MOVE', 'MOVE index (level)']];
+  const keyLabel = k => (ALERT_KEYS.find(x => x[0] === k) || [k, k])[1];
+  const PRESETS = [['Curve inverts (10y − 3m < 0)', 'T10Y3M', 'level', '<', 0], ['2s10s inverts', 'T10Y2Y', 'level', '<', 0], ['Curve re-steepens (10y − 3m > 0.5)', 'T10Y3M', 'level', '>', 0.5],
+    ['HY spread above its 90th percentile', 'BAMLH0A0HYM2', 'pct', '>', 90], ['HY spread above 5%', 'BAMLH0A0HYM2', 'level', '>', 5], ['IG spread below its 10th percentile', 'BAMLC0A0CM', 'pct', '<', 10],
+    ['10-year above 5%', 'DGS10', 'level', '>', 5], ['MOVE above 120', 'MOVE', 'level', '>', 120], ['5y5y inflation above 2.75%', 'T5YIFR', 'level', '>', 2.75]];
+
+  function alertValues(st) {
+    const v = {}; Object.entries(st).forEach(([k, s]) => { if (s) v[k] = { last: s.last, pct: s.pct }; });
+    const mv = HUB.quote('^MOVE'); if (mv && isFinite(mv.last)) v.MOVE = { last: mv.last, pct: NaN };
+    return v;
+  }
+  function describe(a) { return `${keyLabel(a.key)} ${a.kind === 'pct' ? 'percentile' : ''} ${a.op} ${a.value}${a.kind === 'pct' ? 'th' : ''}`.replace(/\s+/g, ' '); }
+  /** Check bond alerts against the latest data; fire the ones that just turned true. */
+  async function checkBondAlerts(dataIn) {
+    const list = U.store.get('bondAlerts', []); if (!list.length) return [];
+    let d = dataIn; if (!d) { try { d = await HUB.bonds(); } catch (e) { return []; } }
+    const r = R.evalAlerts(list, alertValues(statsOf(d)));
+    U.store.set('bondAlerts', r.alerts);
+    if (r.fired.length) {
+      const log = U.store.get('bondAlertLog', []);
+      r.fired.forEach(a => { const text = `Bond alert: ${describe(a)} (now ${a.kind === 'pct' ? Math.round(a.x) + 'th pct' : U.fmt(a.x, 2)})`; APP.fire(text, 'alert'); log.unshift({ t: Date.now(), text }); });
+      U.store.set('bondAlertLog', log.slice(0, 50));
+    }
+    return r.fired;
+  }
+  setTimeout(() => checkBondAlerts(), 20e3);
+  setInterval(() => { if (!document.hidden) checkBondAlerts(); }, 30 * 60e3);
+
+  Object.assign(APP.SCREENS.BMKT, {
+    stOf() { return this.st || {}; },
+
+    // ------------------------------------------------------------------ FED MEETING ODDS
+    async fed(body) {
+      body.innerHTML = '<div class="empty">Loading 30-day fed funds futures…</div>';
+      let j; try { j = await HUB.fedFutures(); } catch (e) { body.innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
+      if (this.tab !== 'fed' || !$('#bmBody')) return;
+      const st = this.stOf(), lo = st.DFEDTARL ? st.DFEDTARL.last : null, hi = st.DFEDTARU ? st.DFEDTARU.last : null;
+      if (lo == null || hi == null) { body.innerHTML = '<div class="empty">The current fed funds target range (FRED DFEDTARL / DFEDTARU) is unavailable, so the odds can\'t be anchored.</div>'; return; }
+      const effr = st.EFFR ? st.EFFR.last : lo + 0.08;
+      const rows = R.fedOdds({ contracts: j.contracts, decisions: j.decisions, effr, target: { lo, hi } });
+      if (!rows.length) { body.innerHTML = `<div class="empty">No upcoming FOMC meeting is covered by the fed funds futures that loaded (${j.contracts.length} contracts). Try again later.</div>`; return; }
+      const nx = rows[0], last = rows[rows.length - 1], ranges = [...new Set(rows.flatMap(r => r.bins.map(b => b.lo)))].sort((a, b) => b - a);
+      const rng = l => `${l.toFixed(2)}–${(l + hi - lo).toFixed(2)}`;
+      body.innerHTML = `<div class="kvgrid c5 strip">${kv('Target range', `${lo.toFixed(2)}–${hi.toFixed(2)}%`)}${kv('Effective fed funds', effr.toFixed(2) + '%')}${kv('Next decision', nx.date, 'key')}
+          ${kv('Next meeting', nx.pCut > 0.5 ? `cut ${P(nx.pCut)}` : nx.pHike > 0.5 ? `hike ${P(nx.pHike)}` : `hold ${P(nx.pHold)}`, nx.pCut > 0.5 ? 'up' : nx.pHike > 0.5 ? 'down' : 'key')}${kv(`Priced by ${last.date.slice(0, 7)}`, `${bp(last.cumBp)} <small>≈ ${Math.abs(last.cuts).toFixed(1)} ${last.cuts >= 0 ? 'cuts' : 'hikes'}</small>`)}</div>
+        <div class="grid g2">${panel('Meeting by meeting', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Decision</th><th class="r">Implied EFFR</th><th class="r">Change</th><th>Cut</th><th>Hold</th><th>Hike</th><th class="r">Cumulative</th><th>Most likely range</th></tr></thead><tbody>${rows.map(r => `<tr><td><b>${r.date}</b></td><td class="r">${r.implied.toFixed(3)}%</td><td class="r ${U.cls(-r.chgBp)}">${bp(r.chgBp, 1)}</td><td>${pctBar(r.pCut, 'up')}</td><td>${pctBar(r.pHold, 'key')}</td><td>${pctBar(r.pHike, 'down')}</td><td class="r ${U.cls(-r.cumBp)}">${bp(r.cumBp, 1)}</td><td>${rng(r.mostLikely.lo)}% <span class="muted small">${P(r.mostLikely.p)}</span></td></tr>`).join('')}</tbody></table></div>`)}
+          ${panel('Implied policy path', '<div class="cv"><canvas id="bmFedPath"></canvas></div>')}</div>
+        ${panel('Probability of each target range after each meeting', `<div class="tblwrap"><table class="tbl heat"><thead><tr><th>Decision</th>${ranges.map(l => `<th class="r">${rng(l)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr><td>${r.date}</td>${ranges.map(l => { const b = r.bins.find(x => x.lo === l), p = b ? b.p : 0; return `<td class="r" style="background:rgba(47,211,197,${(p * 0.55).toFixed(3)})">${p >= 0.005 ? P(p) : ''}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>`)}
+        ${panel('How this is calculated', `<div class="interp small"><p>Each 30-day fed funds futures contract settles at 100 minus the <b>average</b> effective fed funds rate of its month. For a month with an FOMC decision on day <i>d</i> of <i>N</i>, the average blends the old rate for <i>d</i> days and the new rate for the rest, so the post-meeting rate = (average − old × d/N) ÷ (1 − d/N). When the next month has no meeting, its contract gives the post-meeting rate directly. This is the method behind CME's FedWatch tool.</p>
+          <p>The expected change at each meeting is split between the two nearest 25bp outcomes, and the outcomes are chained across meetings to give the range probabilities. Assumptions: EFFR keeps its current spread to the bottom of the range (${((effr - lo) * 100).toFixed(0)}bp), only 25bp steps, and no risk premium in the futures (in practice, longer-dated contracts carry a small premium, so far-out odds are less reliable).</p>
+          <p class="muted">${esc(j.source)}. Meeting calendar: ${esc(j.calendarSource)}. Delayed prices; for trading use CME FedWatch or a live feed.</p></div>`)}`;
+      const col = CK.colors(), pts = [[Date.now(), effr], ...rows.map(r => [Date.parse(r.date), r.implied])], step = [];
+      pts.forEach((p, i) => { if (i) step.push([p[0], pts[i - 1][1]]); step.push(p); });
+      CK.xy($('#bmFedPath'), { series: [{ name: 'Implied EFFR (%)', data: step, color: col.accent, width: 2.2 }, { name: 'Meetings', type: 'scatter', data: rows.map(r => [Date.parse(r.date), r.implied, null, 4]), color: col.key }],
+        hlines: [{ y: lo, label: 'range floor', color: col.dim }, { y: hi, label: 'range top', color: col.dim }], xFmt: ym, yFmt: v => v.toFixed(2) + '%' });
+    },
+
+    // ------------------------------------------------------------------ TREASURY FUTURES BASIS / CTD
+    async basis(body) {
+      const roots = ['ZT', 'ZF', 'ZN', 'ZB', 'UB'], root = roots.includes(U.store.get('bmktFutRoot', 'ZN')) ? U.store.get('bmktFutRoot', 'ZN') : 'ZN', sp = R.FUT_SPEC[root];
+      const st = this.stOf(), repo0 = U.store.get('bmktRepo', null) ?? (st.SOFR ? st.SOFR.last : 4);
+      const pasted = U.store.get('bmktBasket:' + root, '');
+      body.innerHTML = `<div class="toolbar"><div class="seg" id="bsRoot">${roots.map(r => `<button data-r="${r}" class="${r === root ? 'on' : ''}">${r} · ${R.FUT_SPEC[r].name}</button>`).join('')}</div></div>
+        <div class="grid g2"><div class="stack">${panel('Contract & financing', `<div class="fields"><div class="field"><label>Contract</label><select id="bsCon"><option>Loading…</option></select></div>
+            <div class="field"><label>Repo rate % (ACT/360)</label><input class="num" id="bsRepo" type="number" step="0.01" value="${(+repo0).toFixed(2)}"></div>
+            <div class="field"><label>Futures price (override)</label><input class="num" id="bsF" type="number" step="0.015625" placeholder="from the contract"></div></div>
+            <p class="hint">Deliverable: Treasuries with ${sp.min.toFixed(2)}–${sp.max.toFixed(2)} years left on the first day of the delivery month. Repo defaults to SOFR.</p>`)}
+          ${panel('Deliverable basket', `<p class="small muted">Free feeds don't carry cash Treasury prices, so by default the basket is <b>model bonds</b> (par coupons, priced off today's curve). For the real basket, paste one bond per line: <code>coupon% maturity clean-price</code>, e.g. <code>4.25 2034-11-15 99.53125</code> (prices in decimals; 99-17 = 99.53125). CME publishes each contract's deliverable list and conversion factors.</p>
+            <textarea id="bsPaste" class="txt" rows="5" style="width:100%;font-family:var(--f-mono)" placeholder="leave empty for the model basket">${esc(pasted)}</textarea><div class="row mt"><button class="btn sm" id="bsGo">Recalculate</button></div>`)}</div>
+          ${panel('Summary', '<div id="bsSum"><div class="empty small">Loading contracts…</div></div>')}</div>
+        ${panel('Basis, carry and implied repo by bond (sorted: cheapest to deliver first)', '<div id="bsTbl"></div>')}
+        ${panel('Reading the basis', `<div class="interp small"><p><b>Gross basis</b> = cash price − futures × conversion factor. <b>Carry</b> = coupon income − repo financing to delivery. <b>Net basis</b> = gross − carry: what the delivery options (which bond, which day, the end-of-day "wildcard") are worth to the short. The <b>cheapest to deliver</b> is the bond with the lowest net basis, equivalently the highest <b>implied repo</b> — the financing rate earned by buying the bond, selling futures and delivering.</p>
+          <p><b>Rich or cheap.</b> If the CTD's implied repo is above market repo, futures are rich: cash-and-carry (long bond, short futures) earns more than financing. Below repo, futures are cheap: reverse basis (short bond, long futures). Hedge funds' leveraged basis trades run this at scale; their forced unwind amplified the March 2020 Treasury sell-off.</p>
+          <p><b>Which bond is cheapest.</b> Conversion factors price every bond at 6%. With yields below 6%, low-duration bonds tend to be cheapest; above 6%, high-duration bonds. A switch in the CTD changes the futures' duration, so hedges must be re-sized.</p></div>`)}`;
+      let curve = null; try { curve = await HUB.futuresCurve(root); } catch (e) { $('#bsSum').innerHTML = `<div class="empty small err">${esc(e.message)}</div>`; }
+      if (this.tab !== 'basis' || !$('#bsCon')) return;
+      const today = new Date(), cons = curve ? curve.contracts.filter(c => Date.UTC(Math.floor(c.mi / 12), c.mi % 12, 1) > today.getTime() - 20 * DAY) : [];
+      const first = Math.max(0, cons.findIndex(c => Date.UTC(Math.floor(c.mi / 12), c.mi % 12, 1) > today.getTime()));   // the next contract not yet in delivery
+      $('#bsCon').innerHTML = cons.length ? cons.map((c, i) => `<option value="${i}" ${i === first ? 'selected' : ''}>${esc(c.label)} · ${U.fmt(c.price, 4)}</option>`).join('') : '<option value="">No live contracts — enter a price</option>';
+      const run = () => this.basisCalc(root, cons);
+      $('#bsRoot').addEventListener('click', e => { const b = e.target.closest('[data-r]'); if (b) { U.store.set('bmktFutRoot', b.dataset.r); this.basis(body); } });
+      ['bsCon', 'bsRepo', 'bsF'].forEach(id => $('#' + id).addEventListener('change', run));
+      $('#bsGo').addEventListener('click', () => { U.store.set('bmktBasket:' + root, $('#bsPaste').value.trim()); run(); });
+      run();
+    },
+    basisCalc(root, cons) {
+      const sum = $('#bsSum'), tbl = $('#bsTbl'); if (!sum) return;
+      const c = cons[+$('#bsCon').value], Fin = +$('#bsF').value, F = Fin > 0 ? Fin : c ? c.price : NaN, repo = +$('#bsRepo').value / 100;
+      U.store.set('bmktRepo', +$('#bsRepo').value);
+      if (!isFinite(F)) { sum.innerHTML = '<div class="empty small">Enter a futures price.</div>'; tbl.innerHTML = ''; return; }
+      const conMi = c ? c.mi : (() => { const t = new Date(); let m = t.getUTCFullYear() * 12 + t.getUTCMonth() + 1; while ((m % 12) % 3 !== 2) m++; return m; })();
+      const delivFirst = new Date(Date.UTC(Math.floor(conMi / 12), conMi % 12, 1)), settle = new Date(); settle.setUTCHours(0, 0, 0, 0); settle.setUTCDate(settle.getUTCDate() + 1);
+      const text = ($('#bsPaste').value || '').trim();
+      let bonds = [], bad = [];
+      if (text) text.split(/\n+/).forEach(line => { const m = line.trim().split(/[\s,;]+/); const cpn = parseFloat(m[0]), mat = new Date((m[1] || '') + 'T00:00:00Z'), px = parseFloat(m[2]);
+        if (isFinite(cpn) && !isNaN(mat) && isFinite(px) && mat > settle) bonds.push({ cpn: cpn / 100, mat, price: px }); else if (line.trim()) bad.push(line.trim()); });
+      else if (this.cv) { const par = this.cv.now; bonds = R.modelBasket(root, delivFirst, settle, t => B.interp(par, t)); }
+      if (!bonds.length) { sum.innerHTML = `<div class="empty small">${text ? 'No valid bond lines.' : 'The model basket needs the Treasury curve.'}</div>`; tbl.innerHTML = ''; return; }
+      const r = R.basisTable({ root, bonds, F, repo, settle, delivFirst }), ctd = r.ctd, sp = R.FUT_SPEC[root], face = sp.face;
+      const rich = ctd.irr - repo;
+      sum.innerHTML = `<div class="kvgrid c2">${kv('Futures price', `${U.fmt(F, 4)} <small>${n32(F)}</small>`)}${kv('Assumed delivery', ymd(r.delivery) + ` <small>${r.days}d</small>`)}
+          ${kv('Cheapest to deliver', `${(ctd.cpn * 100).toFixed(3)}% ${ymd(ctd.mat)}`, 'key')}${kv('CTD conversion factor', ctd.cf.toFixed(4))}
+          ${kv('CTD implied repo', P(ctd.irr, 2), 'key')}${kv('vs repo', `${bp(rich * 1e4)} · ${rich > 0.001 ? 'futures rich' : rich < -0.001 ? 'futures cheap' : 'fair'}`, rich > 0 ? 'down' : 'up')}
+          ${kv('CTD net basis', `${r.ctd.net32.toFixed(1)}/32`)}${kv('Fair futures (CTD, no option value)', `${U.fmt((ctd.price - ctd.carry) / ctd.cf, 4)} <small>${n32((ctd.price - ctd.carry) / ctd.cf)}</small>`)}${kv('Futures implied yield', P(r.futYield, 3))}
+          ${kv('Futures DV01 per contract', '$' + U.fmt(r.futDv01 * face / 100, 2))}${kv('Contracts to hedge $1m 10y DV01*', U.fmt(1e6 * 8.1e-4 / (r.futDv01 * face / 100), 1))}</div>
+        <p class="hint">*$1m face of a 10-year par bond (DV01 ≈ $810). Futures DV01 ≈ CTD DV01 ÷ conversion factor.${text ? '' : ' <b>Model basket:</b> par-coupon bonds, not the real deliverables, so implied repo and rich/cheap against the live futures are only indicative; the real CTD usually has an older, lower coupon. Paste the actual basket for trading-grade numbers.'}${bad.length ? ` Skipped ${bad.length} unreadable line(s).` : ''}</p>`;
+      tbl.innerHTML = `<div class="tblwrap"><table class="tbl"><thead><tr><th>Bond</th><th class="r">Conv. factor</th><th class="r">Clean price</th><th class="r">Yield</th><th class="r">Gross basis /32</th><th class="r">Carry /32</th><th class="r">Net basis /32</th><th class="r">Implied repo</th><th class="r">Mod. dur</th><th class="r">DV01 /100</th></tr></thead><tbody>${r.rows.map((x, i) => `<tr class="${i === 0 ? 'self' : ''}"><td>${(x.cpn * 100).toFixed(3)}% ${ymd(x.mat)}${i === 0 ? ' <span class="badge">CTD</span>' : ''}${x.model ? ' <small class="muted">model</small>' : ''}</td><td class="r">${x.cf.toFixed(4)}</td><td class="r">${U.fmt(x.price, 3)} <small class="muted">${n32(x.price)}</small></td><td class="r">${P(x.y, 3)}</td><td class="r">${x.gross32.toFixed(1)}</td><td class="r ${U.cls(x.carry)}">${(x.carry * 32).toFixed(1)}</td><td class="r"><b>${x.net32.toFixed(1)}</b></td><td class="r ${U.cls(x.irr - repo)}">${P(x.irr, 2)}</td><td class="r muted">${U.fmt(x.D, 2)}</td><td class="r">${U.fmt(x.dv01, 4)}</td></tr>`).join('')}</tbody></table></div>`;
+    },
+
+    // ------------------------------------------------------------------ MODELS & PROBABILITIES
+    models(body) {
+      const st = this.stOf(), ser = k => this.d && this.d.series[k] ? this.d.series[k].data : [];
+      const M = this.modSt = this.modSt || U.store.get('bmktMod', { vol: 'move', drift: 'rw', lvl: 5 });
+      const y10 = st.DGS10 ? st.DGS10.last : this.cv ? B.interp(this.cv.now, 10) * 100 : null;
+      if (y10 == null) { body.innerHTML = '<div class="empty">Models need the Treasury yields.</div>'; return; }
+      const mv = HUB.quote('^MOVE'), rv10 = R.realizedVolBp(ser('DGS10')), volBp = M.vol === 'move' && mv && mv.last > 0 ? mv.last : rv10;
+      let fwdDrift = 0; if (this.cv) { const c = this.cv.now, y1 = B.interp(c, 1), y11 = B.interp(c, 11); fwdDrift = ((11 * y11 - y1) / 10 - B.interp(c, 10)) * 1e4; }
+      const cone = isFinite(volBp) ? R.yieldCone(y10, volBp, M.drift === 'fwd' ? fwdDrift : 0) : [];
+      // recession probit on the last 30 days' average 10y − 3m
+      const sp = B.clean(ser('T10Y3M')), lastT = sp.length ? sp[sp.length - 1][0] : 0, recent = sp.filter(p => p[0] > lastT - 30 * DAY).map(p => p[1]);
+      const spAvg = recent.length ? U.mean(recent) : null, pRec = spAvg != null ? R.recessionProb(spAvg) : null;
+      const recHist = R.grid(ser('T10Y3M'), 30, 10).map(([t, v]) => [t, R.recessionProb(v) * 100]);
+      // Vasicek on the 3-month bill
+      const vf = R.vasicekFit(ser('DGS3MO'), 7, 10), r0 = st.DGS3MO ? st.DGS3MO.last / 100 : null;
+      const vpath = vf && r0 != null ? R.vasicekPath(vf, r0, [0.25, 0.5, 1, 2, 3, 5]) : [];
+      // Diebold–Li
+      const dl = R.dieboldLi({ 0.25: ser('DGS3MO'), 2: ser('DGS2'), 10: ser('DGS10'), 30: ser('DGS30') }, 12);
+      // 12-month return odds per tenor
+      const vols = [[0.25, R.realizedVolBp(ser('DGS3MO'))], [2, R.realizedVolBp(ser('DGS2'))], [10, rv10], [30, R.realizedVolBp(ser('DGS30'))]].filter(v => isFinite(v[1]));
+      const volAt = t => vols.length ? B.interp(vols, t) : 90, fund = (st.SOFR || st.DGS3MO || {}).last;
+      const odds = this.cv && fund != null ? R.returnOdds(B.carryRoll(this.cv.now.filter(p => p[0] >= 1), fund / 100, 1), volAt) : [];
+      body.innerHTML = `<div class="kvgrid c5 strip">${kv('Recession odds (12m)', pRec != null ? P(pRec, 0) : '—', pRec > 0.3 ? 'down' : 'key')}${kv('10y yield vol', isFinite(volBp) ? volBp.toFixed(0) + 'bp/yr' : '—')}${kv('Realized 10y vol (1y)', isFinite(rv10) ? rv10.toFixed(0) + 'bp' : '—')}${kv('Forward drift 10y (1y)', bp(fwdDrift))}${kv('Vasicek long-run 3m rate', vf ? P(vf.b, 2) : '—')}</div>
+        <div class="grid g2">${panel('10-year yield: probability cone', `<div class="row mb"><span class="small muted">Volatility</span><div class="seg" id="mdVol"><button data-v="move" class="${M.vol === 'move' ? 'on' : ''}" ${mv && mv.last > 0 ? '' : 'disabled'}>MOVE (implied)</button><button data-v="real" class="${M.vol !== 'move' ? 'on' : ''}">Realized</button></div>
+              <span class="small muted">Drift</span><div class="seg" id="mdDrift"><button data-d="rw" class="${M.drift === 'rw' ? 'on' : ''}">Random walk</button><button data-d="fwd" class="${M.drift === 'fwd' ? 'on' : ''}">Forwards</button></div></div>
+            <div class="tblwrap"><table class="tbl"><thead><tr><th class="r">Horizon</th><th class="r">5%</th><th class="r">25%</th><th class="r">Median</th><th class="r">75%</th><th class="r">95%</th><th class="r">P(&gt; <input class="num xs" id="mdLvl" type="number" step="0.25" value="${M.lvl}">%)</th></tr></thead><tbody>${cone.map(c => `<tr><td class="r">${c.m}m</td>${c.q.map((q, i) => `<td class="r ${i === 2 ? 'key' : ''}">${q.toFixed(2)}%</td>`).join('')}<td class="r"><b>${P(c.pAbove(M.lvl), 0)}</b></td></tr>`).join('')}</tbody></table></div>
+            <div class="cv sm"><canvas id="mdCone"></canvas></div>
+            <p class="hint">Normal (Bachelier) model: yield changes ~ N(drift, σ√t). MOVE is roughly the annualized normal volatility (bp) priced in 1-month Treasury options. A random walk is a tough benchmark: most models fail to beat it out of sample (Duffee 2002). "Forwards" drifts the 10y to its 1-year-forward rate, i.e. the market-implied path including term premium.</p>`)}
+          ${panel('Diebold–Li curve forecast (12 months)', dl ? `<div class="cv"><canvas id="mdDl"></canvas></div><div class="tblwrap"><table class="tbl"><thead><tr><th class="r">Tenor</th><th class="r">Now</th><th class="r">Forecast</th><th class="r">Change</th></tr></thead><tbody>${[0.25, 2, 5, 10, 30].map(t => `<tr><td class="r">${t < 1 ? '3m' : t + 'y'}</td><td class="r">${dl.now(t).toFixed(2)}%</td><td class="r key">${dl.fc(t).toFixed(2)}%</td><td class="r ${U.cls(-(dl.fc(t) - dl.now(t)))}">${bp((dl.fc(t) - dl.now(t)) * 100)}</td></tr>`).join('')}</tbody></table></div>
+            <p class="hint">Dynamic Nelson–Siegel: level, slope and curvature fitted each month (λ = 0.0609 per month, ${dl.months} months), each factor forecast with an AR(1) and the curve rebuilt (Diebold &amp; Li 2006). Persistence: level φ=${dl.ar[0].phi.toFixed(3)}, slope φ=${dl.ar[1].phi.toFixed(3)}. It mean-reverts factors toward their sample averages, so it inherits the sample period's history.</p>` : '<div class="empty small">Needs several years of 3m, 2y, 10y and 30y yields.</div>')}</div>
+        <div class="grid g2">${panel('Recession probability: NY Fed yield-curve model', `<div class="cv"><canvas id="mdRec"></canvas></div><p class="note small">${pRec != null ? `With a 30-day average 10y − 3m spread of ${bp(spAvg * 100)}, the probit model gives a <b>${P(pRec, 0)}</b> probability of a US recession within 12 months. ` : ''}P = Φ(−0.5333 − 0.6330 × spread) (Estrella &amp; Trubin 2006). Readings above ~30% preceded every recession since 1960 but also gave false alarms (notably 2022–24, when the curve stayed inverted with no recession).</p>`)}
+          ${panel('Vasicek short-rate model (3-month bill)', vf ? `<div class="kvgrid c3">${kv('Mean reversion a', vf.a.toFixed(3) + '/yr')}${kv('Half-life', vf.halfLife.toFixed(1) + ' yrs')}${kv('Long-run mean b', P(vf.b, 2))}${kv('Volatility σ', (vf.sigma * 1e4).toFixed(0) + 'bp/√yr')}${kv('Today r₀', P(r0, 2))}${kv('Sample', vf.n + ' weeks')}</div>
+            <div class="tblwrap mt"><table class="tbl"><thead><tr><th class="r">Horizon</th><th class="r">Expected 3m rate</th><th class="r">90% range</th><th class="r">P(below today)</th></tr></thead><tbody>${vpath.map(p => `<tr><td class="r">${p.t < 1 ? p.t * 12 + 'm' : p.t + 'y'}</td><td class="r">${P(p.mean, 2)}</td><td class="r">${P(Math.max(p.lo, -0.01), 2)} – ${P(p.hi, 2)}</td><td class="r">${P(R.normCdf((r0 - p.mean) / p.sd), 0)}</td></tr>`).join('')}</tbody></table></div>
+            <div class="cv sm"><canvas id="mdVas"></canvas></div><p class="hint">dr = a(b − r)dt + σdW (Vasicek 1977), fitted by regression on weekly data. The chart compares the curve Vasicek implies with no risk premium against today's par curve: the gap is roughly the term premium plus model error. A single-factor model can't produce humps or independent long-end moves.</p>` : '<div class="empty small">Needs about 2 years of 3-month bill yields.</div>')}</div>
+        <div class="grid g2">${panel('12-month return odds by Treasury tenor', odds.length ? `<div class="tblwrap"><table class="tbl"><thead><tr><th class="r">Tenor</th><th class="r">Expected (carry + roll)</th><th class="r">Std. dev.</th><th class="r">5% worst</th><th class="r">95% best</th><th class="r">P(loss)</th></tr></thead><tbody>${odds.map(o => `<tr><td class="r">${o.t}y</td><td class="r ${U.cls(o.total)}">${U.fmtPct(o.total, 2)}</td><td class="r muted">${U.fmtPct(o.sd, 2, false)}</td><td class="r down">${U.fmtPct(o.p5, 1)}</td><td class="r up">${U.fmtPct(o.p95, 1)}</td><td class="r"><b>${P(o.pLoss, 0)}</b></td></tr>`).join('')}</tbody></table></div>
+            <p class="hint">Excess over ${fund != null ? fund.toFixed(2) + '%' : ''} funding if the curve shape is unchanged, with duration × realized yield vol as the risk. Long-run evidence: the starting yield explains most of a bond fund's next-5-year return, because carry dominates over long horizons.</p>` : '<div class="empty small">Needs the curve and a funding rate.</div>')}
+          ${panel('Credit: what spreads imply about defaults', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Rating</th><th class="r">OAS</th><th class="r">Implied default/yr (R=40%)</th><th class="r">Historical default/yr ≈</th><th class="r">Spread ÷ expected loss</th><th class="r">Excess return if history repeats</th></tr></thead><tbody>${HIST_PD.filter(([k]) => st[k]).map(([k, n, h]) => { const s = st[k].last / 100, ip = R.impliedPD(s), el = h * 0.6; return `<tr><td>${n}</td><td class="r">${(s * 1e4).toFixed(0)}bp</td><td class="r">${P(ip, 2)}</td><td class="r muted">${P(h, 2)}</td><td class="r">${el > 0 ? (s / el).toFixed(1) + '×' : '∞'}</td><td class="r ${U.cls(s - el)}">${U.fmtPct(s - el, 2)}</td></tr>`; }).join('')}</tbody></table></div>
+            <p class="hint">Implied default ≈ spread ÷ (1 − recovery). Historical rates are approximate long-run averages from S&amp;P's annual global corporate default studies (1981 onward); they vary hugely by cycle, and index constituents differ from rating cohorts. A multiple far above 1 means most of the spread is a risk/liquidity premium, not expected losses (the credit spread puzzle).</p>`)}</div>`;
+      const save = () => U.store.set('bmktMod', M);
+      $('#mdVol').addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (b && !b.disabled) { M.vol = b.dataset.v; save(); this.models(body); } });
+      $('#mdDrift').addEventListener('click', e => { const b = e.target.closest('[data-d]'); if (b) { M.drift = b.dataset.d; save(); this.models(body); } });
+      $('#mdLvl').addEventListener('change', e => { M.lvl = +e.target.value; save(); this.models(body); });
+      const col = CK.colors();
+      if (cone.length) { const ms = [0, ...cone.map(c => c.m)], q = i => [[0, y10], ...cone.map(c => [c.m, c.q[i]])];
+        CK.xy($('#mdCone'), { series: [{ name: '95%', data: q(4), color: col.down, dash: [3, 3] }, { name: '75%', data: q(3), color: col.muted }, { name: 'Median', data: q(2), color: col.accent, width: 2 }, { name: '25%', data: q(1), color: col.muted }, { name: '5%', data: q(0), color: col.up, dash: [3, 3] }], hlines: [{ y: M.lvl, label: M.lvl + '%', color: col.key }], xTicks: ms, xFmt: v => v + 'm', yFmt: v => v.toFixed(2) + '%' }); }
+      if (dl) { const ts = U.linspace(0.25, 30, 60); CK.xy($('#mdDl'), { series: [{ name: 'Now (fit)', data: ts.map(t => [t, dl.now(t)]), color: col.accent, width: 2 }, { name: '12m forecast', data: ts.map(t => [t, dl.fc(t)]), color: col.key, dash: [5, 3] }, this.cv ? { name: 'Par curve', type: 'scatter', data: this.cv.now.map(p => [p[0], p[1] * 100]), color: col.muted } : null].filter(Boolean), xFmt: v => v + 'y', yFmt: v => v.toFixed(2) + '%' }); }
+      CK.xy($('#mdRec'), { series: [{ name: 'P(recession in 12m) %', data: recHist, color: col.down, fill: true }], hlines: [{ y: 30, label: '30% warning', color: col.dim }], xFmt: ym, yFmt: v => v.toFixed(0) + '%' });
+      if (vf && this.cv && r0 != null) { const taus = [0.25, 0.5, 1, 2, 3, 5, 7, 10, 20, 30]; CK.xy($('#mdVas'), { series: [{ name: 'Vasicek, no risk premium', data: R.vasicekCurve(vf, r0, taus).map(([t, y]) => [t, y * 100]), color: col.key, dash: [4, 3] }, { name: 'Actual par curve', data: this.cv.now.map(p => [p[0], p[1] * 100]), color: col.accent, points: true }], xFmt: v => v + 'y', yFmt: v => v.toFixed(2) + '%' }); }
+    },
+
+    // ------------------------------------------------------------------ ALERTS
+    alerts(body) {
+      const list = U.store.get('bondAlerts', []), log = U.store.get('bondAlertLog', []), vals = alertValues(this.stOf());
+      body.innerHTML = `<div class="grid g2">${panel('New bond alert', `<div class="fields" id="baF"><div class="field"><label>Measure</label><select id="baKey">${ALERT_KEYS.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')}</select></div>
+            <div class="field"><label>Test</label><select id="baKind"><option value="level">Level</option><option value="pct">Percentile in its history (0–100)</option></select></div>
+            <div class="field"><label>Condition</label><select id="baOp"><option value=">">above</option><option value="<">below</option></select></div>
+            <div class="field"><label>Value</label><input class="num" id="baVal" type="number" step="0.05" value="0"></div></div>
+            <div class="row mt"><button class="btn" id="baAdd">Add alert</button><span class="small muted" id="baNow"></span></div>
+            <h4 class="mt">Presets</h4><div class="row wrap">${PRESETS.map((p, i) => `<button class="chipbtn" data-p="${i}">${esc(p[0])}</button>`).join(' ')}</div>
+            <p class="hint">Alerts are checked when this screen loads and every 30 minutes while Agula is open (FRED data updates daily). They fire once when the condition becomes true and re-arm after it turns false. Sound and browser notifications follow SET.</p>`)}
+          ${panel('Active alerts', list.length ? `<div class="tblwrap"><table class="tbl"><thead><tr><th>Alert</th><th class="r">Now</th><th>State</th><th></th></tr></thead><tbody>${list.map((a, i) => { const v = vals[a.key], x = v ? (a.kind === 'pct' ? v.pct : v.last) : null; return `<tr><td>${esc(describe(a))}</td><td class="r">${x == null || !isFinite(x) ? '—' : a.kind === 'pct' ? Math.round(x) + 'th' : U.fmt(x, 2)}</td><td>${a.state ? '<span class="down">TRIGGERED</span>' : '<span class="muted">waiting</span>'}</td><td><button class="chipbtn" data-rm="${i}">Remove</button></td></tr>`; }).join('')}</tbody></table></div>` : '<div class="empty small">No bond alerts yet.</div>')}</div>
+        ${panel('Alert log', log.length ? `<div class="tblwrap short"><table class="tbl"><tbody>${log.map(l => `<tr><td class="muted small">${new Date(l.t).toLocaleString()}</td><td>${esc(l.text)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty small">Nothing has fired yet.</div>')}`;
+      const showNow = () => { const v = vals[$('#baKey').value]; $('#baNow').textContent = v ? `now: ${U.fmt(v.last, 2)}${isFinite(v.pct) ? ` · ${Math.round(v.pct)}th percentile` : ''}` : 'no current value'; };
+      $('#baKey').addEventListener('change', showNow); showNow();
+      const add = (key, kind, op, value) => { const l = U.store.get('bondAlerts', []); l.push({ id: Date.now(), key, kind, op, value: +value }); U.store.set('bondAlerts', l); checkBondAlerts(this.d).then(() => this.alerts(body)); APP.toast('Bond alert added.', 'ok'); };
+      $('#baAdd').addEventListener('click', () => { const v = $('#baVal').value; if (v === '' || !isFinite(+v)) return APP.toast('Enter a value.', 'err'); add($('#baKey').value, $('#baKind').value, $('#baOp').value, v); });
+      body.querySelectorAll('[data-p]').forEach(el => el.addEventListener('click', () => { const p = PRESETS[+el.dataset.p]; add(p[1], p[2], p[3], p[4]); }));
+      body.querySelectorAll('[data-rm]').forEach(el => el.addEventListener('click', () => { const l = U.store.get('bondAlerts', []); l.splice(+el.dataset.rm, 1); U.store.set('bondAlerts', l); this.alerts(body); }));
+    },
+  });
+
+  // shortcuts that open BMKT on a tab: WIRP / FEDWATCH (meeting odds), CTD (futures basis)
+  const shortcut = (code, tab, title) => APP.register(code, { title, global: true,
+    render(root) { U.store.set('bmktTab', tab); const s = APP.SCREENS.BMKT; return s.render.call(s, root); },
+    destroy() { APP.SCREENS.BMKT.destroy(); }, onTick(x) { APP.SCREENS.BMKT.onTick(x); } });
+  shortcut('WIRP', 'fed', 'Fed meeting odds from fed funds futures');
+  shortcut('CTD', 'basis', 'Treasury futures: cheapest-to-deliver, basis, implied repo');
+  shortcut('BMOD', 'mod', 'Rates models & probabilities');
 })();
 
 /* ============================================================================
@@ -16835,8 +17318,8 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
   const HEDGE_MAP = { '^GSPC': ['ES=F', 'ES'], '^NDX': ['NQ=F', 'NQ'], '^DJI': ['YM=F', 'YM'], '^RUT': ['RTY=F', 'RTY'], SPY: ['ES=F', 'ES'], QQQ: ['NQ=F', 'NQ'], IWM: ['RTY=F', 'RTY'], 'GC=F': ['GC=F', 'GC'], GLD: ['GC=F', 'GC'], 'CL=F': ['CL=F', 'CL'], USO: ['CL=F', 'CL'], 'BTC-USD': ['BTC=F', 'BTC'], 'ETH-USD': ['ETH=F', 'ETH'] };
   const STORAGE = { CL: 0.03, BZ: 0.03, NG: 0.06, RB: 0.04, HO: 0.04, GC: 0.005, SI: 0.01, HG: 0.02, PL: 0.01, ZC: 0.08, ZW: 0.08, ZS: 0.08 };
   // financial futures: the slope is financing minus a dividend / coupon / foreign rate, not storage and scarcity
-  const FINANCIAL = new Set(['ES', 'NQ', 'ZN', '6E', 'BTC', 'ETH']);
-  const COT_ROOTS = ['CL', 'BZ', 'NG', 'RB', 'HO', 'GC', 'SI', 'HG', 'PL', 'ZC', 'ZW', 'ZS', 'ES', 'NQ', 'ZN', '6E', 'BTC', 'ETH'];
+  const FINANCIAL = new Set(['ES', 'NQ', 'ZN', 'ZT', 'ZF', 'ZB', 'UB', 'ZQ', '6E', 'BTC', 'ETH']);
+  const COT_ROOTS = ['CL', 'BZ', 'NG', 'RB', 'HO', 'GC', 'SI', 'HG', 'PL', 'ZC', 'ZW', 'ZS', 'ES', 'NQ', 'ZT', 'ZF', 'ZN', 'ZB', 'UB', 'ZQ', '6E', 'BTC', 'ETH'];
   let seq = 0;
 
   const rootSelect = (id, roots, cur, only) => `<select id="${id}">${roots.filter(r => !only || only.includes(r.root)).map(r => `<option value="${r.root}" ${r.root === cur ? 'selected' : ''}>${esc(r.root)} · ${esc(r.name)}</option>`).join('')}</select>`;
@@ -16868,6 +17351,9 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
         const r = $('#fcRoot').value; U.store.set('futRoot', r); const out = $('#fcOut'); out.innerHTML = '<div class="muted small">Loading prices for each contract month…</div>';
         let j; try { j = await HUB.futuresCurve(r); } catch (e) { if (my === seq) out.innerHTML = errBox(e); return; }
         if (my !== seq || !$('#fcOut')) return; this.drawCurve(j, +$('#fcStor').value / 100 || 0);
+        if (['ZT', 'ZF', 'ZN', 'ZB', 'UB', 'ZQ'].includes(r)) { const n = document.createElement('div'); n.className = 'row mt'; n.innerHTML = r === 'ZQ'
+          ? '<button class="btn sm" data-bm="fed">Fed meeting odds from these contracts → BMKT</button>' : '<button class="btn sm" data-bm="basis">Cheapest-to-deliver, basis and implied repo → BMKT</button>';
+          n.querySelector('button').addEventListener('click', e => { U.store.set('bmktTab', e.target.dataset.bm); U.store.set('bmktFutRoot', r); APP.open('BMKT'); }); $('#fcOut').prepend(n); }
       };
       $('#fcRoot').addEventListener('change', () => { $('#fcStor').value = ((STORAGE[$('#fcRoot').value] ?? 0) * 100).toFixed(1); go(); }); $('#fcStor').addEventListener('change', go); go();
     },
@@ -17468,7 +17954,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
 'use strict';
 
 const MENUS = [
-  ['Markets', [['MON', 'Market monitor', 'World indices, yields, FX, commodities, crypto, heatmap'], ['WEI', 'World indices', 'By region with 1W / 1M / YTD / 1Y'], ['IMAP', 'Equity heatmap', 'S&P sectors sized by market cap'], ['MOST', 'Movers and volume', 'Most active, gainers, losers, 52-week highs and lows'], ['GLCO', 'Commodities', 'Energy, metals, grains, softs, livestock'], ['CRYP', 'Crypto', 'Crypto monitor'], ['CRX', 'Crypto analytics', 'Cycle, stretch, drawdown, vol cone, correlation', true], ['FX', 'Currencies', 'Cross rates, converter, carry, forwards'], ['CURVE', 'Treasury curve', 'Fitted, zero and forward curves'], ['BMKT', 'Bond market monitor', 'Sovereigns, credit spreads, inflation, orientation, trade lab'], ['YAS', 'Bond analytics', 'Yield, duration, convexity, spreads'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['EVTS', 'Earnings calendar', 'Reports and estimates']]],
+  ['Markets', [['MON', 'Market monitor', 'World indices, yields, FX, commodities, crypto, heatmap'], ['WEI', 'World indices', 'By region with 1W / 1M / YTD / 1Y'], ['IMAP', 'Equity heatmap', 'S&P sectors sized by market cap'], ['MOST', 'Movers and volume', 'Most active, gainers, losers, 52-week highs and lows'], ['GLCO', 'Commodities', 'Energy, metals, grains, softs, livestock'], ['CRYP', 'Crypto', 'Crypto monitor'], ['CRX', 'Crypto analytics', 'Cycle, stretch, drawdown, vol cone, correlation', true], ['FX', 'Currencies', 'Cross rates, converter, carry, forwards'], ['CURVE', 'Treasury curve', 'Fitted, zero and forward curves'], ['BMKT', 'Bond market monitor', 'Sovereigns, credit spreads, inflation, orientation, trade lab'], ['WIRP', 'Fed meeting odds', 'Cut / hold / hike probabilities from fed funds futures'], ['CTD', 'Treasury futures basis', 'Cheapest-to-deliver, net basis, implied repo'], ['BMOD', 'Rates models', 'Yield cone, curve forecast, recession odds, Vasicek'], ['YAS', 'Bond analytics', 'Yield, duration, convexity, spreads'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['EVTS', 'Earnings calendar', 'Reports and estimates']]],
   ['Equity', [['DES', 'Security overview', 'Quote, statistics, profile, news', true], ['FA', 'Financial statements', 'Income, balance sheet, cash flow, annual / quarterly / TTM', true], ['RATIO', 'Ratio analysis', 'Margins, returns, leverage, DuPont, Altman Z, Piotroski', true], ['DCF', 'DCF valuation', 'Cost of capital, drivers, scenarios, Excel model', true], ['OPT', 'Options chain', 'Chains, Greeks, smile and surface', true], ['DRV', 'Option strategy lab', 'Optimal strategies under your view, payoff graphs, P&L grid', true], ['FUT', 'Futures & perpetuals', 'Curve vs 1W/1M, calendar spreads, carry + trend scan, seasonality, CFTC positioning, hedge, crypto funding'], ['HDS', 'Holders and insiders', 'Institutions, funds, insider transactions', true], ['DVD', 'Dividends and splits', 'History, growth, yield, payout', true], ['SCRN', 'Screener', 'Filter 65 US large caps'], ['CORR', 'Correlation', 'Matrix, clustering, rolling'], ['NEWS', 'News', 'By theme next to the prices it moves']]],
   ['Technical analysis', [['CHART', 'Technical analysis', 'Chart, 23-indicator summary, pivots, support/resistance, Fibonacci, patterns, timeframes', true], ['DAY', 'Day trading playbook', 'VWAP bands, opening-range backtest, gaps, relative volume', true], ['LAB', 'Strategy lab', 'Backtest rules out of sample, walk-forward, bootstrap', true], ['MOST', 'Scanner', 'Movers, unusual volume, 52-week highs and lows'], ['IMAP', 'Sector heatmap', 'Relative strength by sector, 1D to 1Y'], ['CORR', 'Correlation', 'Matrix, clustering, rolling correlation'], ['RISK', 'Risk and beta', 'Volatility cone, drawdowns, VaR', true], ['ALRT', 'Alerts', 'Price and move alerts on your levels']]],
   ['Macro & geopolitics', [['GEO', 'Geopolitical risk map', 'Countries, sea lanes and themes from the news'], ['GSIM', 'Scenario simulator', 'Causal model with 3D network, ranges, sensitivity, portfolio stress'], ['HIST', 'History of shocks', '45 events and the measured market reaction'], ['CTRY', 'Country profile', 'World Bank macro data and shock exposure'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['CURVE', 'Treasury curve', 'Rates backdrop'], ['NEWS', 'News', 'Wire by theme']]],

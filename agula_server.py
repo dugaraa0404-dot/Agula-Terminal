@@ -1063,12 +1063,20 @@ BOND_SERIES = {
     "T10Y3M": "10y − 3m spread", "T10Y2Y": "10y − 2y spread",
     "DFII5": "5-year TIPS real yield", "DFII10": "10-year TIPS real yield",
     "T5YIE": "5-year breakeven inflation", "T10YIE": "10-year breakeven inflation", "T5YIFR": "5y5y forward inflation",
-    "THREEFYTP10": "10-year term premium (Kim–Wright)", "DFEDTARU": "Fed funds target (upper)", "SOFR": "SOFR",
+    "THREEFYTP10": "10-year term premium (Kim–Wright)", "DFEDTARU": "Fed funds target (upper)", "DFEDTARL": "Fed funds target (lower)", "EFFR": "Effective fed funds rate", "SOFR": "SOFR",
     "BAMLC0A0CM": "US investment grade (all)", "BAMLC0A1CAAA": "AAA", "BAMLC0A2CAA": "AA", "BAMLC0A3CA": "A", "BAMLC0A4CBBB": "BBB",
     "BAMLH0A0HYM2": "US high yield (all)", "BAMLH0A1HYBB": "BB", "BAMLH0A2HYB": "B", "BAMLH0A3HYC": "CCC & lower",
     "BAMLEMCBPIOAS": "Emerging-market corporates", "BAMLHE00EHYIOAS": "Euro high yield",
     "BAMLC0A0CMEY": "US IG effective yield", "BAMLH0A0HYM2EY": "US HY effective yield",
 }
+
+
+# FOMC decision days (second day of each meeting). Past ones stay in the list: the odds calculation needs to know
+# which months contain a meeting. 2027: revised tentative schedule of Nov 12, 2026 (October 26-27 has no policy
+# decision; the December meeting moved to November 16-17). Edit here when the Fed confirms or changes dates.
+FOMC_DECISIONS = ["2026-01-28", "2026-03-18", "2026-04-29", "2026-06-17", "2026-07-29", "2026-09-16", "2026-10-28", "2026-12-09",
+                  "2027-01-27", "2027-03-17", "2027-04-28", "2027-06-09", "2027-07-28", "2027-09-15", "2027-11-17", "2028-01-26"]
+FOMC_SOURCE = "federalreserve.gov FOMC calendar (2027 revised Nov 12, 2026; tentative until confirmed)"
 
 
 def _thin(series: list[list], daily_keep: int = 300) -> list[list]:
@@ -1970,6 +1978,14 @@ def api_curve():
 @app.get("/api/bonds")
 def api_bonds():
     return guard(get_bond_market)
+
+
+@app.get("/api/bonds/fed")
+def api_bonds_fed():
+    """30-day fed funds futures and the FOMC decision calendar, for meeting-by-meeting odds."""
+    zq = guard(lambda: get_futures_curve("ZQ")) or {}
+    return {"contracts": zq.get("contracts", []), "decisions": FOMC_DECISIONS, "calendarSource": FOMC_SOURCE,
+            "source": "CME 30-day fed funds futures via Yahoo Finance (delayed)"}
 
 
 @app.get("/api/macro")
@@ -4799,7 +4815,10 @@ FUT_ROOTS = {
     "PL": ("Platinum", "NYM", [1, 4, 7, 10], "USD/oz", 5), "ZC": ("Corn", "CBT", [3, 5, 7, 9, 12], "USc/bu", 8),
     "ZW": ("Wheat", "CBT", [3, 5, 7, 9, 12], "USc/bu", 8), "ZS": ("Soybeans", "CBT", [1, 3, 5, 7, 8, 9, 11], "USc/bu", 8),
     "ES": ("E-mini S&P 500", "CME", [3, 6, 9, 12], "index pts", 5), "NQ": ("E-mini Nasdaq-100", "CME", [3, 6, 9, 12], "index pts", 5),
-    "ZN": ("10-year T-note", "CBT", [3, 6, 9, 12], "points", 4), "6E": ("Euro FX", "CME", [3, 6, 9, 12], "USD per EUR", 4),
+    "ZN": ("10-year T-note", "CBT", [3, 6, 9, 12], "points", 4), "ZT": ("2-year T-note", "CBT", [3, 6, 9, 12], "points", 3),
+    "ZF": ("5-year T-note", "CBT", [3, 6, 9, 12], "points", 3), "ZB": ("30-year T-bond", "CBT", [3, 6, 9, 12], "points", 3),
+    "UB": ("Ultra T-bond", "CBT", [3, 6, 9, 12], "points", 3), "ZQ": ("30-day fed funds", "CBT", list(range(1, 13)), "100 − avg rate", 14),
+    "6E": ("Euro FX", "CME", [3, 6, 9, 12], "USD per EUR", 4),
     "BTC": ("CME Bitcoin", "CME", list(range(1, 13)), "USD", 6), "ETH": ("CME Ether", "CME", list(range(1, 13)), "USD", 6),
 }
 FUT_ROOT_RE = re.compile(r"^[A-Z0-9]{1,4}$")
@@ -4919,7 +4938,7 @@ def api_futures_scan():
 
 # ---- COT: CFTC Commitments of Traders, legacy futures-only report (weekly, positions as of Tuesday, published Friday)
 CFTC_CODES = {"CL": "067651", "BZ": "06765T", "NG": "023651", "RB": "111659", "HO": "022651", "GC": "088691", "SI": "084691", "HG": "085692", "PL": "076651",
-              "ZC": "002602", "ZW": "001602", "ZS": "005602", "ES": "13874A", "NQ": "209742", "ZN": "043602", "6E": "099741", "BTC": "133741", "ETH": "146021"}
+              "ZC": "002602", "ZW": "001602", "ZS": "005602", "ES": "13874A", "NQ": "209742", "ZN": "043602", "ZT": "042601", "ZF": "044601", "ZB": "020601", "UB": "020604", "ZQ": "045601", "6E": "099741", "BTC": "133741", "ETH": "146021"}
 CFTC_URL = "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
 
 

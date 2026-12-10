@@ -264,3 +264,12 @@ def test_thin_keeps_tail():
     s = [[str(i), i] for i in range(1000)]
     t = S._thin(s, 300)
     assert t[-300:] == s[-300:] and len(t) == 140 + 300
+
+
+def test_bonds_fed_endpoint(client, monkeypatch):
+    monkeypatch.setattr(S, "get_futures_curve", lambda root: {"contracts": [{"sym": "ZQF27.CBT", "mi": 2027 * 12, "price": 96.3, "label": "Jan 2027"}]} if root == "ZQ" else {})
+    j = client.get("/api/bonds/fed").json()
+    assert j["contracts"][0]["price"] == 96.3
+    assert "2027-01-27" in j["decisions"] and "2027-10-27" not in j["decisions"]
+    assert all(a < b for a, b in zip(j["decisions"], j["decisions"][1:]))
+    assert {"ZT", "ZF", "ZB", "UB", "ZQ"} <= set(S.FUT_ROOTS)

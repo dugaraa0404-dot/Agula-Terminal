@@ -15,8 +15,8 @@ DEV = pathlib.Path(__file__).resolve().parent
 ROOT = DEV
 SRC = DEV          # flat layout: sources sit next to build.py
 MARK = "PAGE_HTML = None  # @@EMBEDDED_PAGE@@"
-ORDER = ["util.js", "quant.js", "dcf_engine.js", "data.js", "chartkit.js", "viz.js", "causal_engine.js", "history_data.js", "deriv_engine.js", "futures_engine.js", "risk_engine.js", "lab_engine.js", "day_engine.js", "news_engine.js", "bond_engine.js", "app.js", "geo_world.js",
-         "screens_core.js", "screens_dcf.js", "screens_more.js", "screens_news.js", "screens_mkt.js", "screens_bot.js", "desk_engine.js", "desk_agents.js", "screens_desk.js", "screens_lp.js", "screens_geo.js", "screens_bond.js", "screens_bmkt.js", "screens_sim.js", "screens_hist.js", "screens_fin.js", "screens_ctry.js", "screens_drv.js", "screens_fut.js", "screens_risk.js", "screens_lab.js", "screens_day.js", "screens_menu.js"]
+ORDER = ["util.js", "quant.js", "dcf_engine.js", "data.js", "chartkit.js", "viz.js", "causal_engine.js", "history_data.js", "deriv_engine.js", "futures_engine.js", "risk_engine.js", "lab_engine.js", "day_engine.js", "news_engine.js", "bond_engine.js", "rates_engine.js", "app.js", "geo_world.js",
+         "screens_core.js", "screens_dcf.js", "screens_more.js", "screens_news.js", "screens_mkt.js", "screens_bot.js", "desk_engine.js", "desk_agents.js", "screens_desk.js", "screens_lp.js", "screens_geo.js", "screens_bond.js", "screens_bmkt.js", "screens_bmkt2.js", "screens_sim.js", "screens_hist.js", "screens_fin.js", "screens_ctry.js", "screens_drv.js", "screens_fut.js", "screens_risk.js", "screens_lab.js", "screens_day.js", "screens_menu.js"]
 
 BOOT = """
 /* ---------------- boot ---------------- */
