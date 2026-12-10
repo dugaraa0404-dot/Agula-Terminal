@@ -8,14 +8,14 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 os.environ.setdefault("AGULA_DATA_DIR", "/tmp/agula_e2e_data")
 import agula_server as S  # noqa: E402
 
-BASE = {"^GSPC": 5800, "^NDX": 20500, "^VIX": 18, "^TNX": 4.3, "^IRX": 4.5, "^FVX": 4.1, "^TYX": 4.7, "DX-Y.NYB": 104, "GC=F": 2650, "CL=F": 72, "BZ=F": 76, "HG=F": 4.2, "NG=F": 3.1, "BTC-USD": 95000, "EURUSD=X": 1.06, "JPY=X": 152, "ZQ=F": 96.25, "ZT=F": 104.2, "ZF=F": 108.6, "ZN=F": 111.4, "ZB=F": 116.5, "UB=F": 120.3}
+BASE = {"^GSPC": 5800, "^NDX": 20500, "^VIX": 18, "^TNX": 4.3, "^IRX": 4.5, "^FVX": 4.1, "^TYX": 4.7, "DX-Y.NYB": 104, "GC=F": 2650, "CL=F": 72, "BZ=F": 76, "HG=F": 4.2, "NG=F": 3.1, "BTC-USD": 95000, "EURUSD=X": 1.06, "JPY=X": 152}
 START = {"^VIX": "1990-01-02", "GC=F": "2000-08-30", "CL=F": "2000-08-23", "BZ=F": "2007-07-30", "BTC-USD": "2014-09-17", "^NDX": "1985-10-01", "^TNX": "1962-01-02", "DX-Y.NYB": "1971-01-04", "^GSPC": "1950-01-03"}
-VOL = {"ZQ=F": 0.00002, "ZT=F": 0.001, "ZF=F": 0.003, "ZN=F": 0.004, "ZB=F": 0.007, "UB=F": 0.009, "^VIX": 0.06, "^TNX": 0.02, "BTC-USD": 0.035, "CL=F": 0.022, "GC=F": 0.01}
+VOL = {"^VIX": 0.06, "^TNX": 0.02, "BTC-USD": 0.035, "CL=F": 0.022, "GC=F": 0.01}
 
 
 import re as _re
 CONTRACT = _re.compile(r"^([A-Z0-9]{1,4}?)([FGHJKMNQUVXZ])(\d\d)\.[A-Z]{3}$")
-SLOPE = {"ZQ": 0.0007, "ZT": -0.0005, "ZF": -0.0008, "ZB": -0.001, "UB": -0.001, "CL": -0.008, "BZ": -0.007, "NG": 0.02, "GC": 0.004, "SI": 0.005, "HG": 0.002, "ZC": 0.012, "ZW": 0.015, "ZS": -0.004, "ES": 0.003, "NQ": 0.003, "ZN": -0.002, "6E": 0.002, "BTC": 0.008, "ETH": 0.008, "RB": -0.01, "HO": -0.006, "PL": 0.003}
+SLOPE = {"CL": -0.008, "BZ": -0.007, "NG": 0.02, "GC": 0.004, "SI": 0.005, "HG": 0.002, "ZC": 0.012, "ZW": 0.015, "ZS": -0.004, "ES": 0.003, "NQ": 0.003, "ZN": -0.002, "6E": 0.002, "BTC": 0.008, "ETH": 0.008, "RB": -0.01, "HO": -0.006, "PL": 0.003}
 
 
 def contract_series(sym):
@@ -135,31 +135,6 @@ def fake_http(url, *a, **k):
         return R(url.split("/indicator/")[1].split("?")[0])
     return _orig(url, *a, **k)
 S.http_get = fake_http
-
-
-# FRED: synthetic but plausible daily/monthly series (curve tenors, spreads, breakevens, sovereign yields)
-FRED_LEVEL = {"DGS1MO": 4.3, "DGS3MO": 4.2, "DGS6MO": 4.1, "DGS1": 3.9, "DGS2": 3.6, "DGS3": 3.6, "DGS5": 3.75, "DGS7": 3.95, "DGS10": 4.15, "DGS20": 4.6, "DGS30": 4.7,
-              "T10Y3M": -0.05, "T10Y2Y": 0.55, "DFII5": 1.4, "DFII10": 1.85, "T5YIE": 2.35, "T10YIE": 2.3, "T5YIFR": 2.25, "THREEFYTP10": 0.55, "DFEDTARU": 4.0, "DFEDTARL": 3.75, "EFFR": 3.83, "SOFR": 3.95,
-              "BAMLC0A0CM": 0.85, "BAMLC0A1CAAA": 0.4, "BAMLC0A2CAA": 0.55, "BAMLC0A3CA": 0.75, "BAMLC0A4CBBB": 1.05, "BAMLH0A0HYM2": 3.0, "BAMLH0A1HYBB": 1.9, "BAMLH0A2HYB": 3.0,
-              "BAMLH0A3HYC": 8.5, "BAMLEMCBPIOAS": 1.9, "BAMLHE00EHYIOAS": 3.1, "BAMLC0A0CMEY": 4.9, "BAMLH0A0HYM2EY": 6.8}
-SOV_LEVEL = {"US": 4.2, "CA": 3.2, "MX": 9.4, "DE": 2.6, "FR": 3.4, "IT": 3.5, "ES": 3.2, "PT": 3.0, "GR": 3.3, "NL": 2.8, "IE": 2.9, "GB": 4.5, "CH": 0.3, "SE": 2.5, "NO": 3.9,
-             "PL": 5.4, "JP": 1.6, "KR": 2.9, "AU": 4.3, "NZ": 4.5, "ZA": 10.2}
-
-
-def fake_fred(sid, start=None):
-    rng = np.random.default_rng(int(hashlib.md5(sid.encode()).hexdigest()[:8], 16))
-    if sid.startswith("IRLTLT01"):
-        lvl, idx = SOV_LEVEL.get(sid[8:10], 3.0), pd.date_range(end=pd.Timestamp.today().normalize() - pd.offsets.MonthBegin(2), periods=120, freq="MS")
-        vol = 0.12
-    else:
-        lvl, idx, vol = FRED_LEVEL.get(sid, 3.0), pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=2500), 0.03 if sid.startswith("BAML") else 0.04
-    walk = np.cumsum(rng.normal(0, vol * max(abs(lvl), 0.3) ** 0.5 / 3, len(idx))); walk -= walk[-1]
-    vals = lvl + walk
-    if sid.startswith("BAML"):
-        vals = np.maximum(vals, lvl * 0.4)
-    return [[d.strftime("%Y-%m-%d"), round(float(v), 4)] for d, v in zip(idx, vals)]
-S.fred_series = fake_fred
-S.treasury_year = lambda year: (_ for _ in ()).throw(RuntimeError("offline"))
 
 
 import time as _t
