@@ -159,6 +159,7 @@ def fake_fred(sid, start=None):
         vals = np.maximum(vals, lvl * 0.4)
     return [[d.strftime("%Y-%m-%d"), round(float(v), 4)] for d, v in zip(idx, vals)]
 S.fred_series = fake_fred
+S.fred_batch = lambda ids, start=None, timeout=25: (_ for _ in ()).throw(RuntimeError("offline"))
 S.treasury_year = lambda year: (_ for _ in ()).throw(RuntimeError("offline"))
 
 

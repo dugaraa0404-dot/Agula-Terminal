@@ -1,4 +1,5 @@
 """Server endpoint tests with fake data providers (no network)."""
+import time
 import sys, os, pathlib
 import numpy as np
 import pandas as pd
@@ -240,6 +241,10 @@ def test_radar_archive_and_history(client, monkeypatch, tmp_path):
     assert client.get("/api/geo/radar/history", params={"days": 99}).status_code == 422
 
 
+def _bond_reset():
+    S._BOND.update(thread=None, series={}, sov={}, missing=[], errors=[], done=False, started=0.0, finished=0.0)
+
+
 def test_bond_market_endpoint(client, monkeypatch):
     calls = []
 
@@ -249,15 +254,51 @@ def test_bond_market_endpoint(client, monkeypatch):
             raise RuntimeError("down")             # a failing series is reported, not fatal
         return [[f"2024-{m:02d}-01", 3.0 + m / 10] for m in range(1, 13)]
     monkeypatch.setattr(S, "fred_series", fake_fred)
-    S._CACHE.pop("bondmkt", None)
+    monkeypatch.setattr(S, "fred_batch", lambda ids, start=None, timeout=25: (_ for _ in ()).throw(RuntimeError("batch down")))
+    monkeypatch.setattr(S, "_CACHE", {})
+    _bond_reset()
     r = client.get("/api/bonds")
     assert r.status_code == 200
     j = r.json()
+    for _ in range(40):                             # the loader runs in the background; poll like the screen does
+        if not j["loading"]:
+            break
+        time.sleep(0.1)
+        j = client.get("/api/bonds").json()
+    assert j["loading"] is False
     assert "DGS10" in j["series"] and j["series"]["DGS10"]["label"] == "10-year Treasury"
     assert "DE" in j["sovereigns"] and j["sovereigns"]["DE"]["region"] == "Europe"
     assert "BAMLH0A3HYC" in j["missing"] and "IRLTLT01GRM156N" in j["missing"]
     assert "GR" not in j["sovereigns"]
-    S._CACHE.pop("bondmkt", None)
+    assert any("batch" in e for e in j["errors"])
+    _bond_reset()
+
+
+def test_bond_market_all_down_is_502(client, monkeypatch):
+    monkeypatch.setattr(S, "fred_series", lambda sid, start=None: (_ for _ in ()).throw(RuntimeError("down")))
+    monkeypatch.setattr(S, "fred_batch", lambda ids, start=None, timeout=25: (_ for _ in ()).throw(RuntimeError("blocked")))
+    monkeypatch.setattr(S, "_CACHE", {})
+    monkeypatch.setattr(S, "_disk", lambda key: None)
+    _bond_reset()
+    r = client.get("/api/bonds")
+    assert r.status_code == 502 and "diag/sources" in r.json()["detail"]
+    _bond_reset()
+
+
+def test_fred_batch_parses_columns(monkeypatch):
+    class R:
+        text = "observation_date,DGS10,DGS2\n2015-01-02,2.1,0.6\n2024-01-02,4.0,\n2024-01-03,.,4.3\n"
+    monkeypatch.setattr(S, "http_get", lambda *a, **k: R())
+    monkeypatch.setattr(S, "_CACHE", {})
+    got = S.fred_batch(["DGS10", "DGS2"], "2020-01-01")
+    assert got == {"DGS10": [["2024-01-02", 4.0]], "DGS2": [["2024-01-03", 4.3]]}
+    assert S._CACHE["fred:DGS10:2020-01-01"][1] == [["2024-01-02", 4.0]]
+
+
+def test_diag_sources(client, monkeypatch):
+    monkeypatch.setattr(S, "probe_sources", lambda timeout=8: [{"source": "FRED", "ok": False, "status": None, "ms": 5, "host": "fred.stlouisfed.org", "usedFor": "x", "error": "ConnectTimeout"}])
+    j = client.get("/api/diag/sources").json()
+    assert j["probes"][0]["source"] == "FRED" and "fredApiKey" in j and "bondLoader" in j
 
 
 def test_thin_keeps_tail():

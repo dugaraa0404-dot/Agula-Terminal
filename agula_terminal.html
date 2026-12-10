@@ -2037,13 +2037,14 @@ const HUB = (() => {
 
   function rf() { if (U.isNum(settings.rfOverride)) return settings.rfOverride; return rfVal ?? 0.042; }
   function saveSettings(patch) { Object.assign(settings, patch); U.store.set('settings', settings); if ('refreshSec' in patch) schedule(true); }
-  const bonds = () => get('/api/bonds', {}, 60 * 60e3);
+  const bonds = () => get('/api/bonds', {}, 60 * 60e3).then(j => { if (j && j.loading) memo.delete(API + '/api/bonds'); return j; });
+  const diagSources = () => get('/api/diag/sources');
   const fedFutures = () => get('/api/bonds/fed', {}, 10 * 60e3);
   curve().catch(() => {});
 
   return {
     API, settings, saveSettings, resolve, why, meta: metaOf, ensureMeta, cls, RATE, NAMES,
-    track, quote, refreshQuote, history, profile, fundamentals, news, book, expirations, chain, surface, universe, macro, calendar, fxRates, sparks, search, health, curve, bonds, fedFutures, headlines, damodaran, dcfWorkbook, rf,
+    track, quote, refreshQuote, history, profile, fundamentals, news, book, expirations, chain, surface, universe, macro, calendar, fxRates, sparks, search, health, curve, bonds, diagSources, fedFutures, headlines, damodaran, dcfWorkbook, rf,
     perf, earnings, geo, geoCountry, geoReaction, statements, eventStudy, country, holders, dividends, futuresRoots, futuresCurve, futuresScan, futuresCot, cryptoDerivs, geoRadar, geoRadarHistory, bot,
     onTick: fn => { listeners.add(fn); return () => listeners.delete(fn); },
     status: () => ({ lastPoll, pollErr }), src: sym => /-USD$/.test(sym) ? 'YAHOO+BINANCE' : 'YAHOO', isLive: () => true,
@@ -10253,15 +10254,38 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
         <span class="muted small" id="bmSrc">Loading bond-market data (FRED, US Treasury)…</span></div><div id="bmBody"><div class="empty">Loading…</div></div>`;
       $('#bmTabs').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (!b) return; this.tab = b.dataset.t; U.store.set('bmktTab', this.tab); $$('#bmTabs button').forEach(x => x.classList.toggle('on', x === b)); this.show(); });
       HUB.track('screen', ['^MOVE', '^TNX', '^IRX', ...ETFS.map(e => e[0])]);
+      this.tries = 0; await this.load();
+    },
+    /** Fetch bonds + curve; while the server is still collecting FRED series, show what arrived and poll again. */
+    async load() {
+      clearTimeout(this.retryT);
       const [bd, cv] = await Promise.allSettled([HUB.bonds(), HUB.curve()]);
       if (!$('#bmBody')) return;
-      this.d = bd.status === 'fulfilled' ? bd.value : null; this.cv = cv.status === 'fulfilled' ? cv.value : null;
+      const d = bd.status === 'fulfilled' ? bd.value : null;
+      this.d = d && (Object.keys(d.series || {}).length || Object.keys(d.sovereigns || {}).length) ? d : null;
+      this.cv = cv.status === 'fulfilled' ? cv.value : this.cv || null;
+      this.loading = !!(d && d.loading);
       this.err = bd.status === 'rejected' ? bd.reason.message : null;
+      this.cvErr = cv.status === 'rejected' ? cv.reason.message : null;
       this.prep();
-      $('#bmSrc').textContent = this.d ? `${this.d.source}. Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}` : `Bond data unavailable: ${this.err || 'unknown error'}. Treasury curve ${this.cv ? 'loaded' : 'also unavailable'}.`;
+      const n = d ? Object.keys(d.series || {}).length + Object.keys(d.sovereigns || {}).length : 0;
+      $('#bmSrc').textContent = this.loading ? `Collecting FRED series in the background… ${n} received so far; the screen fills in as they arrive.`
+        : this.d ? `${this.d.source}. Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}${this.cv ? '' : ' · Treasury curve unavailable'}`
+        : `Bond data unavailable${this.err ? ': ' + this.err.replace(/\.$/, '') : ''}. Treasury curve ${this.cv ? 'loaded' : 'also unavailable'}.`;
       this.show();
+      const again = this.loading || (!this.d && !this.cv);
+      if (again && this.tries < 30) { this.tries++; this.retryT = setTimeout(() => this.load(), this.loading ? 6000 : 30000); }
     },
-    destroy() { HUB.track('screen', []); },
+    /** Explain a failure: which provider this server cannot reach, and what to do about it. */
+    async diag(box) {
+      box.innerHTML = '<div class="muted small">Testing this server\'s connections to FRED, US Treasury and Yahoo…</div>';
+      let j; try { j = await HUB.diagSources(); } catch (e) { box.innerHTML = `<div class="err small">${esc(e.message)}</div>`; return; }
+      box.innerHTML = `<table class="tbl"><thead><tr><th>Source</th><th>Host</th><th class="r">Result</th><th class="r">Time</th><th>Used for</th></tr></thead><tbody>${j.probes.map(p =>
+        `<tr><td>${esc(p.source)}</td><td class="muted">${esc(p.host)}</td><td class="r ${p.ok ? 'up' : 'down'}">${p.ok ? 'OK' : esc(p.error || 'HTTP ' + p.status)}</td><td class="r">${p.ms} ms</td><td class="muted small">${esc(p.usedFor)}</td></tr>`).join('')}</tbody></table>
+        <p class="small muted">FRED API key set: <b>${j.fredApiKey ? 'yes' : 'no'}</b>. Bond loader: ${j.bondLoader.loading ? 'running' : 'idle'}, ${j.bondLoader.series} US series, ${j.bondLoader.sovereigns} sovereigns${j.bondLoader.errors.length ? ` · last errors: ${esc(j.bondLoader.errors.join('; '))}` : ''}.</p>
+        <p class="small">${esc(j.hint)}</p>`;
+    },
+    destroy() { clearTimeout(this.retryT); HUB.track('screen', []); },
     onTick() { if (this.tab === 'ov') this.etfTape(); },
     /** Turn raw payload into stats for every series. */
     prep() {
@@ -10274,7 +10298,16 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     ser(k) { return this.d && this.d.series[k] ? B.clean(this.d.series[k].data) : []; },
     show() {
       const body = $('#bmBody'); if (!body) return;
-      if (!this.d && !this.cv) { body.innerHTML = `<div class="empty err">${esc(this.err || 'No data.')} The server needs to reach fred.stlouisfed.org and home.treasury.gov.</div>`; return; }
+      const needsData = !['fed', 'basis', 'alr', 'res'].includes(this.tab);   // these tabs run on Yahoo futures or local settings
+      if (!this.d && !this.cv && needsData) {
+        body.innerHTML = this.loading || (!this.err && !this.cvErr) ? `<div class="empty">Collecting bond data from FRED… this first load can take up to a minute; the screen refreshes by itself.</div>`
+          : `<div class="panel"><div class="empty err">No bond data yet.<br><span class="small">Bond series (FRED): ${esc(this.err || 'none received')}<br>Treasury curve: ${esc(this.cvErr || 'none received')}</span></div>
+            <div class="row" style="justify-content:center;gap:8px"><button class="btn" id="bmRetry">Retry now</button><button class="btn" id="bmDiag">Test connections</button><span class="muted small">Retrying automatically every 30 s. Fed odds and futures basis tabs still work (Yahoo).</span></div><div id="bmDiagBox" style="margin-top:8px"></div></div>`;
+        const r = $('#bmRetry'), dg = $('#bmDiag');
+        if (r) r.onclick = () => { this.tries = 0; body.innerHTML = '<div class="empty">Retrying…</div>'; this.load(); };
+        if (dg) { dg.onclick = () => this.diag($('#bmDiagBox')); this.diag($('#bmDiagBox')); }
+        return;
+      }
       ({ ov: () => this.overview(body), sov: () => this.sovereigns(body), cr: () => this.credit(body), inf: () => this.inflation(body), lab: () => this.lab(body), fed: () => this.fed(body), basis: () => this.basis(body), mod: () => this.models(body), alr: () => this.alerts(body), res: () => this.research(body) })[this.tab]();
     },
 

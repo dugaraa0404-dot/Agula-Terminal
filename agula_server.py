@@ -941,8 +941,19 @@ def _curve_treasury(deadline: float = 35) -> dict:
 
 def _curve_fred(deadline: float = 40) -> dict:
     start, t0 = (date.today() - timedelta(days=3 * 365 + 30)).isoformat(), time.time()
-    futs = {t: POOL.submit(fred_series, sid, start) for sid, t in CURVE_IDS}
     rows: dict[str, dict[float, float]] = defaultdict(dict)
+    if not FRED_KEY:                                      # all 11 tenors in one request
+        try:
+            with _FRED_SLOTS:
+                got = fred_batch([sid for sid, _ in CURVE_IDS], start, timeout=min(25, deadline))
+            for sid, t in CURVE_IDS:
+                for d, v in got.get(sid, []):
+                    rows[d][t] = v
+            if rows:
+                return _curve_payload(rows, "FRED, US Treasury par yields (daily)")
+        except Exception as exc:
+            log.info("fred curve batch failed: %s", exc)
+    futs = {t: POOL.submit(fred_series, sid, start) for sid, t in CURVE_IDS}
     for t, f in futs.items():                             # tenors still loading at the deadline are skipped (they finish into the cache)
         try:
             for d, v in f.result(timeout=max(0.5, deadline - (time.time() - t0))):
@@ -1087,39 +1098,184 @@ def _thin(series: list[list], daily_keep: int = 300) -> list[list]:
     return head[::5] + tail
 
 
-def get_bond_market(deadline: float = 45) -> dict:
-    def load():
-        t0 = time.time()
-        start_d = (date.today() - timedelta(days=10 * 366)).isoformat()
-        futs_s = {sid: POOL.submit(fred_series, sid, start_d) for sid in BOND_SERIES}
-        futs_v = {c: POOL.submit(fred_series, f"IRLTLT01{c}M156N", start_d) for c, _, _ in BOND_SOVEREIGNS}
-        series, missing = {}, []
-        for sid, f in futs_s.items():
-            try:
-                s = f.result(timeout=max(0.5, deadline - (time.time() - t0)))
-            except Exception as exc:
-                log.info("bond series %s failed: %s", sid, exc)
-                s = []
-            if s:
+_BOND_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="agula-bonds")   # own threads: never starves the curve, quotes or macro
+_BOND = {"lock": threading.Lock(), "thread": None, "series": {}, "sov": {}, "missing": [], "errors": [], "done": False,
+         "started": 0.0, "finished": 0.0}
+BOND_TTL = 2 * 3600
+
+
+def fred_batch(ids: list[str], start: str | None = None, timeout: float = 25) -> dict[str, list[list]]:
+    """Several FRED series in ONE request (fredgraph.csv?id=A,B,C): far fewer round trips than one per series.
+    Every series found is also stored under fred_series' cache key, so later single lookups are instant."""
+    r = http_get("https://fred.stlouisfed.org/graph/fredgraph.csv", params={"id": ",".join(ids)}, timeout=timeout, tries=2)
+    lines = r.text.lstrip("﻿").strip().splitlines()
+    if not lines:
+        return {}
+    head = [h.strip() for h in lines[0].split(",")]
+    cols = head[1:]
+    if not cols or not set(cols) & set(ids):
+        raise SourceError("FRED returned an unexpected file (no series columns).")
+    out: dict[str, list[list]] = {c: [] for c in cols}
+    for line in lines[1:]:
+        parts = line.split(",")
+        d = parts[0]
+        if start and d < start:
+            continue
+        for k, c in enumerate(cols, start=1):
+            if k < len(parts):
+                try:
+                    out[c].append([d, float(parts[k])])
+                except ValueError:
+                    pass                                         # "" or "." = no observation that day
+    now = time.time()
+    for c, s in out.items():
+        if s:
+            _CACHE[f"fred:{c}:{start}"] = (now, s)
+    return {c: s for c, s in out.items() if s}
+
+
+def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: float = 120) -> list[str]:
+    """Fetch ids in batches; a batch that fails is retried one series at a time. Calls sink(id, series) as data
+    arrives (so a partial answer can be served early). Returns the error messages met on the way."""
+    errors: list[str] = []
+    t0 = time.time()
+    todo = [i for i in ids]
+    cached_hits = [i for i in todo if (h := _CACHE.get(f"fred:{i}:{start}")) and time.time() - h[0] < 6 * 3600 and h[1]]
+    for i in cached_hits:
+        sink(i, _CACHE[f"fred:{i}:{start}"][1])
+    todo = [i for i in todo if i not in cached_hits]
+    batches = [todo[k:k + chunk] for k in range(0, len(todo), chunk)] if not FRED_KEY else []
+    singles = list(todo) if FRED_KEY else []
+
+    def run_batch(b):
+        try:
+            with _FRED_SLOTS:
+                got = fred_batch(b, start)
+        except Exception as exc:
+            errors.append(f"FRED batch: {type(exc).__name__}: {str(exc)[:120]}")
+            return b                                             # fall back to one request per series
+        for sid, s in got.items():
+            sink(sid, s)
+        return [sid for sid in b if sid not in got]
+
+    for left in _BOND_POOL.map(run_batch, batches):
+        singles.extend(left)
+    def run_single(sid):
+        if time.time() - t0 > deadline:
+            return
+        try:
+            s = fred_series(sid, start)
+        except Exception as exc:
+            errors.append(f"FRED {sid}: {type(exc).__name__}")
+            return
+        if s:
+            sink(sid, s)
+    list(_BOND_POOL.map(run_single, singles))
+    return errors
+
+
+def _bond_load():
+    st = _BOND
+    start_d = (date.today() - timedelta(days=10 * 366)).isoformat()
+    series: dict = {}
+    sov: dict = {}
+    sov_ids = {f"IRLTLT01{c}M156N": (c, n, r) for c, n, r in BOND_SOVEREIGNS}
+
+    def sink(sid, s):
+        with st["lock"]:
+            if sid in BOND_SERIES:
                 series[sid] = {"label": BOND_SERIES[sid], "data": _thin(s)}
-            else:
-                missing.append(sid)
-        sov = {}
-        for code, name, region in BOND_SOVEREIGNS:
-            try:
-                s = futs_v[code].result(timeout=max(0.5, deadline - (time.time() - t0)))
-            except Exception as exc:
-                log.info("sovereign %s failed: %s", code, exc)
-                s = []
-            if s:
-                sov[code] = {"name": name, "region": region, "series": s}
-            else:
-                missing.append(f"IRLTLT01{code}M156N")
-        if not series and not sov:
-            raise SourceError("FRED did not answer for any bond series. Try again in a minute.")
-        return {"series": series, "sovereigns": sov, "missing": missing, "asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "source": "FRED (St. Louis Fed): US Treasury, TIPS, breakevens, Kim–Wright term premium, ICE BofA option-adjusted spreads; OECD long-term rates for sovereigns"}
-    return cached("bondmkt", 2 * 3600, load)
+                st["series"] = dict(series)
+            elif sid in sov_ids:
+                c, n, r = sov_ids[sid]
+                sov[c] = {"name": n, "region": r, "series": s}
+                st["sov"] = dict(sov)
+    try:
+        errs = _fred_many(list(BOND_SERIES), start_d, sink)            # US first: the overview needs these
+        errs += _fred_many(list(sov_ids), start_d, sink)
+    except Exception as exc:                                            # never leave the state stuck in "loading"
+        errs = [f"{type(exc).__name__}: {exc}"]
+    with st["lock"]:
+        st["missing"] = [i for i in BOND_SERIES if i not in series] + [i for i, (c, _, _) in sov_ids.items() if c not in sov]
+        st["errors"] = errs[:8]
+        st["done"], st["finished"] = True, time.time()
+        if series or sov:
+            p = _disk("bondmkt")
+            if p:
+                try:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(json.dumps({"series": series, "sovereigns": sov}))
+                except Exception:
+                    pass
+    log.info("bond market loaded: %d series, %d sovereigns, %d errors in %.1fs", len(series), len(sov), len(errs), time.time() - st["started"])
+
+
+def _bond_kick() -> None:
+    """Start a background refresh unless one is running or the data is fresh."""
+    st = _BOND
+    with st["lock"]:
+        running = st["thread"] is not None and st["thread"].is_alive()
+        fresh = st["done"] and (st["series"] or st["sov"]) and time.time() - st["finished"] < BOND_TTL
+        failed_recently = st["done"] and not (st["series"] or st["sov"]) and time.time() - st["finished"] < 60
+        if running or fresh or failed_recently:
+            return
+        if not st["series"] and not st["sov"]:                         # first run: warm from disk so the screen fills at once
+            p = _disk("bondmkt")
+            if p and p.exists():
+                try:
+                    j = json.loads(p.read_text())
+                    st["series"], st["sov"] = j.get("series", {}), j.get("sovereigns", {})
+                except Exception:
+                    pass
+        st["done"], st["started"] = False, time.time()
+        st["thread"] = threading.Thread(target=_bond_load, name="agula-bond-load", daemon=True)
+        st["thread"].start()
+
+
+def get_bond_market(wait: float = 15) -> dict:
+    """Never blocks for long: returns what has arrived so far, with loading=true while FRED is still answering."""
+    _bond_kick()
+    st, t0 = _BOND, time.time()
+    while time.time() - t0 < wait:
+        with st["lock"]:
+            if st["done"] or len(st["series"]) >= len(BOND_SERIES):
+                break
+        time.sleep(0.25)
+    with st["lock"]:
+        series, sov, done = dict(st["series"]), dict(st["sov"]), st["done"]
+        missing, errors = list(st["missing"]) if done else [], list(st["errors"])
+    if done and not series and not sov:
+        raise SourceError("FRED (fred.stlouisfed.org) did not answer for any bond series" + (f" ({errors[0]})" if errors else "") + ". Open /api/diag/sources to test this server's connections.")
+    return {"series": series, "sovereigns": sov, "missing": missing, "loading": not done, "errors": errors,
+            "asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "source": "FRED (St. Louis Fed): US Treasury, TIPS, breakevens, Kim–Wright term premium, ICE BofA option-adjusted spreads; OECD long-term rates for sovereigns"}
+
+
+SOURCE_PROBES = [
+    ("FRED", "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10&cosd=" + (date.today() - timedelta(days=14)).isoformat(), "BMKT, CURVE fallback, macro"),
+    ("FRED API", "https://api.stlouisfed.org/fred/series?series_id=DGS10&file_type=json&api_key=" + (FRED_KEY or "x"), "used when FRED_API_KEY is set"),
+    ("US Treasury", f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{date.today().year}/all?type=daily_treasury_yield_curve&field_tdr_date_value={date.today().year}&page=&_format=csv", "CURVE (primary)"),
+    ("Yahoo Finance", "https://query1.finance.yahoo.com/v8/finance/chart/%5ETNX?range=5d&interval=1d", "quotes, futures, Fed odds, CURVE last resort"),
+]
+
+
+def probe_sources(timeout: float = 8) -> list[dict]:
+    def one(p):
+        name, url, used = p
+        t0 = time.time()
+        try:
+            r = requests.get(url, headers=UA, timeout=timeout)
+            ok = r.status_code < 400 or (name == "FRED API" and r.status_code == 400)   # 400 = reachable, key rejected
+            return {"source": name, "ok": ok, "status": r.status_code, "ms": round((time.time() - t0) * 1000), "usedFor": used,
+                    "host": url.split("/")[2]}
+        except Exception as exc:
+            return {"source": name, "ok": False, "status": None, "ms": round((time.time() - t0) * 1000), "usedFor": used,
+                    "host": url.split("/")[2], "error": ("timed out" if isinstance(exc, requests.Timeout) else
+                                                    "blocked by proxy/firewall" if isinstance(exc, requests.exceptions.ProxyError) else
+                                                    "cannot connect (DNS, firewall or host down)" if isinstance(exc, requests.ConnectionError) else
+                                                    type(exc).__name__)}
+    with ThreadPoolExecutor(max_workers=len(SOURCE_PROBES)) as ex:
+        return list(ex.map(one, SOURCE_PROBES))
 
 
 # =============================================================================
@@ -1978,6 +2134,15 @@ def api_curve():
 @app.get("/api/bonds")
 def api_bonds():
     return guard(get_bond_market)
+
+
+@app.get("/api/diag/sources")
+def api_diag_sources():
+    """Can this server reach each data provider? (Answers in under ~10 s.)"""
+    with _BOND["lock"]:
+        bond = {"loading": not _BOND["done"], "series": len(_BOND["series"]), "sovereigns": len(_BOND["sov"]), "errors": _BOND["errors"][:4]}
+    return {"probes": probe_sources(), "fredApiKey": bool(FRED_KEY), "bondLoader": bond,
+            "hint": "If FRED or US Treasury fail here, the host blocks or throttles them: set FRED_API_KEY (free at fred.stlouisfed.org) or run Agula on another host."}
 
 
 @app.get("/api/bonds/fed")

@@ -97,6 +97,10 @@ What to expect:
 - **FRED timeouts:** FRED can be slow from cloud servers. The yield curve comes from the US Treasury
   first, so it doesn't depend on FRED. For the macro dashboard, add a free `FRED_API_KEY` in Render's
   Environment settings; Agula then uses FRED's official API, which is more reliable.
+- **"No bond data" on BMKT:** the bond monitor loads about 50 FRED series in the background (in
+  batches of 10, on its own threads) and fills the screen as they arrive. If nothing arrives, the
+  screen shows **Test connections**, or open `/api/diag/sources` on your site: it tests FRED, the
+  FRED API, US Treasury and Yahoo from the server and reports which ones are blocked or slow.
 - **Adding the FRED key later:** Render asks for `FRED_API_KEY` only when the Blueprint is first
   created. To add it afterwards: your service → **Environment** → **Add Environment Variable** → Save.
   Render redeploys automatically, and the header chip changes from **FRED** to **FRED + CAL**.
