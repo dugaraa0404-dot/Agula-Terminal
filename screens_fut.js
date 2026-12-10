@@ -24,8 +24,8 @@
   const HEDGE_MAP = { '^GSPC': ['ES=F', 'ES'], '^NDX': ['NQ=F', 'NQ'], '^DJI': ['YM=F', 'YM'], '^RUT': ['RTY=F', 'RTY'], SPY: ['ES=F', 'ES'], QQQ: ['NQ=F', 'NQ'], IWM: ['RTY=F', 'RTY'], 'GC=F': ['GC=F', 'GC'], GLD: ['GC=F', 'GC'], 'CL=F': ['CL=F', 'CL'], USO: ['CL=F', 'CL'], 'BTC-USD': ['BTC=F', 'BTC'], 'ETH-USD': ['ETH=F', 'ETH'] };
   const STORAGE = { CL: 0.03, BZ: 0.03, NG: 0.06, RB: 0.04, HO: 0.04, GC: 0.005, SI: 0.01, HG: 0.02, PL: 0.01, ZC: 0.08, ZW: 0.08, ZS: 0.08 };
   // financial futures: the slope is financing minus a dividend / coupon / foreign rate, not storage and scarcity
-  const FINANCIAL = new Set(['ES', 'NQ', 'ZN', '6E', 'BTC', 'ETH']);
-  const COT_ROOTS = ['CL', 'BZ', 'NG', 'RB', 'HO', 'GC', 'SI', 'HG', 'PL', 'ZC', 'ZW', 'ZS', 'ES', 'NQ', 'ZN', '6E', 'BTC', 'ETH'];
+  const FINANCIAL = new Set(['ES', 'NQ', 'ZN', 'ZT', 'ZF', 'ZB', 'UB', 'ZQ', '6E', 'BTC', 'ETH']);
+  const COT_ROOTS = ['CL', 'BZ', 'NG', 'RB', 'HO', 'GC', 'SI', 'HG', 'PL', 'ZC', 'ZW', 'ZS', 'ES', 'NQ', 'ZT', 'ZF', 'ZN', 'ZB', 'UB', 'ZQ', '6E', 'BTC', 'ETH'];
   let seq = 0;
 
   const rootSelect = (id, roots, cur, only) => `<select id="${id}">${roots.filter(r => !only || only.includes(r.root)).map(r => `<option value="${r.root}" ${r.root === cur ? 'selected' : ''}>${esc(r.root)} · ${esc(r.name)}</option>`).join('')}</select>`;
@@ -57,6 +57,9 @@
         const r = $('#fcRoot').value; U.store.set('futRoot', r); const out = $('#fcOut'); out.innerHTML = '<div class="muted small">Loading prices for each contract month…</div>';
         let j; try { j = await HUB.futuresCurve(r); } catch (e) { if (my === seq) out.innerHTML = errBox(e); return; }
         if (my !== seq || !$('#fcOut')) return; this.drawCurve(j, +$('#fcStor').value / 100 || 0);
+        if (['ZT', 'ZF', 'ZN', 'ZB', 'UB', 'ZQ'].includes(r)) { const n = document.createElement('div'); n.className = 'row mt'; n.innerHTML = r === 'ZQ'
+          ? '<button class="btn sm" data-bm="fed">Fed meeting odds from these contracts → BMKT</button>' : '<button class="btn sm" data-bm="basis">Cheapest-to-deliver, basis and implied repo → BMKT</button>';
+          n.querySelector('button').addEventListener('click', e => { U.store.set('bmktTab', e.target.dataset.bm); U.store.set('bmktFutRoot', r); APP.open('BMKT'); }); $('#fcOut').prepend(n); }
       };
       $('#fcRoot').addEventListener('change', () => { $('#fcStor').value = ((STORAGE[$('#fcRoot').value] ?? 0) * 100).toFixed(1); go(); }); $('#fcStor').addEventListener('change', go); go();
     },
