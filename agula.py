@@ -844,6 +844,8 @@ _FRED_SLOTS = threading.Semaphore(4)       # FRED times out when hit with many p
 
 def fred_series(sid: str, start: str | None = None) -> list[list]:
     """One FRED series as [[date, value]]. Uses the official API when FRED_API_KEY is set (more reliable)."""
+    if sid.startswith("BAML") and (start is None or start < ICE_START()):
+        start = ICE_START()                              # FRED serves ICE BofA data for the last 3 years only
     def load():
         with _FRED_SLOTS:
             if FRED_KEY:
@@ -1105,10 +1107,14 @@ _BOND = {"lock": threading.Lock(), "thread": None, "series": {}, "sov": {}, "mis
 BOND_TTL = 2 * 3600
 
 
-def fred_batch(ids: list[str], start: str | None = None, timeout: float = 25) -> dict[str, list[list]]:
+def fred_batch(ids: list[str], start: str | None = None, timeout: float = 25, cosd: str | None = None) -> dict[str, list[list]]:
     """Several FRED series in ONE request (fredgraph.csv?id=A,B,C): far fewer round trips than one per series.
-    Every series found is also stored under fred_series' cache key, so later single lookups are instant."""
-    r = http_get("https://fred.stlouisfed.org/graph/fredgraph.csv", params={"id": ",".join(ids)}, timeout=timeout, tries=2)
+    Every series found is also stored under fred_series' cache key, so later single lookups are instant.
+    cosd (optional) asks FRED to start there; it is needed for series FRED only serves a window of (ICE BofA)."""
+    params = {"id": ",".join(ids)}
+    if cosd:
+        params["cosd"] = ",".join([cosd] * len(ids))
+    r = http_get("https://fred.stlouisfed.org/graph/fredgraph.csv", params=params, timeout=timeout, tries=2)
     lines = r.text.lstrip("﻿").strip().splitlines()
     if not lines:
         return {}
@@ -1135,7 +1141,7 @@ def fred_batch(ids: list[str], start: str | None = None, timeout: float = 25) ->
     return {c: s for c, s in out.items() if s}
 
 
-def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: float = 120) -> list[str]:
+def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: float = 120, cosd: str | None = None) -> list[str]:
     """Fetch ids in batches; a batch that fails is retried one series at a time. Calls sink(id, series) as data
     arrives (so a partial answer can be served early). Returns the error messages met on the way."""
     errors: list[str] = []
@@ -1151,7 +1157,7 @@ def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: floa
     def run_batch(b):
         try:
             with _FRED_SLOTS:
-                got = fred_batch(b, start)
+                got = fred_batch(b, start, cosd=cosd)
         except Exception as exc:
             errors.append(f"FRED batch: {type(exc).__name__}: {str(exc)[:120]}")
             return b                                             # fall back to one request per series
@@ -1175,6 +1181,43 @@ def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: floa
     return errors
 
 
+def ICE_START() -> str:
+    """First date inside FRED's 3-year window for ICE BofA series (a few days of margin)."""
+    return (date.today() - timedelta(days=3 * 365 - 10)).isoformat()
+
+
+def _ice_rescue(ids: list[str], sink) -> list[str]:
+    """Last tries for ICE BofA series: plain CSV with no start date (FRED returns whatever window it allows),
+    then FRED's official API when FRED_API_KEY is set."""
+    errors: list[str] = []
+    for sid in ids:
+        try:
+            with _FRED_SLOTS:
+                r = http_get("https://fred.stlouisfed.org/graph/fredgraph.csv", params={"id": sid}, timeout=20, tries=1)
+            lines = r.text.lstrip("\ufeff").strip().splitlines()
+            out = []
+            for line in lines[1:]:
+                parts = line.split(",")
+                try:
+                    out.append([parts[0], float(parts[1])])
+                except (IndexError, ValueError):
+                    pass
+            if out:
+                sink(sid, out)
+                continue
+            errors.append(f"FRED {sid}: empty file")
+        except Exception as exc:
+            errors.append(f"FRED {sid} (no start): {type(exc).__name__}")
+        if FRED_KEY:
+            try:
+                s = fred_series(sid, ICE_START())
+                if s:
+                    sink(sid, s)
+            except Exception as exc:
+                errors.append(f"FRED API {sid}: {type(exc).__name__}")
+    return errors
+
+
 def _bond_load():
     st = _BOND
     start_d = (date.today() - timedelta(days=10 * 366)).isoformat()
@@ -1191,8 +1234,15 @@ def _bond_load():
                 c, n, r = sov_ids[sid]
                 sov[c] = {"name": n, "region": r, "series": s}
                 st["sov"] = dict(sov)
+    ice = [k for k in BOND_SERIES if k.startswith("BAML")]
     try:
-        errs = _fred_many(list(BOND_SERIES), start_d, sink)            # US first: the overview needs these
+        errs = _fred_many([k for k in BOND_SERIES if k not in ice], start_d, sink)     # US rates first: the overview needs these
+        # ICE BofA spreads: since April 2026 FRED serves only the last 3 years, and a request that starts
+        # earlier can fail. Ask for that window, in a batch of their own, then one by one, then with no start.
+        errs += _fred_many(ice, ICE_START(), sink, chunk=6, cosd=ICE_START())
+        left = [k for k in ice if k not in series]
+        if left:
+            errs += _ice_rescue(left, sink)
         errs += _fred_many(list(sov_ids), start_d, sink)
     except Exception as exc:                                            # never leave the state stuck in "loading"
         errs = [f"{type(exc).__name__}: {exc}"]
@@ -15933,7 +15983,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
         ['10y breakeven', g('T10YIE'), 'pct'], ['Term premium', g('THREEFYTP10'), 'bp'], ['IG OAS', g('BAMLC0A0CM'), 'bp'], ['HY OAS', g('BAMLH0A0HYM2'), 'bp']].map(([l, s, u]) =>
         kv(l, s ? (u === 'bp' ? (s.last * 100).toFixed(0) + 'bp' : pctS(s.last)) + ` <small>${chgBpInv(s.d1m)} 1m</small>` : '—')).join('');
       const O = this.orient, card = (k, title) => { const gr = O.groups[k]; const w = isFinite(gr.score) ? (gr.score + 1) * 50 : 50;
-        return `<div class="bmo"><div class="row"><b>${title}</b><span class="badge">${gr.n} factors</span></div><div class="bmo-l ${gr.score > 0.25 ? 'up' : gr.score < -0.25 ? 'down' : 'key'}">${gr.label}</div>
+        return `<div class="bmo"><div class="row"><b>${title}</b><span class="badge">${gr.n} factor${gr.n === 1 ? '' : 's'}</span></div><div class="bmo-l ${gr.score > 0.25 ? 'up' : gr.score < -0.25 ? 'down' : 'key'}">${gr.label}</div>
           <div class="bmo-bar"><i style="left:${w.toFixed(1)}%"></i></div><div class="row small muted"><span>${k === 'duration' ? 'short' : k === 'curve' ? 'flatten' : 'de-risk'}</span><span>score ${isFinite(gr.score) ? U.fmtSigned(gr.score, 2) : '—'}${isFinite(gr.agree) ? ` · ${(gr.agree * 100).toFixed(0)}% agree` : ''}</span><span>${k === 'duration' ? 'long' : k === 'curve' ? 'steepen' : 'add risk'}</span></div></div>`; };
       const reg = (lbl, back) => { if (!this.cv || !this.cv[back]) return ''; const at = (arr, t) => (arr.find(p => p[0] === t) || [])[1]; const d2 = y(2) - at(this.cv[back], 2), d10 = y(10) - at(this.cv[back], 10);
         const r = B.curveRegime(d2 * 100, d10 * 100); return r ? `<tr><td>${lbl}</td><td class="r">${chgBpInv(d2 * 100)}</td><td class="r">${chgBpInv(d10 * 100)}</td><td class="r">${bp(r.slopeBp)}</td><td class="wrap"><b>${r.name}</b><div class="small muted">${esc(r.read)}</div></td></tr>` : ''; };
@@ -15997,9 +16047,37 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     },
 
     // ------------------------------------------------------------------ CREDIT
+    /** No ICE BofA spreads: read credit from bond ETFs instead (credit ETF vs duration-matched Treasury ETF). */
+    async creditProxy(body) {
+      const all = this.d && this.d.errors ? this.d.errors : [], ice = all.filter(e => /BAML/.test(e)), errs = ice.length ? ice : all.filter(e => /batch/.test(e)).slice(0, 1);
+      const why = this.loading ? 'FRED is still sending series; ICE BofA spreads may arrive in a moment (the screen refreshes by itself).'
+        : `FRED did not return the ICE BofA option-adjusted spreads${errs.length ? ` (${esc(errs.slice(0, 2).join('; '))})` : ''}. Since April 2026 FRED publishes only the last 3 years of ICE data, under ICE's license; the server now asks for exactly that window and retries on each refresh.`;
+      body.innerHTML = `<div class="panel"><div class="small"><b class="key">Credit spreads unavailable.</b> ${why} <button class="btn sm ghost" id="bmCrDiag">Test connections</button></div><div id="bmCrDiagBox"></div></div>
+        ${panel('Credit proxy from bond ETFs (Yahoo): credit ETF minus duration-matched Treasury ETF', '<div id="bmCrPx"><div class="empty small">Loading ETF history…</div></div>')}`;
+      $('#bmCrDiag').onclick = () => this.diag($('#bmCrDiagBox'));
+      const PAIRS = [['HYG', 'IEI', 'High yield vs 3–7y Treasuries'], ['JNK', 'IEI', 'High yield (SPDR) vs 3–7y Treasuries'], ['LQD', 'IEF', 'IG corporates vs 7–10y Treasuries'], ['VCSH', 'SHY', 'Short IG vs 1–3y Treasuries'], ['EMB', 'IEF', 'EM sovereigns (USD) vs 7–10y Treasuries']];
+      const syms = [...new Set(PAIRS.flat().filter(x => /^[A-Z]+$/.test(x) && x.length <= 4))];
+      const got = await Promise.allSettled(syms.map(x => HUB.history(x, '1D'))), H = {};
+      syms.forEach((x, i) => { if (got[i].status === 'fulfilled' && got[i].value.length > 300) H[x] = got[i].value; });
+      const box = $('#bmCrPx'); if (!box) return;
+      const rel = (a, b) => { const m = new Map(H[b].map(x => [new Date(x.t).toISOString().slice(0, 10), x.c])); const out = [];
+        H[a].forEach(x => { const d = new Date(x.t).toISOString().slice(0, 10), c = m.get(d); if (c) out.push([x.t, x.c / c]); }); const b0 = out.length ? out[0][1] : 1; return out.map(p => [p[0], p[1] / b0 * 100]); };
+      const ret = (r, n) => r.length > n ? r[r.length - 1][1] / r[r.length - 1 - n][1] - 1 : NaN;
+      const rows = PAIRS.filter(([a, b]) => H[a] && H[b]).map(([a, b, n]) => { const r = rel(a, b), n63 = [];
+        for (let i = 63; i < r.length; i++) n63.push(r[i][1] / r[i - 63][1] - 1);
+        const r3 = ret(r, 63); return { a, b, n, r, r1: ret(r, 21), r3, r12: ret(r, 252), pct: B.pctRank(n63, r3) }; });
+      if (!rows.length) { box.innerHTML = '<div class="empty small">ETF history is unavailable too (Yahoo did not answer).</div>'; return; }
+      const f = v => isFinite(v) ? `<span class="${v >= 0 ? 'up' : 'down'}">${U.fmtSigned(v * 100, 2)}%</span>` : '—';
+      box.innerHTML = `<div class="tblwrap"><table class="tbl"><thead><tr><th>Pair</th><th></th><th class="r">1m</th><th class="r">3m</th><th class="r">1y</th><th class="r">3m vs 5y history</th></tr></thead><tbody>${rows.map(r =>
+        `<tr><td><b>${r.a} − ${r.b}</b></td><td class="muted small">${esc(r.n)}</td><td class="r">${f(r.r1)}</td><td class="r">${f(r.r3)}</td><td class="r">${f(r.r12)}</td><td class="r">${pctTag(r.pct)}</td></tr>`).join('')}</tbody></table></div>
+        <div class="cv"><canvas id="bmCrCh"></canvas></div>
+        <p class="hint">Relative total return of the credit ETF over a Treasury ETF of similar duration: rising = credit outperforming = spreads tightening; falling = spreads widening. A low 3m percentile means an unusually sharp widening by the last 5 years' standard. ETF prices include rate moves the duration match does not fully remove, and they ignore distributions on ex-dividend days, so read the direction, not the exact level. This is not an option-adjusted spread.</p>`;
+      const col = CK.colors(), cs = [col.down, col.key, col.accent, col.muted, col.up];
+      CK.xy($('#bmCrCh'), { series: rows.map((r, i) => ({ name: `${r.a}/${r.b} (start = 100)`, data: r.r, color: cs[i % cs.length] })), xFmt: ym, yFmt: v => v.toFixed(0) });
+    },
     credit(body) {
       const st = this.st, rows = CREDIT.map(([k, n, grp, dur]) => st[k] ? { k, n, grp, dur, ...st[k], be: B.creditBreakeven(st[k].last, dur) } : null).filter(Boolean);
-      if (!rows.length) { body.innerHTML = '<div class="empty">Credit spreads are unavailable (ICE BofA series on FRED did not answer).</div>'; return; }
+      if (!rows.length) return this.creditProxy(body);
       const ccc = st.BAMLH0A3HYC, bb = st.BAMLH0A1HYBB, bbb = st.BAMLC0A4CBBB, hy = st.BAMLH0A0HYM2, ig = st.BAMLC0A0CM;
       body.innerHTML = `<div class="kvgrid c5 strip">${kv('IG OAS', ig ? (ig.last * 100).toFixed(0) + 'bp' : '—')}${kv('HY OAS', hy ? (hy.last * 100).toFixed(0) + 'bp' : '—')}${kv('HY − IG', hy && ig ? ((hy.last - ig.last) * 100).toFixed(0) + 'bp' : '—')}${kv('BB − BBB (crossover)', bb && bbb ? ((bb.last - bbb.last) * 100).toFixed(0) + 'bp' : '—')}${kv('CCC ÷ BB', ccc && bb ? (ccc.last / bb.last).toFixed(2) + '×' : '—')}
         ${kv('IG yield', st.BAMLC0A0CMEY ? pctS(st.BAMLC0A0CMEY.last) : '—')}${kv('HY yield', st.BAMLH0A0HYM2EY ? pctS(st.BAMLH0A0HYM2EY.last) : '—')}${kv('HY spread share of yield', hy && st.BAMLH0A0HYM2EY ? U.fmtPct(hy.last / st.BAMLH0A0HYM2EY.last, 0, false) : '—')}${kv('EM corp OAS', st.BAMLEMCBPIOAS ? (st.BAMLEMCBPIOAS.last * 100).toFixed(0) + 'bp' : '—')}${kv('Euro HY OAS', st.BAMLHE00EHYIOAS ? (st.BAMLHE00EHYIOAS.last * 100).toFixed(0) + 'bp' : '—')}</div>

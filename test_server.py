@@ -254,7 +254,8 @@ def test_bond_market_endpoint(client, monkeypatch):
             raise RuntimeError("down")             # a failing series is reported, not fatal
         return [[f"2024-{m:02d}-01", 3.0 + m / 10] for m in range(1, 13)]
     monkeypatch.setattr(S, "fred_series", fake_fred)
-    monkeypatch.setattr(S, "fred_batch", lambda ids, start=None, timeout=25: (_ for _ in ()).throw(RuntimeError("batch down")))
+    monkeypatch.setattr(S, "fred_batch", lambda ids, start=None, timeout=25, cosd=None: (_ for _ in ()).throw(RuntimeError("batch down")))
+    monkeypatch.setattr(S, "_ice_rescue", lambda ids, sink: [f"rescue {i}" for i in ids])
     monkeypatch.setattr(S, "_CACHE", {})
     _bond_reset()
     r = client.get("/api/bonds")
@@ -276,13 +277,45 @@ def test_bond_market_endpoint(client, monkeypatch):
 
 def test_bond_market_all_down_is_502(client, monkeypatch):
     monkeypatch.setattr(S, "fred_series", lambda sid, start=None: (_ for _ in ()).throw(RuntimeError("down")))
-    monkeypatch.setattr(S, "fred_batch", lambda ids, start=None, timeout=25: (_ for _ in ()).throw(RuntimeError("blocked")))
+    monkeypatch.setattr(S, "fred_batch", lambda ids, start=None, timeout=25, cosd=None: (_ for _ in ()).throw(RuntimeError("blocked")))
+    monkeypatch.setattr(S, "_ice_rescue", lambda ids, sink: [])
     monkeypatch.setattr(S, "_CACHE", {})
     monkeypatch.setattr(S, "_disk", lambda key: None)
     _bond_reset()
     r = client.get("/api/bonds")
     assert r.status_code == 502 and "diag/sources" in r.json()["detail"]
     _bond_reset()
+
+
+def test_ice_series_use_fred_3y_window(client, monkeypatch):
+    """FRED serves ICE BofA spreads for 3 years only: their batch must start inside that window,
+    and a series still missing goes to the rescue path (no start date / official API)."""
+    seen, rescued = [], []
+
+    def fake_batch(ids, start=None, timeout=25, cosd=None):
+        seen.append((tuple(ids), start, cosd))
+        if any(i.startswith("BAML") for i in ids) and cosd != S.ICE_START():
+            raise RuntimeError("cosd before ICE window")
+        return {i: [["2026-01-02", 1.0]] for i in ids if i != "BAMLH0A3HYC"}
+    monkeypatch.setattr(S, "fred_batch", fake_batch)
+    monkeypatch.setattr(S, "fred_series", lambda sid, start=None: [])
+    monkeypatch.setattr(S, "_ice_rescue", lambda ids, sink: (rescued.extend(ids), sink(ids[0], [["2026-01-02", 9.0]]), [])[2])
+    monkeypatch.setattr(S, "_CACHE", {})
+    _bond_reset()
+    S._bond_kick(); S._BOND["thread"].join(10)
+    j = client.get("/api/bonds").json()
+    assert all(c == S.ICE_START() for ids, _, c in seen if any(i.startswith("BAML") for i in ids))
+    assert all(c is None for ids, _, c in seen if not any(i.startswith("BAML") for i in ids))
+    assert rescued == ["BAMLH0A3HYC"] and j["series"]["BAMLH0A3HYC"]["data"][-1][1] == 9.0
+    assert "BAMLH0A0HYM2" in j["series"] and "DGS10" in j["series"]
+    _bond_reset()
+
+
+def test_fred_series_clamps_ice_start(monkeypatch):
+    got = {}
+    monkeypatch.setattr(S, "cached", lambda key, ttl, fn, persist=False: got.setdefault("key", key))
+    S.fred_series("BAMLH0A0HYM2", "2015-01-01")
+    assert got["key"] == f"fred:BAMLH0A0HYM2:{S.ICE_START()}"
 
 
 def test_fred_batch_parses_columns(monkeypatch):

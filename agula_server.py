@@ -843,6 +843,8 @@ _FRED_SLOTS = threading.Semaphore(4)       # FRED times out when hit with many p
 
 def fred_series(sid: str, start: str | None = None) -> list[list]:
     """One FRED series as [[date, value]]. Uses the official API when FRED_API_KEY is set (more reliable)."""
+    if sid.startswith("BAML") and (start is None or start < ICE_START()):
+        start = ICE_START()                              # FRED serves ICE BofA data for the last 3 years only
     def load():
         with _FRED_SLOTS:
             if FRED_KEY:
@@ -1104,10 +1106,14 @@ _BOND = {"lock": threading.Lock(), "thread": None, "series": {}, "sov": {}, "mis
 BOND_TTL = 2 * 3600
 
 
-def fred_batch(ids: list[str], start: str | None = None, timeout: float = 25) -> dict[str, list[list]]:
+def fred_batch(ids: list[str], start: str | None = None, timeout: float = 25, cosd: str | None = None) -> dict[str, list[list]]:
     """Several FRED series in ONE request (fredgraph.csv?id=A,B,C): far fewer round trips than one per series.
-    Every series found is also stored under fred_series' cache key, so later single lookups are instant."""
-    r = http_get("https://fred.stlouisfed.org/graph/fredgraph.csv", params={"id": ",".join(ids)}, timeout=timeout, tries=2)
+    Every series found is also stored under fred_series' cache key, so later single lookups are instant.
+    cosd (optional) asks FRED to start there; it is needed for series FRED only serves a window of (ICE BofA)."""
+    params = {"id": ",".join(ids)}
+    if cosd:
+        params["cosd"] = ",".join([cosd] * len(ids))
+    r = http_get("https://fred.stlouisfed.org/graph/fredgraph.csv", params=params, timeout=timeout, tries=2)
     lines = r.text.lstrip("﻿").strip().splitlines()
     if not lines:
         return {}
@@ -1134,7 +1140,7 @@ def fred_batch(ids: list[str], start: str | None = None, timeout: float = 25) ->
     return {c: s for c, s in out.items() if s}
 
 
-def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: float = 120) -> list[str]:
+def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: float = 120, cosd: str | None = None) -> list[str]:
     """Fetch ids in batches; a batch that fails is retried one series at a time. Calls sink(id, series) as data
     arrives (so a partial answer can be served early). Returns the error messages met on the way."""
     errors: list[str] = []
@@ -1150,7 +1156,7 @@ def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: floa
     def run_batch(b):
         try:
             with _FRED_SLOTS:
-                got = fred_batch(b, start)
+                got = fred_batch(b, start, cosd=cosd)
         except Exception as exc:
             errors.append(f"FRED batch: {type(exc).__name__}: {str(exc)[:120]}")
             return b                                             # fall back to one request per series
@@ -1174,6 +1180,43 @@ def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: floa
     return errors
 
 
+def ICE_START() -> str:
+    """First date inside FRED's 3-year window for ICE BofA series (a few days of margin)."""
+    return (date.today() - timedelta(days=3 * 365 - 10)).isoformat()
+
+
+def _ice_rescue(ids: list[str], sink) -> list[str]:
+    """Last tries for ICE BofA series: plain CSV with no start date (FRED returns whatever window it allows),
+    then FRED's official API when FRED_API_KEY is set."""
+    errors: list[str] = []
+    for sid in ids:
+        try:
+            with _FRED_SLOTS:
+                r = http_get("https://fred.stlouisfed.org/graph/fredgraph.csv", params={"id": sid}, timeout=20, tries=1)
+            lines = r.text.lstrip("\ufeff").strip().splitlines()
+            out = []
+            for line in lines[1:]:
+                parts = line.split(",")
+                try:
+                    out.append([parts[0], float(parts[1])])
+                except (IndexError, ValueError):
+                    pass
+            if out:
+                sink(sid, out)
+                continue
+            errors.append(f"FRED {sid}: empty file")
+        except Exception as exc:
+            errors.append(f"FRED {sid} (no start): {type(exc).__name__}")
+        if FRED_KEY:
+            try:
+                s = fred_series(sid, ICE_START())
+                if s:
+                    sink(sid, s)
+            except Exception as exc:
+                errors.append(f"FRED API {sid}: {type(exc).__name__}")
+    return errors
+
+
 def _bond_load():
     st = _BOND
     start_d = (date.today() - timedelta(days=10 * 366)).isoformat()
@@ -1190,8 +1233,15 @@ def _bond_load():
                 c, n, r = sov_ids[sid]
                 sov[c] = {"name": n, "region": r, "series": s}
                 st["sov"] = dict(sov)
+    ice = [k for k in BOND_SERIES if k.startswith("BAML")]
     try:
-        errs = _fred_many(list(BOND_SERIES), start_d, sink)            # US first: the overview needs these
+        errs = _fred_many([k for k in BOND_SERIES if k not in ice], start_d, sink)     # US rates first: the overview needs these
+        # ICE BofA spreads: since April 2026 FRED serves only the last 3 years, and a request that starts
+        # earlier can fail. Ask for that window, in a batch of their own, then one by one, then with no start.
+        errs += _fred_many(ice, ICE_START(), sink, chunk=6, cosd=ICE_START())
+        left = [k for k in ice if k not in series]
+        if left:
+            errs += _ice_rescue(left, sink)
         errs += _fred_many(list(sov_ids), start_d, sink)
     except Exception as exc:                                            # never leave the state stuck in "loading"
         errs = [f"{type(exc).__name__}: {exc}"]

@@ -101,6 +101,11 @@ What to expect:
   batches of 10, on its own threads) and fills the screen as they arrive. If nothing arrives, the
   screen shows **Test connections**, or open `/api/diag/sources` on your site: it tests FRED, the
   FRED API, US Treasury and Yahoo from the server and reports which ones are blocked or slow.
+- **Credit spreads (ICE BofA):** since April 2026 FRED publishes only the last 3 years of ICE BofA
+  option-adjusted spreads. Agula asks for exactly that window (an earlier start date can fail), retries
+  one series at a time, then without a start date, then through FRED's API if `FRED_API_KEY` is set.
+  If they still don't arrive, the Credit tab switches to a proxy built from bond ETFs (HYG, JNK, LQD,
+  VCSH and EMB, each against a Treasury ETF of similar duration).
 - **Adding the FRED key later:** Render asks for `FRED_API_KEY` only when the Blueprint is first
   created. To add it afterwards: your service → **Environment** → **Add Environment Variable** → Save.
   Render redeploys automatically, and the header chip changes from **FRED** to **FRED + CAL**.
