@@ -16,8 +16,8 @@ const FUTE = (() => {
   const DAY = 864e5, dayKey = t => Math.floor(t / DAY);
 
   // contract size in dollars per 1.0 of the quoted price (grains are quoted in cents, so ÷100)
-  const MULT = { CL: 1000, BZ: 1000, NG: 10000, RB: 42000, HO: 42000, GC: 100, SI: 5000, HG: 25000, PL: 50, ZC: 50, ZW: 50, ZS: 50, ES: 50, NQ: 20, ZN: 1000, '6E': 125000, BTC: 5, ETH: 50 };
-  const SECTOR = { CL: 'Energy', BZ: 'Energy', NG: 'Energy', RB: 'Energy', HO: 'Energy', GC: 'Metals', SI: 'Metals', HG: 'Metals', PL: 'Metals', ZC: 'Grains', ZW: 'Grains', ZS: 'Grains', ES: 'Equity index', NQ: 'Equity index', ZN: 'Rates', '6E': 'FX', BTC: 'Crypto', ETH: 'Crypto' };
+  const MULT = { CL: 1000, BZ: 1000, NG: 10000, RB: 42000, HO: 42000, GC: 100, SI: 5000, HG: 25000, PL: 50, ZC: 50, ZW: 50, ZS: 50, ES: 50, NQ: 20, ZN: 1000, ZT: 2000, ZF: 1000, ZB: 1000, UB: 1000, ZQ: 4167, '6E': 125000, BTC: 5, ETH: 50 };
+  const SECTOR = { CL: 'Energy', BZ: 'Energy', NG: 'Energy', RB: 'Energy', HO: 'Energy', GC: 'Metals', SI: 'Metals', HG: 'Metals', PL: 'Metals', ZC: 'Grains', ZW: 'Grains', ZS: 'Grains', ES: 'Equity index', NQ: 'Equity index', ZN: 'Rates', ZT: 'Rates', ZF: 'Rates', ZB: 'Rates', UB: 'Rates', ZQ: 'Rates', '6E': 'FX', BTC: 'Crypto', ETH: 'Crypto' };
   const contractValue = (root, price) => isNum(price) && MULT[root] ? price * MULT[root] : null;
 
   // ------------------------------------------------------------- term structure
