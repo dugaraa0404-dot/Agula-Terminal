@@ -23,10 +23,6 @@ More functions (type the code, or press the yellow market keys at the bottom lef
 
 | Code | Function |
 |------|----------|
-| BMKT (also SOV, CREDIT, OAS, TIPS, RATES; yellow key GOVT) | **Bond market monitor**: US Treasuries, 10y real yield, breakevens and 5y5y inflation, Kim–Wright term premium; 21 sovereign 10-year yields with spreads to Treasuries and Bunds; ICE BofA credit spreads by rating (AAA to CCC, EM, Euro HY) with percentiles, z-scores and breakeven widening; bond ETFs and the MOVE index; an **orientation** score for duration, curve and credit built from factors in the research literature (momentum, term spread, term premium, real-yield value, policy path, spread value and trend, quality, inversion), each shown with its reading and source; curve regime (bull/bear steepener/flattener) and recession watch; a **trade lab** with carry & roll-down by tenor, DV01-neutral curve trades and 2s5s10s butterfly sizing, and a duration-timing backtest (TLT/IEF/LQD/HYG vs SHY/SGOV); a research and data-sources guide |
-| WIRP (also FEDWATCH, FOMC) | **Fed meeting odds** from 30-day fed funds futures (the FedWatch method): implied rate, cut / hold / hike probabilities and the target-range distribution after every FOMC decision, with the implied policy path |
-| CTD | **Treasury futures basis** for ZT, ZF, ZN, ZB, UB: CME conversion factors, gross / net basis in 32nds, carry, implied repo vs SOFR, cheapest-to-deliver, fair futures price, futures DV01 and hedge ratio. Uses a model basket by default; paste the real deliverables (coupon, maturity, price) for live CTD analysis. Linked from FUT for Treasury and fed funds roots |
-| BMOD | **Rates models & probabilities**: 10-year yield probability cone (MOVE-implied or realized vol, random-walk or forward drift), Diebold–Li dynamic Nelson–Siegel 12-month curve forecast, NY Fed recession probit, Vasicek short-rate model with its no-premium curve, 12-month return odds by tenor, spread-implied vs historical default rates |
 | YAS (also BOND) | **Bond yield & spread analysis**: price ↔ yield, yield to call / worst, Macaulay, modified and effective duration, convexity, DV01, G- and Z-spread to the Treasury curve, key-rate durations, rate-shock table, holding-period return and breakeven, a bond portfolio with immunization check, and a plain-language explanation of every result |
 | CURVE | US Treasury curve: NSS fit, zero and forward curves, curve shifts, compact bond calculator |
 | WEI · GLCO · CRYP | World equity indices by region · commodities · crypto, with 1W/1M/YTD/1Y, 52-week range, session status |
@@ -232,7 +228,7 @@ BOT has been folded into **DESK** (F5). Typing `BOT` still works and opens DESK;
 
 **Design.** The default theme is Neo: graphite cards, amber function codes, teal data. Classic and Agula are still available in `SET`. Type is Inter for text (optical sizing, smoothing on) and JetBrains Mono for numbers (tabular figures, ligatures off), with slightly larger table, label and note sizes; charts use the same two fonts.
 
-New endpoints: `/api/futures/roots`, `/api/futures/curve`, `/api/futures/scan`, `/api/futures/cot?root=CL`, `/api/crypto/derivs`, `/api/geo/radar`. Tests: `node --test tests/engine.test.js tests/engines2.test.js tests/futures.test.js` (DAY: `node --test day.test.js`, BMKT: `node --test bond.test.js rates.test.js`) and `python3 -m pytest tests/test_server.py`.
+New endpoints: `/api/futures/roots`, `/api/futures/curve`, `/api/futures/scan`, `/api/futures/cot?root=CL`, `/api/crypto/derivs`, `/api/geo/radar`. Tests: `node --test tests/engine.test.js tests/engines2.test.js tests/futures.test.js` (DAY: `node --test day.test.js`) and `python3 -m pytest tests/test_server.py`.
 
 **About AI trading agents.** Multi-agent LLM desks (one model proposes, others debate, a judge decides) look convincing but have rarely been validated out of sample. Their debates can reuse the same blind spots, and LLMs may have seen the historical prices they backtest on. DESK keeps the structure but makes every step a transparent rule with stated evidence. It tests the plan only on the half of history it was not chosen on, records every call, and grades it. Treat its output as a structured checklist, not a signal.
 
@@ -322,9 +318,3 @@ GET  /api/bot/strategies  /api/bot/list  /api/bot/{id}  /api/bot/events?since=ms
 POST /api/bot/backtest  /api/bot/sweep       (JSON: symbol, tf, strategy, params, risk, oos_pct)
 POST /api/bot  /api/bot/{id}/start|stop|reset|delete|update|order  /api/bot/kill  /api/bot/import   (x-agula-token if set)
 ```
-
-## BMKT: bond market monitor
-
-New endpoint `/api/bonds` (FRED: Treasury, TIPS, breakevens, Kim–Wright term premium, ICE BofA option-adjusted spreads, OECD long-term rates for 21 sovereigns; cached 2 hours, series that fail are listed in `missing`). The analytics live in `bond_engine.js` (no DOM, runs in Node) and the screen in `screens_bmkt.js`. ICE BofA history on FRED is limited, so spread percentiles are measured over the history FRED serves and the screen says from when. Orientation scores and the backtest describe historical tendencies; they are not forecasts or investment advice.
-
-BMKT also has **Fed odds**, **Futures basis**, **Models & odds** and **Alerts** tabs (WIRP, CTD and BMOD open them directly). Bond alerts trigger on a level or a historical percentile of any BMKT series (curve inversion, HY spread above its 90th percentile, MOVE above 120, …). They are checked every 30 minutes while Agula is open and fire once each time a condition turns true. New endpoint `/api/bonds/fed` returns the ZQ contracts and the FOMC decision calendar (`FOMC_DECISIONS` in `agula_server.py`; 2027 uses the revised tentative schedule of Nov 12, 2026). New futures roots: ZT, ZF, ZB, UB, ZQ. The math lives in `rates_engine.js`.
