@@ -1333,7 +1333,7 @@ def bond_fallback_series(years: int = 5) -> tuple[dict[str, list[list]], list[st
 
 # Sovereign 10-year yields without FRED: the ECB (EU members, "convergence" long-term rates) and the
 # OECD's own SDMX API (everyone else); the US from the Treasury curve. Term premium: the Fed Board.
-ECB_IRS = "https://data-api.ecb.europa.eu/service/data/IRS/M.{areas}.L.L40.CI.0000.EUR.N.Z"
+ECB_IRS = "https://data-api.ecb.europa.eu/service/data/IRS/M.{areas}.L.L40.CI.0000..N.Z"   # any currency: SE and PL report in SEK / PLN
 OECD_FINMARK = "https://sdmx.oecd.org/public/rest/data/OECD.SDD.STES,DSD_STES@DF_FINMARK,/{areas}.M.IRLT.PA....."
 ISO3 = {"US": "USA", "CA": "CAN", "MX": "MEX", "DE": "DEU", "FR": "FRA", "IT": "ITA", "ES": "ESP", "PT": "PRT", "GR": "GRC", "NL": "NLD",
         "IE": "IRL", "GB": "GBR", "CH": "CHE", "SE": "SWE", "NO": "NOR", "PL": "POL", "JP": "JPN", "KR": "KOR", "AU": "AUS", "NZ": "NZL", "ZA": "ZAF"}
@@ -1445,6 +1445,114 @@ def _monthly_avg(series: list[list]) -> list[list]:
     return [[m + "-01", round(sum(v) / len(v), 4)] for m, v in sorted(acc.items())]
 
 
+# Daily benchmark yields and credit spreads that don't come from FRED. These are extra series on top of
+# BOND_SERIES (FRED is never asked for them), so they load on every host.
+BOND_EXTRA = {
+    "EA10AAA": "Euro area 10y govt yield, AAA issuers (ECB curve)", "EA10ALL": "Euro area 10y govt yield, all issuers (ECB curve)",
+    "EA10SPR": "Euro area 10y: all issuers − AAA", "GB5": "UK 5y gilt (BoE zero-coupon)", "GB10": "UK 10y gilt (BoE zero-coupon)",
+    "JP2": "Japan 2y JGB (MOF)", "JP10": "Japan 10y JGB (MOF)", "JP30": "Japan 30y JGB (MOF)",
+    "GZSPREAD": "Gilchrist–Zakrajšek US corporate spread", "EBP": "Excess bond premium", "EBPPROB": "Recession probability (EBP model, 12m ahead)",
+}
+EXTRA_SRC = {"EA10AAA": "ECB", "EA10ALL": "ECB", "EA10SPR": "ECB", "GB5": "Bank of England", "GB10": "Bank of England",
+             "JP2": "Japan MOF", "JP10": "Japan MOF", "JP30": "Japan MOF", "GZSPREAD": "Federal Reserve Board (EBP)",
+             "EBP": "Federal Reserve Board (EBP)", "EBPPROB": "Federal Reserve Board (EBP)"}
+ECB_YC = "https://data-api.ecb.europa.eu/service/data/YC/B.U2.EUR.4F.G_N_A+G_N_C.SV_C_YM.SR_10Y"
+BOE_IADB = "https://www.bankofengland.co.uk/boeapps/database/_iadb-fromshowcolumns.asp"
+MOF_JGB = "https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/"
+FED_EBP = "https://www.federalreserve.gov/econres/notes/feds-notes/ebp_csv.csv"
+BROWSER_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
+
+
+def _wide_csv(text: str, cols: dict[str, str]) -> dict[str, list[list]]:
+    """CSV with a 'Date'/'DATE'/'date' header row somewhere and one column per series: {our_id: header} -> {our_id: [[ISO date, value]]}.
+    Reads dates as YYYY-MM-DD, YYYY/M/D or DD Mon YYYY; skips notes, blanks and '-' cells."""
+    lines = text.lstrip("\ufeff").splitlines()
+    hi = next((i for i, l in enumerate(lines[:60]) if re.match(r'^"?date"?,', l, re.I)), None)
+    if hi is None:
+        raise SourceError("CSV header row (Date, ...) not found")
+    head = [h.strip().strip('"') for h in next(csv.reader([lines[hi]]))]
+    idx = {k: head.index(h) for k, h in cols.items() if h in head}
+    if not idx:
+        raise SourceError(f"CSV has none of the columns {', '.join(cols.values())}")
+    out: dict[str, list[list]] = {k: [] for k in idx}
+    for row in csv.reader(lines[hi + 1:]):
+        if not row:
+            continue
+        d = row[0].strip()
+        try:
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+                iso = d
+            elif re.match(r"^\d{4}/\d{1,2}/\d{1,2}$", d):
+                iso = datetime.strptime(d, "%Y/%m/%d").date().isoformat()
+            elif re.match(r"^\d{1,2} [A-Za-z]{3} \d{4}$", d):
+                iso = datetime.strptime(d, "%d %b %Y").date().isoformat()
+            else:
+                continue
+        except ValueError:
+            continue
+        for k, i in idx.items():
+            try:
+                v = float(row[i])
+            except (IndexError, ValueError):
+                continue
+            if math.isfinite(v):
+                out[k].append([iso, v])
+    return {k: sorted({p[0]: p for p in v}.values()) for k, v in out.items() if v}
+
+
+def ecb_euro_curve(start: str) -> dict[str, list[list]]:
+    """ECB euro-area government yield curves, 10y spot: AAA issuers vs all issuers, and the gap (a euro sovereign credit spread)."""
+    def load():
+        r = http_get(ECB_YC, params={"format": "csvdata", "startPeriod": start}, headers={**UA, "Accept": "text/csv"}, timeout=40, tries=2)
+        got = _sdmx_csv(r.text, area_col="INSTRUMENT_FM")
+        aaa, allc = got.get("G_N_A", []), got.get("G_N_C", [])
+        if not aaa and not allc:
+            raise SourceError("ECB yield-curve file had no 10y rows")
+        m = dict(map(tuple, aaa))
+        return {"EA10AAA": aaa, "EA10ALL": allc, "EA10SPR": [[d, round(v - m[d], 4)] for d, v in allc if d in m]}
+    return {k: v for k, v in cached(f"ecbyc10:{start[:7]}", 12 * 3600, load, persist=True).items() if v}
+
+
+def boe_gilts(start: str) -> dict[str, list[list]]:
+    """Bank of England nominal zero-coupon gilt yields (5y, 10y), daily, from the IADB CSV service."""
+    def load():
+        d0 = datetime.strptime(start, "%Y-%m-%d").strftime("%d/%b/%Y")
+        r = http_get(BOE_IADB, params={"csv.x": "yes", "Datefrom": d0, "Dateto": "now", "SeriesCodes": "IUDSNZC,IUDMNZC",
+                                       "CSVF": "TN", "UsingCodes": "Y", "VPD": "Y", "VFD": "N"}, headers=BROWSER_UA, timeout=40, tries=2)
+        return _wide_csv(r.text, {"GB5": "IUDSNZC", "GB10": "IUDMNZC"})
+    return cached(f"boegilt:{start[:7]}", 12 * 3600, load, persist=True)
+
+
+def mof_jgb(start: str) -> dict[str, list[list]]:
+    """Japan Ministry of Finance JGB benchmark yields (2y, 10y, 30y): the history file (to last month) + the current month."""
+    def load():
+        cols = {"JP2": "2Y", "JP10": "10Y", "JP30": "30Y"}
+        hist = _wide_csv(http_get(MOF_JGB + "historical/jgbcme_all.csv", headers=BROWSER_UA, timeout=60, tries=2).text, cols)
+        try:
+            cur = _wide_csv(http_get(MOF_JGB + "jgbcme.csv", headers=BROWSER_UA, timeout=30, tries=2).text, cols)
+        except Exception:
+            cur = {}
+        out = {}
+        for k in cols:
+            pts = {p[0]: p for p in hist.get(k, []) + cur.get(k, [])}
+            out[k] = [p for d, p in sorted(pts.items()) if d >= start]
+        return {k: v for k, v in out.items() if v}
+    return cached(f"mofjgb:{start[:7]}", 12 * 3600, load, persist=True)
+
+
+def fed_ebp() -> dict[str, list[list]]:
+    """Gilchrist–Zakrajšek spread, excess bond premium and the implied 12-month recession probability (monthly, Fed Board)."""
+    def load():
+        got = _wide_csv(http_get(FED_EBP, headers=BROWSER_UA, timeout=30, tries=2).text, {"GZSPREAD": "gz_spread", "EBP": "ebp", "EBPPROB": "est_prob"})
+        if "EBPPROB" in got:
+            got["EBPPROB"] = [[d, round(v * 100, 2)] for d, v in got["EBPPROB"]]     # probability -> percent
+        return got
+    return cached("fedebp", 24 * 3600, load, persist=True)
+
+
+EXTRA_LOADERS = [("ECB yield curve", ecb_euro_curve), ("Bank of England", boe_gilts), ("Japan MOF", mof_jgb), ("Fed EBP", lambda start: fed_ebp())]
+
+
 FALLBACK_SRC = {"DGS3MO": "US Treasury par curve", "DGS2": "US Treasury par curve", "DGS10": "US Treasury par curve", "DGS30": "US Treasury par curve",
                 "T10Y2Y": "US Treasury par curve", "T10Y3M": "US Treasury par curve", "DFII5": "US Treasury real par curve",
                 "DFII10": "US Treasury real par curve", "T5YIE": "Treasury nominal − real par yield", "T10YIE": "Treasury nominal − real par yield", "T5YIFR": "Treasury nominal − real par yield",
@@ -1471,6 +1579,9 @@ def _bond_load():
                     return
                 sov[c] = {"name": n, "region": r, "series": s, "src": src}
                 st["sov"] = dict(sov)
+            elif sid in BOND_EXTRA:
+                series[sid] = {"label": BOND_EXTRA[sid], "data": _thin(s), "src": src}
+                st["series"] = dict(series)
     ice = [k for k in BOND_SERIES if k.startswith("BAML")]
     fb_errs: list[str] = []
 
@@ -1497,6 +1608,16 @@ def _bond_load():
                 sink("THREEFYTP10", tp, "Federal Reserve Board (Kim–Wright)")
         except Exception as exc:
             fb_errs.append(f"Fed term premium: {type(exc).__name__}")
+        x_start = (date.today() - timedelta(days=5 * 366)).isoformat()
+        def extra(item):                                         # daily non-US benchmarks and public credit spreads
+            name, fn = item
+            try:
+                for sid, data in fn(x_start).items():
+                    sink(sid, data, EXTRA_SRC.get(sid, name))
+            except Exception as exc:
+                fb_errs.append(f"{name}: {type(exc).__name__}: {str(exc)[:80]}")
+        with ThreadPoolExecutor(max_workers=max(1, len(EXTRA_LOADERS)), thread_name_prefix="agula-bond-extra") as ex:
+            list(ex.map(extra, EXTRA_LOADERS))
     fb = threading.Thread(target=fallback, name="agula-bond-fallback", daemon=True)
     fb.start()
     try:
@@ -1513,8 +1634,8 @@ def _bond_load():
     fb.join(150)
     errs += fb_errs
     with st["lock"]:
-        st["missing"] = [i for i in BOND_SERIES if i not in series] + [i for i, (c, _, _) in sov_ids.items() if c not in sov]
-        st["errors"] = errs[:8]
+        st["missing"] = [i for i in list(BOND_SERIES) + list(BOND_EXTRA) if i not in series] + [i for i, (c, _, _) in sov_ids.items() if c not in sov]
+        st["errors"] = errs[:12]
         st["done"], st["finished"] = True, time.time()
         if series or sov:
             p = _disk("bondmkt")
@@ -1567,7 +1688,8 @@ def get_bond_market(wait: float = 6) -> dict:
     return {"series": series, "sovereigns": sov, "missing": missing, "loading": not done, "errors": errors, "fallback": fb_used,
             "fredDown": _FRED_DOWN["until"] > time.time(),
             "asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "source": "FRED (St. Louis Fed): US Treasury, TIPS, breakevens, Kim–Wright term premium, ICE BofA option-adjusted spreads; OECD long-term rates for sovereigns"}
+            "source": "FRED (St. Louis Fed): US Treasury, TIPS, breakevens, Kim–Wright term premium, ICE BofA option-adjusted spreads; OECD long-term rates for sovereigns. "
+                      "ECB, Bank of England and Japan MOF for daily European, UK and Japanese yields; Fed Board for the GZ spread and excess bond premium"}
 
 
 SOURCE_PROBES = [
@@ -1575,9 +1697,12 @@ SOURCE_PROBES = [
     ("FRED API", "https://api.stlouisfed.org/fred/series?series_id=DGS10&file_type=json&api_key=" + (FRED_KEY or "x"), "used when FRED_API_KEY is set"),
     ("US Treasury", f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{date.today().year}/all?type=daily_treasury_yield_curve&field_tdr_date_value={date.today().year}&page=&_format=csv", "CURVE (primary)"),
     ("New York Fed", "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json", "EFFR, SOFR, Fed target range (FRED fallback)"),
-    ("ECB", "https://data-api.ecb.europa.eu/service/data/IRS/M.DE.L.L40.CI.0000.EUR.N.Z?format=csvdata&lastNObservations=1", "EU sovereign yields (FRED fallback)"),
+    ("ECB", "https://data-api.ecb.europa.eu/service/data/IRS/M.DE.L.L40.CI.0000..N.Z?format=csvdata&lastNObservations=1", "EU sovereign yields (FRED fallback), euro-area AAA vs all-issuer curve"),
     ("OECD", "https://sdmx.oecd.org/public/rest/dataflow/OECD.SDD.STES/DSD_STES@DF_FINMARK/latest", "other sovereign yields (FRED fallback)"),
     ("Federal Reserve Board", "https://www.federalreserve.gov/data/three-factor-nominal-term-structure-model.htm", "10y term premium (FRED fallback)"),
+    ("Fed Board EBP", FED_EBP, "GZ credit spread, excess bond premium, recession probability"),
+    ("Bank of England", BOE_IADB + "?csv.x=yes&Datefrom=01/Jan/2026&Dateto=now&SeriesCodes=IUDMNZC&CSVF=TN&UsingCodes=Y&VPD=Y&VFD=N", "UK gilt yields (daily)"),
+    ("Japan MOF", MOF_JGB + "jgbcme.csv", "JGB yields (daily)"),
     ("Yahoo Finance", "https://query1.finance.yahoo.com/v8/finance/chart/%5ETNX?range=5d&interval=1d", "quotes, futures, Fed odds, CURVE last resort"),
 ]
 
@@ -1587,7 +1712,7 @@ def probe_sources(timeout: float = 8) -> list[dict]:
         name, url, used = p
         t0 = time.time()
         try:
-            r = requests.get(url, headers=UA, timeout=timeout)
+            r = requests.get(url, headers=BROWSER_UA if name in ("Bank of England", "Japan MOF", "Fed Board EBP") else UA, timeout=timeout)
             ok = r.status_code < 400 or (name == "FRED API" and r.status_code == 400)   # 400 = reachable, key rejected
             return {"source": name, "ok": ok, "status": r.status_code, "ms": round((time.time() - t0) * 1000), "usedFor": used,
                     "host": url.split("/")[2]}
@@ -2463,7 +2588,11 @@ def api_bonds():
 def api_diag_sources():
     """Can this server reach each data provider? (Answers in under ~10 s.)"""
     with _BOND["lock"]:
-        bond = {"loading": not _BOND["done"], "series": len(_BOND["series"]), "sovereigns": len(_BOND["sov"]), "errors": _BOND["errors"][:4]}
+        by_src: dict[str, int] = defaultdict(int)
+        for v in list(_BOND["series"].values()) + list(_BOND["sov"].values()):
+            by_src[v.get("src") or "?"] += 1
+        bond = {"loading": not _BOND["done"], "series": len(_BOND["series"]), "sovereigns": len(_BOND["sov"]), "bySource": dict(sorted(by_src.items())),
+                "missing": _BOND["missing"][:60], "errors": _BOND["errors"][:8]}
     return {"probes": probe_sources(), "fredApiKey": bool(FRED_KEY), "bondLoader": bond,
             "hint": "If FRED or US Treasury fail here, the host blocks or throttles them: set FRED_API_KEY (free at fred.stlouisfed.org) or run Agula on another host."}
 
@@ -16192,7 +16321,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
   const TABS = [['ov', 'Overview'], ['sov', 'Sovereigns'], ['cr', 'Credit'], ['inf', 'Inflation & real'], ['lab', 'Trade lab'], ['fed', 'Fed odds'], ['basis', 'Futures basis'], ['mod', 'Models & odds'], ['alr', 'Alerts'], ['res', 'Research & tools']];
 
   const fbNames = l => { const n = []; const has = re => (l || []).some(x => re.test(x));
-    if (has(/Treasury/)) n.push('the US Treasury'); if (has(/New York Fed/)) n.push('the New York Fed'); if (has(/^ECB$/)) n.push('the ECB'); if (has(/^OECD$/)) n.push('the OECD'); if (has(/Federal Reserve Board/)) n.push('the Fed Board');
+    if (has(/Treasury/)) n.push('the US Treasury'); if (has(/New York Fed/)) n.push('the New York Fed'); if (has(/^ECB$/)) n.push('the ECB'); if (has(/^OECD$/)) n.push('the OECD'); if (has(/Federal Reserve Board/)) n.push('the Fed Board'); if (has(/Bank of England/)) n.push('the Bank of England'); if (has(/Japan MOF/)) n.push("Japan's MOF");
     return n.length > 1 ? n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1] : n[0] || 'other sources'; };
   APP.register('BMKT', {
     title: 'Bond Market Monitor · sovereigns, credit, inflation, direction', global: true,
@@ -16218,7 +16347,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       this.prep();
       const n = d ? Object.keys(d.series || {}).length + Object.keys(d.sovereigns || {}).length : 0;
       $('#bmSrc').textContent = this.loading ? `Collecting FRED series in the background… ${n} received so far; the screen fills in as they arrive.`
-        : this.d ? `${this.d.fredDown || (this.d.fallback || []).length && !Object.values(this.d.series).some(x => x.src === 'FRED') ? `FRED is not reachable from this server; using ${fbNames(this.d.fallback)} instead. ICE BofA credit spreads exist only on FRED (Credit tab shows an ETF proxy).` : this.d.source + '.'} Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}${this.cv ? '' : ' · Treasury curve unavailable'}`
+        : this.d ? `${this.d.fredDown || (this.d.fallback || []).length && !Object.values(this.d.series).some(x => x.src === 'FRED') ? `FRED is not reachable from this server; using ${fbNames(this.d.fallback)} instead. ICE BofA credit spreads exist only on FRED (Credit tab shows the Gilchrist–Zakrajšek spread, the excess bond premium and an ETF proxy).` : this.d.source + '.'} Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}${this.cv ? '' : ' · Treasury curve unavailable'}`
         : `Bond data unavailable${this.err ? ': ' + this.err.replace(/\.$/, '') : ''}. Treasury curve ${this.cv ? 'loaded' : 'also unavailable'}.`;
       this.show();
       const again = this.loading || !this.d || !this.cv;        // keep trying for whatever is still missing
@@ -16241,7 +16370,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       let j; try { j = await HUB.diagSources(); } catch (e) { box.innerHTML = `<div class="err small">${esc(e.message)}</div>`; return; }
       box.innerHTML = `<table class="tbl"><thead><tr><th>Source</th><th>Host</th><th class="r">Result</th><th class="r">Time</th><th>Used for</th></tr></thead><tbody>${j.probes.map(p =>
         `<tr><td>${esc(p.source)}</td><td class="muted">${esc(p.host)}</td><td class="r ${p.ok ? 'up' : 'down'}">${p.ok ? 'OK' : esc(p.error || 'HTTP ' + p.status)}</td><td class="r">${p.ms} ms</td><td class="muted small">${esc(p.usedFor)}</td></tr>`).join('')}</tbody></table>
-        <p class="small muted">FRED API key set: <b>${j.fredApiKey ? 'yes' : 'no'}</b>. Bond loader: ${j.bondLoader.loading ? 'running' : 'idle'}, ${j.bondLoader.series} US series, ${j.bondLoader.sovereigns} sovereigns${j.bondLoader.errors.length ? ` · last errors: ${esc(j.bondLoader.errors.join('; '))}` : ''}.</p>
+        <p class="small muted">FRED API key set: <b>${j.fredApiKey ? 'yes' : 'no'}</b>. Bond loader: ${j.bondLoader.loading ? 'running' : 'idle'}, ${j.bondLoader.series} series, ${j.bondLoader.sovereigns} sovereigns${j.bondLoader.bySource ? ` (${esc(Object.entries(j.bondLoader.bySource).map(([k, v]) => k + ': ' + v).join(', '))})` : ''}${j.bondLoader.errors.length ? ` · last errors: ${esc(j.bondLoader.errors.join('; '))}` : ''}.</p>
         <p class="small">${esc(j.hint)}</p>`;
     },
     destroy() { clearTimeout(this.retryT); HUB.track('screen', []); },
@@ -16320,7 +16449,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     // ------------------------------------------------------------------ SOVEREIGNS
     sovereigns(body) {
       const sov = this.d ? this.d.sovereigns : {};
-      if (!Object.keys(sov).length) { body.innerHTML = `<div class="empty">Sovereign yields are unavailable: FRED, the ECB and the OECD did not answer${this.loading ? ' yet (still loading)' : ''}. Use <b>Test connections</b> on the Overview tab to see which ones this server can reach.</div>`; return; }
+      if (!Object.keys(sov).length) { body.innerHTML = `<div class="empty">Monthly sovereign yields are unavailable: FRED, the ECB and the OECD did not answer${this.loading ? ' yet (still loading)' : ''}. Use <b>Test connections</b> on the Overview tab to see which ones this server can reach.</div>${this.dailyHtml()}`; this.dailyDraw(); return; }
       const rows = B.sovereigns(sov, 'US'), region = this.sovReg || 'All', shown = rows.filter(r => region === 'All' || r.region === region);
       const regions = ['All', ...new Set(rows.map(r => r.region))];
       const de = rows.find(r => r.code === 'DE'), us = rows.find(r => r.code === 'US'), jp = rows.find(r => r.code === 'JP');
@@ -16328,16 +16457,54 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
         <div class="grid g2">${panel('10-year government bond yields', `<div class="seg mb" id="bmReg">${regions.map(r => `<button data-r="${r}" class="${r === region ? 'on' : ''}">${r}</button>`).join('')}</div>
           <div class="tblwrap"><table class="tbl"><thead><tr><th>Country</th><th class="r">10y</th><th class="r">1m</th><th class="r">1y</th><th class="r">vs UST</th><th class="r">vs Bund</th><th class="r">10y pct</th><th>3 years</th><th class="r">As of</th></tr></thead><tbody>${shown.map((r, i) => `<tr><td>${esc(r.name)}</td><td class="r"><b>${pctS(r.last)}</b></td><td class="r">${chgBpInv(r.d1m)}</td><td class="r">${chgBpInv(r.d1y)}</td><td class="r">${bp(r.spreadBp)}</td><td class="r">${r.code === 'DE' ? '—' : bp(r.vsBundBp)}</td><td class="r">${pctTag(r.pct)}</td><td class="sp"><canvas class="spk" data-i="${i}"></canvas></td><td class="r small muted">${ym(Date.parse(r.date))}</td></tr>`).join('')}</tbody></table></div>`)}
           <div class="stack">${panel('Yield ranking', '<div class="cv"><canvas id="bmSovBar"></canvas></div>')}${panel('Euro-area spreads over German Bunds', '<div class="cv"><canvas id="bmEur"></canvas></div><p class="hint">Periphery spreads are the euro area\'s stress gauge: they widened sharply in 2011–12 and 2020 and compress when the ECB backstops (TPI, OMT, PEPP).</p>')}</div></div>
+        ${this.dailyHtml()}
         ${panel('Reading the sovereign map', `<div class="interp small"><p><b>Level.</b> A 10-year yield ≈ expected average policy rate over 10 years + a term premium. High-yield sovereigns (EM, high-inflation economies) pay for inflation and currency risk; very low yields (Japan, Switzerland) reflect low inflation and, in Japan's case, decades of central-bank yield control.</p>
           <p><b>Spreads vs Bund / UST.</b> Inside the euro area, the spread to Germany is mostly credit and redenomination risk because the currency is shared. Across currencies, a spread mixes credit risk with expected inflation and currency moves: compare on a currency-hedged basis before calling a bond "cheap".</p>
           <p><b>Direction.</b> The 1-year change column shows whether the global rates cycle is synchronized. When most countries move the same way, global factors (US yields, oil, risk appetite) dominate; dispersion means local central banks are diverging, which is where relative-value trades live.</p>
-          <p class="muted">Data: OECD long-term interest rates (monthly averages of 10-year benchmark yields) via FRED; when FRED is unreachable, the ECB's long-term "convergence" rates for EU members, the OECD's own API for the rest and the Treasury 10y for the US (${esc([...new Set(Object.values(sov).map(x => x.src || 'FRED'))].join(', '))} on this load). They arrive with a lag of about one month.</p></div>`)}`;
+          <p class="muted">Monthly table: OECD long-term interest rates (monthly averages of 10-year benchmark yields) via FRED; when FRED is unreachable, the ECB's long-term "convergence" rates for EU members, the OECD's own API for the rest and the Treasury 10y for the US (${esc([...new Set(Object.values(sov).map(x => x.src || 'FRED'))].join(', '))} on this load). They arrive with a lag of about one month; the daily panel above fills the gap.</p></div>`)}`;
       $('#bmReg').addEventListener('click', e => { const b = e.target.closest('[data-r]'); if (!b) return; this.sovReg = b.dataset.r; this.sovereigns(body); });
       body.querySelectorAll('canvas.spk').forEach(c => CK.spark(c, shown[+c.dataset.i].spark, U.last(shown[+c.dataset.i].spark) <= shown[+c.dataset.i].spark[0]));
       const col = CK.colors();
       CK.bars($('#bmSovBar'), { labels: shown.map(r => r.code), values: shown.map(r => r.last), fmt: v => v.toFixed(2) + '%', colors: shown.map(r => r.code === 'US' ? col.accent : r.code === 'DE' ? col.key : col.muted) });
       const deS = sov.DE ? B.clean(sov.DE.series) : [], spr = c => sov[c] ? B.clean(sov[c].series).map(([t, v]) => { const d = B.asOf(deS, t); return d ? [t, (v - d[1]) * 100] : null; }).filter(Boolean) : null;
+      this.dailyDraw();
       CK.xy($('#bmEur'), { series: [['IT', 'Italy'], ['ES', 'Spain'], ['FR', 'France'], ['PT', 'Portugal'], ['GR', 'Greece']].map(([c, n], i) => ({ name: n, data: spr(c), color: col.series[i] })).filter(s => s.data), xFmt: ym, yFmt: v => v.toFixed(0) + 'bp' });
+    },
+
+    // ------------------------------------------------------------------ DAILY BENCHMARKS (non-FRED)
+    /** Daily 10-year benchmarks straight from the issuers' statisticians: US Treasury, ECB curves, Bank of England, Japan MOF. */
+    dailyHtml() {
+      const st = this.st || {}, src = k => this.d && this.d.series[k] ? this.d.series[k].src : '';
+      const R = [['DGS10', 'US 10y Treasury'], ['EA10AAA', 'Euro area 10y, AAA curve (≈ Bund)'], ['EA10ALL', 'Euro area 10y, all issuers'], ['GB10', 'UK 10y gilt (zero-coupon)'], ['GB5', 'UK 5y gilt (zero-coupon)'],
+        ['JP2', 'Japan 2y JGB'], ['JP10', 'Japan 10y JGB'], ['JP30', 'Japan 30y JGB']].filter(([k]) => st[k]);
+      if (R.length < 2) return '';
+      const sp = (a, b) => st[a] && st[b] ? bp((st[a].last - st[b].last) * 100) : '—';
+      return panel('Daily benchmark yields (no one-month lag)', `<div class="kvgrid c5 strip">${kv('UST − euro AAA', sp('DGS10', 'EA10AAA'))}${kv('Gilt − UST', sp('GB10', 'DGS10'))}${kv('UST − JGB', sp('DGS10', 'JP10'))}${kv('JGB 30y − 2y', sp('JP30', 'JP2'))}${kv('Euro all − AAA', st.EA10SPR ? bp(st.EA10SPR.last * 100) : '—')}</div>
+        <div class="grid g2"><div class="tblwrap"><table class="tbl"><thead><tr><th>Benchmark</th><th class="r">Yield</th><th class="r">1w</th><th class="r">1m</th><th class="r">1y</th><th class="r">Pct</th><th class="r">Date</th><th>Source</th></tr></thead><tbody>${R.map(([k, n]) =>
+          `<tr><td>${esc(n)}</td><td class="r"><b>${pctS(st[k].last)}</b></td><td class="r">${chgBpInv(st[k].d1w)}</td><td class="r">${chgBpInv(st[k].d1m)}</td><td class="r">${chgBpInv(st[k].d1y)}</td><td class="r">${pctTag(st[k].pct)}</td><td class="r small muted">${esc(st[k].date)}</td><td class="small muted">${esc(src(k))}</td></tr>`).join('')}</tbody></table></div>
+        <div class="cv"><canvas id="bmDaily"></canvas></div></div>
+        <p class="hint">The ECB AAA curve is fitted to AAA-rated euro government bonds, so it tracks Bunds closely; "all issuers" adds Italy, Spain, France and the rest, and the gap between them is a daily euro sovereign-credit gauge. BoE yields are fitted zero-coupon rates, not a single bond's yield. JGB yields: Japan Ministry of Finance benchmark rates. Percentiles use the last 5 years.</p>`);
+    },
+    dailyDraw() {
+      const c = $('#bmDaily'); if (!c) return;
+      const col = CK.colors(), ks = [['DGS10', 'US'], ['EA10AAA', 'Euro AAA'], ['GB10', 'UK'], ['JP10', 'Japan']], cut = Date.now() - 3 * 365.25 * 864e5;
+      CK.xy(c, { series: ks.map(([k, n], i) => ({ name: n + ' 10y', data: this.ser(k).filter(p => p[0] >= cut), color: col.series[i] })).filter(x => x.data.length), xFmt: ym, yFmt: v => v.toFixed(1) + '%' });
+    },
+
+    // ------------------------------------------------------------------ PUBLIC CREDIT GAUGES (non-FRED)
+    /** Gilchrist–Zakrajšek spread, excess bond premium, its recession probability, and the euro sovereign all − AAA gap. */
+    pubCreditHtml() {
+      const st = this.st || {}, gz = st.GZSPREAD, ebp = st.EBP, pr = st.EBPPROB, ea = st.EA10SPR;
+      if (!gz && !ebp && !ea) return '';
+      const tone = ebp ? (ebp.last > 0.5 ? 'elevated: bond investors are demanding more than default risk justifies, which has preceded slowdowns' : ebp.last < -0.25 ? 'negative: risk appetite is strong and credit is priced richly' : 'near normal') : '';
+      return panel('Credit spreads from public sources (Federal Reserve Board, ECB)', `<div class="kvgrid c5 strip">${kv('GZ spread', gz ? (gz.last * 100).toFixed(0) + 'bp <small>' + chgBpInv(gz.d1y) + ' 1y</small>' : '—')}${kv('Excess bond premium', ebp ? (ebp.last * 100).toFixed(0) + 'bp <small>' + chgBpInv(ebp.d1y) + ' 1y</small>' : '—')}${kv('Default-risk part (GZ − EBP)', gz && ebp ? ((gz.last - ebp.last) * 100).toFixed(0) + 'bp' : '—')}${kv('Recession prob. (12m)', pr ? pr.last.toFixed(0) + '%' : '—')}${kv('Euro govt all − AAA', ea ? (ea.last * 100).toFixed(0) + 'bp' : '—')}</div>
+        <div class="grid g2"><div><div class="cv"><canvas id="bmGz"></canvas></div><p class="hint">${gz ? `As of ${esc(gz.date)} (monthly, about a month behind). ` : ''}The GZ spread averages the spreads of individual US corporate bonds over synthetic Treasuries with the same cash flows. Gilchrist &amp; Zakrajšek (2012) split it into expected default risk and the excess bond premium (EBP), which is ${tone || 'the part not explained by default risk'}. The recession probability is their model's 12-month-ahead estimate from the EBP.</p></div>
+        <div><div class="cv"><canvas id="bmEaSpr"></canvas></div><p class="hint">Euro area 10y government yield fitted on all issuers minus the AAA-only curve (ECB, daily): it widens when Italian, Spanish and French bonds sell off against Germany and the Netherlands.</p></div></div>`);
+    },
+    pubCreditDraw() {
+      const col = CK.colors(), a = $('#bmGz'), b = $('#bmEaSpr');
+      if (a) CK.xy(a, { series: [{ name: 'GZ spread (%)', data: this.ser('GZSPREAD'), color: col.accent }, { name: 'Excess bond premium (%)', data: this.ser('EBP'), color: col.down, fill: true }].filter(x => x.data.length), hlines: [{ y: 0, color: col.dim }], xFmt: ym, yFmt: v => v.toFixed(1) });
+      if (b) CK.xy(b, { series: [{ name: 'Euro all − AAA 10y (bp)', data: this.ser('EA10SPR').map(p => [p[0], p[1] * 100]), color: col.key, fill: true }].filter(x => x.data.length), xFmt: ym, yFmt: v => v.toFixed(0) });
     },
 
     // ------------------------------------------------------------------ CREDIT
@@ -16348,8 +16515,10 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
         : this.loading ? 'FRED is still sending series; ICE BofA spreads may arrive in a moment (the screen refreshes by itself).'
         : `FRED did not return the ICE BofA option-adjusted spreads${errs.length ? ` (${esc(errs.slice(0, 2).join('; '))})` : ''}. Since April 2026 FRED publishes only the last 3 years of ICE data, under ICE's license; the server now asks for exactly that window and retries on each refresh.`;
       body.innerHTML = `<div class="panel"><div class="small"><b class="key">Credit spreads unavailable.</b> ${why} <button class="btn sm ghost" id="bmCrDiag">Test connections</button></div><div id="bmCrDiagBox"></div></div>
+        ${this.pubCreditHtml()}
         ${panel('Credit proxy from bond ETFs (Yahoo): credit ETF minus duration-matched Treasury ETF', '<div id="bmCrPx"><div class="empty small">Loading ETF history…</div></div>')}`;
       $('#bmCrDiag').onclick = () => this.diag($('#bmCrDiagBox'));
+      this.pubCreditDraw();
       const PAIRS = [['HYG', 'IEI', 'High yield vs 3–7y Treasuries'], ['JNK', 'IEI', 'High yield (SPDR) vs 3–7y Treasuries'], ['LQD', 'IEF', 'IG corporates vs 7–10y Treasuries'], ['VCSH', 'SHY', 'Short IG vs 1–3y Treasuries'], ['EMB', 'IEF', 'EM sovereigns (USD) vs 7–10y Treasuries']];
       const syms = [...new Set(PAIRS.flat().filter(x => /^[A-Z]+$/.test(x) && x.length <= 4))];
       const got = await Promise.allSettled(syms.map(x => HUB.history(x, '1D'))), H = {};
@@ -16371,13 +16540,14 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       CK.xy($('#bmCrCh'), { series: rows.map((r, i) => ({ name: `${r.a}/${r.b} (start = 100)`, data: r.r, color: cs[i % cs.length] })), xFmt: ym, yFmt: v => v.toFixed(0) });
     },
     credit(body) {
-      const st = this.st, rows = CREDIT.map(([k, n, grp, dur]) => st[k] ? { k, n, grp, dur, ...st[k], be: B.creditBreakeven(st[k].last, dur) } : null).filter(Boolean);
+      const st = this.st, rows = CREDIT.map(([k, n, grp, dur]) => st[k] ? { k, grp, dur, ...st[k], n, be: B.creditBreakeven(st[k].last, dur) } : null).filter(Boolean);
       if (!rows.length) return this.creditProxy(body);
       const ccc = st.BAMLH0A3HYC, bb = st.BAMLH0A1HYBB, bbb = st.BAMLC0A4CBBB, hy = st.BAMLH0A0HYM2, ig = st.BAMLC0A0CM;
       body.innerHTML = `<div class="kvgrid c5 strip">${kv('IG OAS', ig ? (ig.last * 100).toFixed(0) + 'bp' : '—')}${kv('HY OAS', hy ? (hy.last * 100).toFixed(0) + 'bp' : '—')}${kv('HY − IG', hy && ig ? ((hy.last - ig.last) * 100).toFixed(0) + 'bp' : '—')}${kv('BB − BBB (crossover)', bb && bbb ? ((bb.last - bbb.last) * 100).toFixed(0) + 'bp' : '—')}${kv('CCC ÷ BB', ccc && bb ? (ccc.last / bb.last).toFixed(2) + '×' : '—')}
         ${kv('IG yield', st.BAMLC0A0CMEY ? pctS(st.BAMLC0A0CMEY.last) : '—')}${kv('HY yield', st.BAMLH0A0HYM2EY ? pctS(st.BAMLH0A0HYM2EY.last) : '—')}${kv('HY spread share of yield', hy && st.BAMLH0A0HYM2EY ? U.fmtPct(hy.last / st.BAMLH0A0HYM2EY.last, 0, false) : '—')}${kv('EM corp OAS', st.BAMLEMCBPIOAS ? (st.BAMLEMCBPIOAS.last * 100).toFixed(0) + 'bp' : '—')}${kv('Euro HY OAS', st.BAMLHE00EHYIOAS ? (st.BAMLHE00EHYIOAS.last * 100).toFixed(0) + 'bp' : '—')}</div>
         ${panel('Spread ladder by rating (option-adjusted spread over Treasuries)', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Index</th><th></th><th class="r">OAS</th><th class="r">1w</th><th class="r">1m</th><th class="r">3m</th><th class="r">1y</th><th class="r">Range (history)</th><th class="r">Percentile</th><th class="r">z</th><th class="r">Dur.≈</th><th class="r">1y breakeven widening</th></tr></thead><tbody>${rows.map(r => `<tr><td><b>${esc(r.n)}</b></td><td class="muted small">${r.grp}</td><td class="r"><b>${(r.last * 100).toFixed(0)}bp</b></td><td class="r">${chgBpInv(r.d1w)}</td><td class="r">${chgBpInv(r.d1m)}</td><td class="r">${chgBpInv(r.d3m)}</td><td class="r">${chgBpInv(r.d1y)}</td><td class="r small muted">${(r.min * 100).toFixed(0)}–${(r.max * 100).toFixed(0)}bp</td><td class="r">${pctTag(r.pct)}</td><td class="r">${isFinite(r.z) ? U.fmtSigned(r.z, 1) : '—'}</td><td class="r muted">${r.dur}</td><td class="r">${isFinite(r.be) ? r.be.toFixed(0) + 'bp' : '—'}</td></tr>`).join('')}</tbody></table></div>
           <p class="hint">Percentile and z-score are measured over the history FRED serves for each index (from ${esc(rows[0].from)}; ICE limits how far back FRED publishes). Breakeven widening = spread ÷ duration: how far the spread can widen over a year before the extra yield over Treasuries is lost. Durations are approximate index figures.</p>`)}
+        ${this.pubCreditHtml()}
         <div class="grid g2">${panel('High yield by rating', '<div class="cv"><canvas id="bmHy"></canvas></div>')}${panel('Investment grade by rating', '<div class="cv"><canvas id="bmIg"></canvas></div>')}</div>
         ${panel('How credit investors read this', `<div class="interp small"><p><b>Spread = expected default loss + a risk premium.</b> Historically, realized default losses explain only part of corporate spreads, especially for investment grade (the "credit spread puzzle"): much of the spread pays for liquidity, tail risk and the tendency of defaults to cluster in recessions.</p>
           <p><b>Tight vs wide.</b> Low spread percentiles leave little cushion: the breakeven column shows how small a widening wipes out a year of carry. Wide spreads have historically been followed by better excess returns, but they widen most exactly when the economy turns, so the entry point matters.</p>
@@ -16385,6 +16555,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
           <p><b>Leading indicator.</b> Gilchrist &amp; Zakrajšek (2012) split spreads into expected default and an "excess bond premium"; a rising premium has predicted slower growth and lower equity returns.</p></div>`)}`;
       const col = CK.colors(), mk = ks => ks.map(([k, n], i) => ({ name: n, data: this.ser(k), color: col.series[i] })).filter(s => s.data.length);
       CK.xy($('#bmHy'), { series: mk([['BAMLH0A1HYBB', 'BB'], ['BAMLH0A2HYB', 'B'], ['BAMLH0A3HYC', 'CCC']]), xFmt: ym, yFmt: v => v.toFixed(1) + '%' });
+      this.pubCreditDraw();
       CK.xy($('#bmIg'), { series: mk([['BAMLC0A1CAAA', 'AAA'], ['BAMLC0A2CAA', 'AA'], ['BAMLC0A3CA', 'A'], ['BAMLC0A4CBBB', 'BBB']]), xFmt: ym, yFmt: v => v.toFixed(2) + '%' });
     },
 

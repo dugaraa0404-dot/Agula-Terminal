@@ -9,7 +9,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 os.environ.setdefault("AGULA_DATA_DIR", "/tmp/agula_test_data")
 import agula_server as S  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-REAL_FED_TP, REAL_SOV_FB = S.fed_term_premium, S.sovereign_fallback
+REAL_FED_TP, REAL_SOV_FB, REAL_EXTRA = S.fed_term_premium, S.sovereign_fallback, list(S.EXTRA_LOADERS)
 
 
 def _frame(rows, cols):
@@ -247,6 +247,7 @@ def _no_external_bond_fallbacks(monkeypatch):
     """Bond tests must never reach the ECB, OECD or Fed sites; tests that need them patch these again."""
     monkeypatch.setattr(S, "sovereign_fallback", lambda start: ({}, []))
     monkeypatch.setattr(S, "fed_term_premium", lambda start: [])
+    monkeypatch.setattr(S, "EXTRA_LOADERS", [])
 
 
 def _bond_reset():
@@ -426,6 +427,94 @@ def test_sovereigns_without_fred(client, monkeypatch):
     assert sv["DE"]["src"] == "ECB" and sv["JP"]["src"] == "OECD" and sv["JP"]["region"] == "Asia-Pacific"
     assert sv["US"]["series"] == [["2026-11-01", 4.1], ["2026-12-01", 4.1]]
     assert j["series"]["THREEFYTP10"]["data"][-1][1] == 0.71 and "ECB" in j["fallback"]
+    _bond_reset()
+
+
+class _R:
+    def __init__(self, t): self.text = t
+
+
+# Layouts below are trimmed copies of the live files (fetched 2026-12-11).
+KW_CSV = ('"Data on the nominal term structure model from Kim and Wright 2005-33 FEDS paper."\n"All rates are in percentage points."\n'
+          'Mnemonics,"",""\nTHREEFYTPxx00.B,,Term premium on an xx year zero coupon bond\n\n\n'
+          'Date,THREEFF1000.B,THREEFFTP1000.B,THREEFY1000.B,THREEFYTP0900.B,THREEFYTP1000.B\n'
+          '2026-12-03,5.66,0.9,4.4,0.61,0.6512\n2026-12-04,5.61,0.88,4.38,0.6,0.6401\n')
+MOF_HIST = ('Interest Rate,,,,,,,,,,,,,,,(Unit : %)\nDate,1Y,2Y,3Y,4Y,5Y,6Y,7Y,8Y,9Y,10Y,15Y,20Y,25Y,30Y,40Y\n'
+            '1974/9/24,10.327,9.362,8.83,8.515,8.348,8.29,8.24,8.121,8.127,-,-,-,-,-,-\n'
+            '2026/11/30,1.685,1.804,1.85,1.988,2.087,2.177,2.294,2.429,2.566,2.71,3.289,3.612,3.925,3.944,4.053\n')
+MOF_CUR = ('Interest Rate (December 2026),,,,,,,,,,,,,,,(Unit : %)\nDate,1Y,2Y,3Y,4Y,5Y,6Y,7Y,8Y,9Y,10Y,15Y,20Y,25Y,30Y,40Y\n'
+           '2026/12/1,1.678,1.81,1.871,2.012,2.117,2.2,2.311,2.446,2.581,2.724,3.3,3.625,3.935,3.937,4.035\n,,,,,,,,,,,,,,,\n'
+           '"  If you cannot download the latest csv data, please clear the browser cache and download again.",,,,,,,,,,,,,,,\n')
+BOE_CSV = "DATE,IUDMNZC,IUDSNZC\n02 Nov 2026,5.1815,4.8059\n03 Nov 2026,5.2314,4.8493\n"
+EBP_CSV = "date,gz_spread,ebp,est_prob\n2026-09-01,0.9268840791980548,-0.3833567205698455,0.09240043582440008\n2026-10-01,1.0045612268832755,-0.26533114775416333,0.11939321668604688\n"
+ECB_YC_CSV = ("KEY,FREQ,REF_AREA,CURRENCY,PROVIDER_FM,INSTRUMENT_FM,PROVIDER_FM_ID,DATA_TYPE_FM,TIME_PERIOD,OBS_VALUE,OBS_STATUS\n"
+              "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y,B,U2,EUR,4F,G_N_A,SV_C_YM,SR_10Y,2026-12-08,3.21,A\n"
+              "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y,B,U2,EUR,4F,G_N_A,SV_C_YM,SR_10Y,2026-12-09,3.23020209,A\n"
+              "YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_10Y,B,U2,EUR,4F,G_N_C,SV_C_YM,SR_10Y,2026-12-09,3.79991306,A\n")
+
+
+def _fake_get(files, urls=None):
+    def fake(url, **k):
+        if urls is not None:
+            urls.append((url, k.get("params")))
+        for key, txt in files.items():
+            if key in url:
+                return _R(txt)
+        raise AssertionError("unexpected URL " + url)
+    return fake
+
+
+def test_fed_term_premium_real_kim_wright_layout(monkeypatch):
+    page = '<p><a href="/data/yield-curve-tables/feds200533.csv">CSV</a></p>'
+    monkeypatch.setattr(S, "http_get", _fake_get({".htm": page, "feds200533.csv": KW_CSV}))
+    monkeypatch.setattr(S, "_CACHE", {}); monkeypatch.setattr(S, "_disk", lambda key: None)
+    assert REAL_FED_TP("2026-01-01") == [["2026-12-03", 0.6512], ["2026-12-04", 0.6401]]   # THREEFYTP1000.B, not the forward premium
+
+
+def test_wide_csv_dates_and_junk():
+    got = S._wide_csv(MOF_CUR, {"JP10": "10Y", "JP30": "30Y"})
+    assert got == {"JP10": [["2026-12-01", 2.724]], "JP30": [["2026-12-01", 3.937]]}
+    assert S._wide_csv(BOE_CSV, {"GB10": "IUDMNZC"}) == {"GB10": [["2026-11-02", 5.1815], ["2026-11-03", 5.2314]]}
+    with pytest.raises(S.SourceError):
+        S._wide_csv("a,b\n1,2\n", {"X": "b"})
+
+
+def test_extra_loaders_parse_live_layouts(monkeypatch):
+    urls = []
+    monkeypatch.setattr(S, "http_get", _fake_get({"jgbcme_all.csv": MOF_HIST, "jgbcme.csv": MOF_CUR, "bankofengland": BOE_CSV,
+                                                  "ebp_csv": EBP_CSV, "data-api.ecb": ECB_YC_CSV}, urls))
+    monkeypatch.setattr(S, "_CACHE", {}); monkeypatch.setattr(S, "_disk", lambda key: None)
+    jp = S.mof_jgb("2020-01-01")
+    assert jp["JP10"] == [["2026-11-30", 2.71], ["2026-12-01", 2.724]] and jp["JP2"][-1] == ["2026-12-01", 1.81]
+    gb = S.boe_gilts("2026-11-01")
+    assert gb["GB5"][0] == ["2026-11-02", 4.8059]
+    assert any(p and p.get("Datefrom") == "01/Nov/2026" for u, p in urls)
+    eb = S.fed_ebp()
+    assert eb["EBP"][-1] == ["2026-10-01", -0.26533114775416333] and eb["EBPPROB"][-1] == ["2026-10-01", 11.94]
+    ea = S.ecb_euro_curve("2021-12-01")
+    assert ea["EA10SPR"] == [["2026-12-09", round(3.79991306 - 3.23020209, 4)]] and len(ea["EA10AAA"]) == 2
+
+
+def test_ecb_sovereigns_any_currency():
+    assert "0000..N.Z" in S.ECB_IRS                              # SE reports in SEK, PL in PLN: a EUR-only key drops them
+
+
+def test_bond_extras_flow_into_endpoint(client, monkeypatch):
+    import requests as rq
+    monkeypatch.setattr(S, "fred_batch", lambda *a, **k: (_ for _ in ()).throw(rq.ConnectionError("blocked")))
+    monkeypatch.setattr(S, "_disk", lambda key: None); monkeypatch.setattr(S, "_CACHE", {})
+    monkeypatch.setattr(S, "bond_fallback_series", lambda years=5: ({}, []))
+    monkeypatch.setattr(S, "EXTRA_LOADERS", [("Japan MOF", lambda start: {"JP10": [["2026-12-01", 2.724]]}),
+                                             ("Fed EBP", lambda start: {"EBP": [["2026-10-01", -0.27]]}),
+                                             ("Bank of England", lambda start: (_ for _ in ()).throw(S.SourceError("403")))])
+    _bond_reset()
+    S._bond_kick(); S._BOND["thread"].join(10)
+    j = client.get("/api/bonds").json()
+    assert j["series"]["JP10"]["src"] == "Japan MOF" and j["series"]["EBP"]["src"] == "Federal Reserve Board (EBP)"
+    assert "GB10" in j["missing"] and any("Bank of England" in e for e in j["errors"])
+    monkeypatch.setattr(S, "probe_sources", lambda timeout=8: [])
+    d = client.get("/api/diag/sources").json()["bondLoader"]
+    assert d["bySource"]["Japan MOF"] == 1 and "GB10" in d["missing"]
     _bond_reset()
 
 

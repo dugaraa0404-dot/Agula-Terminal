@@ -164,6 +164,22 @@ S.treasury_year = lambda year: (_ for _ in ()).throw(RuntimeError("offline"))
 S.treasury_real_year = lambda year: (_ for _ in ()).throw(RuntimeError("offline"))
 S.sovereign_fallback = lambda start: ({}, ["offline"])
 S.fed_term_premium = lambda start: []
+EXTRA_LEVEL = {"EA10AAA": 2.7, "EA10ALL": 3.3, "GB5": 4.1, "GB10": 4.5, "JP2": 1.0, "JP10": 1.7, "JP30": 3.2}
+def _fake_extra(start):
+    out = {k: fake_fred(k) for k in EXTRA_LEVEL}
+    for k, lvl in EXTRA_LEVEL.items():
+        sh = lvl - out[k][-1][1]; out[k] = [[d, round(v + sh, 4)] for d, v in out[k]]
+    aaa = dict(map(tuple, out["EA10AAA"])); out["EA10SPR"] = [[d, round(v - aaa[d], 4)] for d, v in out["EA10ALL"] if d in aaa]
+    m = pd.date_range(end=pd.Timestamp.today().normalize() - pd.offsets.MonthBegin(2), periods=240, freq="MS")
+    out["GZSPREAD"] = [[d.strftime("%Y-%m-%d"), round(1.6 + 0.5 * np.sin(i / 20), 4)] for i, d in enumerate(m)]
+    out["EBP"] = [[d.strftime("%Y-%m-%d"), round(-0.1 + 0.4 * np.sin(i / 15), 4)] for i, d in enumerate(m)]
+    out["EBPPROB"] = [[d.strftime("%Y-%m-%d"), round(15 + 10 * np.sin(i / 15), 2)] for i, d in enumerate(m)]
+    return out
+S.EXTRA_LOADERS = [("synthetic extras", _fake_extra)]
+if os.environ.get("E2E_NO_FRED"):                     # simulate a host that can't reach FRED: ICE spreads missing
+    S.fred_series = lambda sid, start=None: (_ for _ in ()).throw(RuntimeError("offline"))
+    S.bond_fallback_series = lambda years=5: ({k: fake_fred(k) for k in ("DGS3MO", "DGS2", "DGS10", "DGS30", "T10Y2Y", "T10Y3M", "DFII5", "DFII10", "T5YIE", "T10YIE")}, [])
+    S.sovereign_fallback = lambda start: ({c: (fake_fred(f"IRLTLT01{c}M156N"), "ECB" if c in S.ECB_AREAS else "OECD") for c in SOV_LEVEL if c != "US"}, [])
 S.nyfed_rates = lambda days=0: {"EFFR": fake_fred("EFFR"), "SOFR": fake_fred("SOFR"), "DFEDTARL": fake_fred("DFEDTARL"), "DFEDTARU": fake_fred("DFEDTARU")}
 
 
