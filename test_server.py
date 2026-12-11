@@ -390,3 +390,64 @@ def test_bonds_fed_endpoint(client, monkeypatch):
     assert "2027-01-27" in j["decisions"] and "2027-10-27" not in j["decisions"]
     assert all(a < b for a, b in zip(j["decisions"], j["decisions"][1:]))
     assert {"ZT", "ZF", "ZB", "UB", "ZQ"} <= set(S.FUT_ROOTS)
+
+
+# ---------------------------------------------------------------- money markets (MMKT)
+class _Resp:
+    def __init__(self, text=None, js=None):
+        self.text, self._js = text or "", js
+
+    def json(self):
+        return self._js
+
+
+def _mm_fake_get(url, params=None, timeout=20, tries=3, headers=None):
+    p = params or {}
+    if "secured/all" in url and "unsecured" not in url:
+        return _Resp(js={"refRates": [
+            {"effectiveDate": "2026-12-09", "type": "SOFR", "percentRate": 3.66, "percentPercentile1": 3.60, "percentPercentile25": 3.63, "percentPercentile75": 3.70, "percentPercentile99": 3.85, "volumeInBillions": 2900},
+            {"effectiveDate": "2026-12-10", "type": "SOFR", "percentRate": 3.68, "percentPercentile1": 3.61, "percentPercentile25": 3.64, "percentPercentile75": 3.71, "percentPercentile99": 3.90, "volumeInBillions": 2950},
+            {"effectiveDate": "2026-12-10", "type": "TGCR", "percentRate": 3.65}]})
+    if "unsecured/all" in url:
+        return _Resp(js={"refRates": [{"effectiveDate": "2026-12-10", "type": "EFFR", "percentRate": 3.64, "targetRateFrom": 3.50, "targetRateTo": 3.75}]})
+    if "reverserepo" in url:
+        return _Resp(js={"repo": {"operations": [{"operationDate": "2026-12-10", "totalAmtAccepted": 12_500_000_000}]}})
+    if "data-api.ecb" in url:
+        return _Resp(text="KEY,FREQ,TIME_PERIOD,OBS_VALUE\nEST.B.EU000A2X2A25.WT,B,2026-12-09,1.927\nEST.B.EU000A2X2A25.WT,B,2026-12-10,1.930\n")
+    if "bankofengland" in url:
+        return _Resp(text="DATE,IUDSOIA,IUDBEDR\n09 Dec 2026,3.4712,3.5\n10 Dec 2026,3.4705,3.5\n")
+    if "stat-search.boj" in url:
+        return _Resp(js={"STATUS": 200, "NEXTPOSITION": None, "RESULTSET": [{"SERIES_CODE": "STRDCLUCON", "VALUES": {"SURVEY_DATES": [20261209, 20261210], "VALUES": [1.227, None]}}]})
+    if "treasury.gov" in url:
+        return _Resp(text="Date,1 Mo,3 Mo,10 Yr\n12/10/2026,3.70,3.68,4.10\n")
+    raise AssertionError(url)
+
+
+def test_money_markets_parses_every_source(client, monkeypatch):
+    monkeypatch.setattr(S, "http_get", _mm_fake_get)
+    S._CACHE.pop("mm:v1", None)
+    monkeypatch.setattr(S, "_disk", lambda k: None)
+    r = client.get("/api/mm")
+    assert r.status_code == 200, r.text
+    s = r.json()["series"]
+    assert s["SOFR"][-1] == ["2026-12-10", 3.68] and s["SOFR_p99"][-1][1] == 3.90 and s["SOFR_VOL"][-1][1] == 2950
+    assert s["TGCR"] and s["EFFR"][-1][1] == 3.64 and s["FED_HI"][-1][1] == 3.75
+    assert s["RRP"] == [["2026-12-10", 12.5]]
+    assert s["ESTR"][-1] == ["2026-12-10", 1.93] and s["ECB_DFR"]
+    assert s["SONIA"][-1] == ["2026-12-10", 3.4705] and s["BOE_BANK"][-1][1] == 3.5
+    assert s["TONA"] == [["2026-12-09", 1.227]], "nulls are skipped"
+    assert s["BILL1M"][-1] == ["2026-12-10", 3.70]
+    assert r.json()["errors"] == []
+
+
+def test_money_markets_survives_a_failed_source(client, monkeypatch):
+    def flaky(url, **kw):
+        if "bankofengland" in url:
+            return _Resp(text="<html><body>Blocked</body></html>")
+        return _mm_fake_get(url, **kw)
+    monkeypatch.setattr(S, "http_get", flaky)
+    S._CACHE.pop("mm:v1", None)
+    monkeypatch.setattr(S, "_disk", lambda k: None)
+    j = client.get("/api/mm").json()
+    assert "SONIA" not in j["series"] and "SOFR" in j["series"]
+    assert any("Bank of England" in e for e in j["errors"])

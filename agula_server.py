@@ -1334,6 +1334,266 @@ FALLBACK_SRC = {"DGS3MO": "US Treasury par curve", "DGS2": "US Treasury par curv
                 "EFFR": "New York Fed", "SOFR": "New York Fed", "DFEDTARL": "New York Fed", "DFEDTARU": "New York Fed"}
 
 
+# -----------------------------------------------------------------------------
+# Money markets (MMKT): overnight benchmark rates and funding gauges, straight from
+# the central banks, no FRED. New York Fed (SOFR with its percentiles and volume,
+# BGCR, TGCR, EFFR, OBFR, target range, ON RRP take-up), ECB (€STR with its 25th and
+# 75th percentiles, deposit facility rate), Bank of England (SONIA, Bank Rate) and
+# Bank of Japan (uncollateralized overnight call rate, the TONA). Every source loads
+# on its own: one that fails is listed in "errors" and the rest still answer.
+# -----------------------------------------------------------------------------
+ECB_API = "https://data-api.ecb.europa.eu/service/data"
+BOE_IADB = "https://www.bankofengland.co.uk/boeapps/database/_iadb-fromshowcolumns.asp"
+BOJ_API = "https://www.stat-search.boj.or.jp/api/v1/getDataCode"
+BROWSER_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+              "Accept": "text/csv,application/json,text/plain,*/*"}
+# Bank of Japan policy rate (the target for the uncollateralized overnight call rate), by the
+# date it took effect. The BoJ's API has no clean policy-rate series, so this table is kept by
+# hand: add a row after each change. The screen warns when TONA drifts away from it for weeks.
+BOJ_POLICY = [("2016-02-16", -0.10), ("2024-03-21", 0.05), ("2024-08-01", 0.25), ("2025-01-27", 0.50),
+              ("2025-12-22", 0.75), ("2026-06-17", 1.00), ("2026-09-22", 1.25)]
+BOJ_POLICY_CHECKED = "2026-12-11"
+
+
+def _mm_nyfed(days: int) -> dict[str, list[list]]:
+    start, end = (date.today() - timedelta(days=days)).isoformat(), date.today().isoformat()
+    out: dict[str, list[list]] = {}
+    pct_fields = (("p1", "percentPercentile1"), ("p25", "percentPercentile25"), ("p75", "percentPercentile75"), ("p99", "percentPercentile99"))
+    for path in ("secured/all", "unsecured/all"):
+        r = http_get(f"{NYFED}/{path}/search.json", params={"startDate": start, "endDate": end}, timeout=25, tries=2)
+        for x in sorted(r.json().get("refRates", []), key=lambda x: x.get("effectiveDate", "")):
+            d, kind = x.get("effectiveDate"), str(x.get("type") or "").upper()
+            if not d or kind not in ("SOFR", "BGCR", "TGCR", "EFFR", "OBFR"):
+                continue
+            try:
+                out.setdefault(kind, []).append([d, float(x["percentRate"])])
+            except (KeyError, TypeError, ValueError):
+                continue
+            for key, f in pct_fields:
+                if x.get(f) is not None:
+                    try:
+                        out.setdefault(f"{kind}_{key}", []).append([d, float(x[f])])
+                    except (TypeError, ValueError):
+                        pass
+            if x.get("volumeInBillions") is not None:
+                try:
+                    out.setdefault(f"{kind}_VOL", []).append([d, float(x["volumeInBillions"])])
+                except (TypeError, ValueError):
+                    pass
+            if kind == "EFFR":
+                try:
+                    out.setdefault("FED_LO", []).append([d, float(x["targetRateFrom"])])
+                    out.setdefault("FED_HI", []).append([d, float(x["targetRateTo"])])
+                except (KeyError, TypeError, ValueError):
+                    pass
+    if not out.get("SOFR") and not out.get("EFFR"):
+        raise SourceError("The New York Fed's reference-rate API returned no data.")
+    return out
+
+
+def _mm_nyfed_rrp(days: int) -> list[list]:
+    """Overnight reverse repo take-up ($bn) from the New York Fed's operations API."""
+    start, end = (date.today() - timedelta(days=days)).isoformat(), date.today().isoformat()
+    r = http_get("https://markets.newyorkfed.org/api/rp/reverserepo/propositions/search.json",
+                 params={"startDate": start, "endDate": end}, timeout=25, tries=2)
+    j = r.json()
+    ops = (j.get("repo") or {}).get("operations") or j.get("operations") or []
+    by_day: dict[str, float] = {}
+    for op in ops:
+        d = op.get("operationDate")
+        amt = op.get("totalAmtAccepted")
+        if not d or amt is None:
+            continue
+        try:
+            by_day[d] = by_day.get(d, 0.0) + float(amt) / 1e9
+        except (TypeError, ValueError):
+            continue
+    return [[d, round(v, 3)] for d, v in sorted(by_day.items())]
+
+
+def _ecb_series(flow_key: str, start: str) -> list[list]:
+    """One ECB Data Portal series as [[ISO date, value]]. flow_key is e.g. 'EST/B.EU000A2X2A25.WT'."""
+    r = http_get(f"{ECB_API}/{flow_key}", params={"format": "csvdata", "startPeriod": start, "detail": "dataonly"},
+                 timeout=25, tries=2, headers=BROWSER_UA)
+    rows = []
+    for row in csv.DictReader(io.StringIO(r.text.lstrip("﻿"))):
+        d, v = (row.get("TIME_PERIOD") or "").strip(), (row.get("OBS_VALUE") or "").strip()
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", d) and v:
+            try:
+                rows.append([d, float(v)])
+            except ValueError:
+                pass
+    rows.sort()
+    if not rows:
+        raise SourceError(f"ECB {flow_key}: no observations.")
+    return rows
+
+
+def _boe_parse(text: str) -> dict[str, list[list]]:
+    """Parse an IADB CSV (CSVF=TN: a DATE column then one column per series code)."""
+    if "<html" in text[:500].lower():
+        raise SourceError("The Bank of England database returned a web page instead of data.")
+    out: dict[str, list[list]] = {}
+    for row in csv.DictReader(io.StringIO(text.lstrip("﻿"))):
+        raw = (row.get("DATE") or row.get("Date") or "").strip()
+        d = None
+        for fmt in ("%d %b %Y", "%d/%b/%Y", "%Y-%m-%d", "%d/%m/%Y"):
+            try:
+                d = datetime.strptime(raw, fmt).date().isoformat()
+                break
+            except ValueError:
+                continue
+        if not d:
+            continue
+        for col, v in row.items():
+            if not col or col.upper() == "DATE":
+                continue
+            try:
+                out.setdefault(col.strip(), []).append([d, float(v)])
+            except (TypeError, ValueError):
+                pass
+    for v in out.values():
+        v.sort()
+    return out
+
+
+def _mm_boe(days: int) -> dict[str, list[list]]:
+    start = (date.today() - timedelta(days=days)).strftime("%d/%b/%Y")
+    r = http_get(BOE_IADB, params={"csv.x": "yes", "SeriesCodes": "IUDSOIA,IUDBEDR", "UsingCodes": "Y", "CSVF": "TN",
+                                   "Datefrom": start, "Dateto": "now"}, timeout=25, tries=2, headers=BROWSER_UA)
+    out = _boe_parse(r.text)
+    if not out.get("IUDSOIA"):
+        raise SourceError("The Bank of England database returned no SONIA data.")
+    return out
+
+
+def _boj_parse(j) -> dict[str, list[list]]:
+    """Find every {SERIES_CODE, SURVEY_DATES, VALUES} record in a BoJ API answer, however it is nested."""
+    out: dict[str, list[list]] = {}
+
+    def walk(node, code=None):
+        if isinstance(node, dict):
+            code = node.get("SERIES_CODE", code)
+            dates, vals = node.get("SURVEY_DATES"), node.get("VALUES")
+            if isinstance(dates, list) and isinstance(vals, list) and code:
+                for d, v in zip(dates, vals):
+                    s = str(d)
+                    if v is None or not re.match(r"^\d{8}$", s):
+                        continue
+                    try:
+                        out.setdefault(code, []).append([f"{s[:4]}-{s[4:6]}-{s[6:]}", float(v)])
+                    except (TypeError, ValueError):
+                        pass
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    walk(v, code)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, code)
+    walk(j)
+    for v in out.values():
+        v.sort()
+    return out
+
+
+def _mm_boj(days: int) -> dict[str, list[list]]:
+    start = (date.today() - timedelta(days=days)).strftime("%Y%m")
+    out: dict[str, list[list]] = {}
+    pos = 1
+    for _ in range(6):                                       # NEXTPOSITION paging; a few pages at most
+        r = http_get(BOJ_API, params={"format": "json", "lang": "en", "db": "FM01", "code": "STRDCLUCON",
+                                      "startDate": start, "startPosition": pos}, timeout=25, tries=2, headers=BROWSER_UA)
+        j = r.json()
+        if str(j.get("STATUS", 200)) not in ("200",):
+            raise SourceError(f"Bank of Japan API: {j.get('MESSAGE') or j.get('STATUS')}")
+        for k, v in _boj_parse(j).items():
+            out.setdefault(k, []).extend(v)
+        nxt = j.get("NEXTPOSITION")
+        if not nxt:
+            break
+        pos = int(nxt)
+        time.sleep(1.0)                                      # the BoJ asks for spacing between calls
+    if not out.get("STRDCLUCON"):
+        raise SourceError("The Bank of Japan API returned no call-rate data.")
+    for k in out:
+        out[k] = sorted({d: v for d, v in out[k]}.items())
+        out[k] = [list(x) for x in out[k]]
+    return out
+
+
+def _mm_bills(years: int = 3) -> dict[str, list[list]]:
+    """1- and 3-month Treasury bill yields (bond-equivalent, %) from the US Treasury's par curve."""
+    rows: dict[str, dict[str, float]] = {}
+    y0 = date.today().year
+    for yr in range(y0, y0 - years, -1):
+        try:
+            rows.update(treasury_year(yr))
+        except Exception as exc:
+            if yr == y0:
+                raise
+            log.info("treasury %s for bills failed: %s", yr, exc)
+    days = sorted(rows)
+    return {"BILL1M": [[d, rows[d]["1 Mo"]] for d in days if "1 Mo" in rows[d]],
+            "BILL3M": [[d, rows[d]["3 Mo"]] for d in days if "3 Mo" in rows[d]]}
+
+
+def get_money_markets(days: int = 3 * 366) -> dict:
+    """Overnight benchmark rates and funding gauges for USD, EUR, GBP and JPY."""
+    def load():
+        start = (date.today() - timedelta(days=days)).isoformat()
+        jobs = {
+            "nyfed": POOL.submit(_mm_nyfed, days),
+            "rrp": POOL.submit(_mm_nyfed_rrp, days),
+            "bills": POOL.submit(_mm_bills),
+            "estr": POOL.submit(_ecb_series, "EST/B.EU000A2X2A25.WT", start),
+            "estr25": POOL.submit(_ecb_series, "EST/B.EU000A2X2A25.R25", start),
+            "estr75": POOL.submit(_ecb_series, "EST/B.EU000A2X2A25.R75", start),
+            "dfr": POOL.submit(_ecb_series, "FM/D.U2.EUR.4F.KR.DFR.LEV", (date.today() - timedelta(days=days + 400)).isoformat()),
+            "boe": POOL.submit(_mm_boe, days),
+            "boj": POOL.submit(_mm_boj, days),
+        }
+        label = {"nyfed": "New York Fed reference rates", "rrp": "New York Fed ON RRP operations", "bills": "US Treasury bills",
+                 "estr": "ECB €STR", "estr25": "ECB €STR 25th percentile", "estr75": "ECB €STR 75th percentile", "dfr": "ECB deposit facility rate",
+                 "boe": "Bank of England SONIA / Bank Rate", "boj": "Bank of Japan call rate"}
+        s: dict[str, list[list]] = {}
+        errors: list[str] = []
+        for k, f in jobs.items():
+            try:
+                v = f.result(timeout=60)
+            except Exception as exc:
+                errors.append(f"{label[k]}: {str(exc)[:120] if isinstance(exc, SourceError) else type(exc).__name__}")
+                continue
+            if k == "nyfed":
+                s.update(v)
+            elif k == "rrp":
+                s["RRP"] = v
+            elif k == "bills":
+                s.update(v)
+            elif k == "estr":
+                s["ESTR"] = v
+            elif k == "estr25":
+                s["ESTR_p25"] = v
+            elif k == "estr75":
+                s["ESTR_p75"] = v
+            elif k == "dfr":
+                s["ECB_DFR"] = v
+            elif k == "boe":
+                if v.get("IUDSOIA"):
+                    s["SONIA"] = v["IUDSOIA"]
+                if v.get("IUDBEDR"):
+                    s["BOE_BANK"] = v["IUDBEDR"]
+            elif k == "boj":
+                s["TONA"] = v["STRDCLUCON"]
+        if not s:
+            raise SourceError("No money-market source answered: " + "; ".join(errors[:4]))
+        return {"series": {k: v for k, v in s.items() if v}, "errors": errors, "bojPolicy": BOJ_POLICY, "bojPolicyChecked": BOJ_POLICY_CHECKED,
+                "asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "sources": ["New York Fed", "ECB Data Portal", "Bank of England IADB", "Bank of Japan time-series API", "US Treasury"]}
+    hit = _CACHE.get("mm:v1")
+    ttl = 900 if hit and isinstance(hit[1], dict) and hit[1].get("errors") else 3 * 3600   # retry missing sources sooner
+    return cached("mm:v1", ttl, load, persist=True, keep_empty_for=120)
+
+
 def _bond_load():
     st = _BOND
     start_d = (date.today() - timedelta(days=10 * 366)).isoformat()
@@ -2345,6 +2605,12 @@ def api_bonds_fed():
         log.info("nyfed target failed: %s", exc)
     return {"contracts": zq.get("contracts", []), "decisions": FOMC_DECISIONS, "calendarSource": FOMC_SOURCE, "target": target,
             "source": "CME 30-day fed funds futures via Yahoo Finance (delayed)"}
+
+
+@app.get("/api/mm")
+def api_money_markets():
+    """Overnight benchmark rates (SOFR, €STR, SONIA, TONA), policy rates and funding gauges."""
+    return guard(get_money_markets)
 
 
 @app.get("/api/macro")
