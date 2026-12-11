@@ -1141,6 +1141,9 @@ def fred_batch(ids: list[str], start: str | None = None, timeout: float = 25, co
     return {c: s for c, s in out.items() if s}
 
 
+_FRED_DOWN = {"until": 0.0}
+
+
 def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: float = 120, cosd: str | None = None) -> list[str]:
     """Fetch ids in batches; a batch that fails is retried one series at a time. Calls sink(id, series) as data
     arrives (so a partial answer can be served early). Returns the error messages met on the way."""
@@ -1155,11 +1158,16 @@ def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: floa
     singles = list(todo) if FRED_KEY else []
 
     def run_batch(b):
+        if _FRED_DOWN["until"] > time.time():
+            return []                                            # FRED unreachable from this server: don't wait on it again
         try:
             with _FRED_SLOTS:
                 got = fred_batch(b, start, cosd=cosd)
         except Exception as exc:
             errors.append(f"FRED batch: {type(exc).__name__}: {str(exc)[:120]}")
+            if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+                _FRED_DOWN["until"] = time.time() + 15 * 60      # blocked, firewalled or timing out: give up for 15 minutes
+                return []
             return b                                             # fall back to one request per series
         for sid, s in got.items():
             sink(sid, s)
@@ -1168,7 +1176,7 @@ def _fred_many(ids: list[str], start: str, sink, chunk: int = 10, deadline: floa
     for left in _BOND_POOL.map(run_batch, batches):
         singles.extend(left)
     def run_single(sid):
-        if time.time() - t0 > deadline:
+        if time.time() - t0 > deadline or _FRED_DOWN["until"] > time.time():
             return
         try:
             s = fred_series(sid, start)
@@ -1190,6 +1198,8 @@ def _ice_rescue(ids: list[str], sink) -> list[str]:
     """Last tries for ICE BofA series: plain CSV with no start date (FRED returns whatever window it allows),
     then FRED's official API when FRED_API_KEY is set."""
     errors: list[str] = []
+    if _FRED_DOWN["until"] > time.time():
+        return errors
     for sid in ids:
         try:
             with _FRED_SLOTS:
@@ -1218,6 +1228,113 @@ def _ice_rescue(ids: list[str], sink) -> list[str]:
     return errors
 
 
+# -----------------------------------------------------------------------------
+# Non-FRED sources for the bond monitor. Some hosts cannot reach FRED at all; the
+# US Treasury (nominal and real par curves) and the New York Fed (EFFR, SOFR and
+# the target range) then fill the core series.
+# -----------------------------------------------------------------------------
+NYFED = "https://markets.newyorkfed.org/api/rates"
+
+
+def nyfed_rates(days: int = 3 * 366) -> dict[str, list[list]]:
+    """EFFR, SOFR and the FOMC target range (daily) from the New York Fed's public API."""
+    def load():
+        start, end = (date.today() - timedelta(days=days)).isoformat(), date.today().isoformat()
+        out: dict[str, list[list]] = {"EFFR": [], "SOFR": [], "DFEDTARL": [], "DFEDTARU": []}
+        for kind, path in (("EFFR", "unsecured/effr"), ("SOFR", "secured/sofr")):
+            try:
+                r = http_get(f"{NYFED}/{path}/search.json", params={"startDate": start, "endDate": end}, timeout=20, tries=2)
+                rows = r.json().get("refRates", [])
+            except Exception as exc:
+                log.info("nyfed %s failed: %s", kind, exc)
+                continue
+            for x in sorted(rows, key=lambda x: x.get("effectiveDate", "")):
+                d = x.get("effectiveDate")
+                try:
+                    out[kind].append([d, float(x["percentRate"])])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if kind == "EFFR":
+                    try:
+                        out["DFEDTARL"].append([d, float(x["targetRateFrom"])])
+                        out["DFEDTARU"].append([d, float(x["targetRateTo"])])
+                    except (KeyError, TypeError, ValueError):
+                        pass
+        if not out["EFFR"] and not out["SOFR"]:
+            raise SourceError("The New York Fed's rates API did not answer.")
+        return out
+    return cached("nyfed:rates", 6 * 3600, load, persist=True)
+
+
+def treasury_real_year(year: int) -> dict[str, dict[float, float]]:
+    """US Treasury's daily par REAL yield curve (TIPS) for one year: ISO date -> {tenor in years: %}."""
+    def load():
+        r = http_get(f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{year}/all",
+                     params={"type": "daily_treasury_real_yield_curve", "field_tdr_date_value": year, "page": "", "_format": "csv"}, timeout=20, tries=2)
+        out: dict[str, dict[float, float]] = {}
+        for row in csv.DictReader(io.StringIO(r.text.lstrip("\ufeff"))):
+            try:
+                d = datetime.strptime((row.get("Date") or "").strip(), "%m/%d/%Y").date().isoformat()
+            except ValueError:
+                continue
+            vals = {}
+            for col, v in row.items():
+                m = re.match(r"\s*(\d+)\s*YR", col or "", re.I)
+                if m:
+                    try:
+                        vals[float(m.group(1))] = float(v)
+                    except (TypeError, ValueError):
+                        pass
+            if vals:
+                out[d] = vals
+        return out
+    current = year == date.today().year
+    return cached(f"ustreal:{year}", 3 * 3600 if current else 7 * 86400, load, persist=True)
+
+
+def bond_fallback_series(years: int = 5) -> tuple[dict[str, list[list]], list[str]]:
+    """Core bond series built without FRED. Returns (series, errors)."""
+    out: dict[str, list[list]] = {}
+    errors: list[str] = []
+    y0 = date.today().year
+    nom: dict[str, dict[float, float]] = {}
+    real: dict[str, dict[float, float]] = {}
+    for yr in range(y0, y0 - years, -1):
+        try:
+            for d, vals in treasury_year(yr).items():
+                nom[d] = {TREASURY_COLS[c]: v for c, v in vals.items() if c in TREASURY_COLS}
+        except Exception as exc:
+            if yr >= y0 - 1:
+                errors.append(f"US Treasury {yr}: {type(exc).__name__}")
+        try:
+            real.update(treasury_real_year(yr))
+        except Exception as exc:
+            if yr >= y0 - 1:
+                errors.append(f"US Treasury real {yr}: {type(exc).__name__}")
+    days = sorted(nom)
+    pick = lambda t: [[d, nom[d][t]] for d in days if t in nom[d]]
+    for sid, t in (("DGS3MO", 0.25), ("DGS2", 2), ("DGS10", 10), ("DGS30", 30)):
+        out[sid] = pick(t)
+    out["T10Y2Y"] = [[d, round(nom[d][10] - nom[d][2], 4)] for d in days if 10 in nom[d] and 2 in nom[d]]
+    out["T10Y3M"] = [[d, round(nom[d][10] - nom[d][0.25], 4)] for d in days if 10 in nom[d] and 0.25 in nom[d]]
+    rdays = sorted(real)
+    for sid, t in (("DFII5", 5.0), ("DFII10", 10.0)):
+        out[sid] = [[d, real[d][t]] for d in rdays if t in real[d]]
+    for sid, t in (("T5YIE", 5.0), ("T10YIE", 10.0)):       # breakeven ≈ nominal par yield − real par yield
+        out[sid] = [[d, round(nom[d][t] - real[d][t], 4)] for d in rdays if t in real[d] and d in nom and t in nom[d]]
+    try:
+        out.update(nyfed_rates())
+    except Exception as exc:
+        errors.append(f"New York Fed: {type(exc).__name__}")
+    return {k: v for k, v in out.items() if v}, errors
+
+
+FALLBACK_SRC = {"DGS3MO": "US Treasury par curve", "DGS2": "US Treasury par curve", "DGS10": "US Treasury par curve", "DGS30": "US Treasury par curve",
+                "T10Y2Y": "US Treasury par curve", "T10Y3M": "US Treasury par curve", "DFII5": "US Treasury real par curve",
+                "DFII10": "US Treasury real par curve", "T5YIE": "Treasury nominal − real par yield", "T10YIE": "Treasury nominal − real par yield",
+                "EFFR": "New York Fed", "SOFR": "New York Fed", "DFEDTARL": "New York Fed", "DFEDTARU": "New York Fed"}
+
+
 def _bond_load():
     st = _BOND
     start_d = (date.today() - timedelta(days=10 * 366)).isoformat()
@@ -1225,16 +1342,30 @@ def _bond_load():
     sov: dict = {}
     sov_ids = {f"IRLTLT01{c}M156N": (c, n, r) for c, n, r in BOND_SOVEREIGNS}
 
-    def sink(sid, s):
+    def sink(sid, s, src="FRED"):
         with st["lock"]:
             if sid in BOND_SERIES:
-                series[sid] = {"label": BOND_SERIES[sid], "data": _thin(s)}
+                if src != "FRED" and series.get(sid, {}).get("src") == "FRED":
+                    return                                       # FRED data wins over the fallback
+                series[sid] = {"label": BOND_SERIES[sid], "data": _thin(s), "src": src}
                 st["series"] = dict(series)
             elif sid in sov_ids:
                 c, n, r = sov_ids[sid]
                 sov[c] = {"name": n, "region": r, "series": s}
                 st["sov"] = dict(sov)
     ice = [k for k in BOND_SERIES if k.startswith("BAML")]
+    fb_errs: list[str] = []
+
+    def fallback():                                              # runs alongside FRED, so the screen fills even if FRED never answers
+        try:
+            got, e = bond_fallback_series()
+            fb_errs.extend(e)
+            for sid, data in got.items():
+                sink(sid, data, FALLBACK_SRC.get(sid, "fallback"))
+        except Exception as exc:
+            fb_errs.append(f"fallback: {type(exc).__name__}")
+    fb = threading.Thread(target=fallback, name="agula-bond-fallback", daemon=True)
+    fb.start()
     try:
         errs = _fred_many([k for k in BOND_SERIES if k not in ice], start_d, sink)     # US rates first: the overview needs these
         # ICE BofA spreads: since April 2026 FRED serves only the last 3 years, and a request that starts
@@ -1246,6 +1377,8 @@ def _bond_load():
         errs += _fred_many(list(sov_ids), start_d, sink)
     except Exception as exc:                                            # never leave the state stuck in "loading"
         errs = [f"{type(exc).__name__}: {exc}"]
+    fb.join(90)
+    errs += fb_errs
     with st["lock"]:
         st["missing"] = [i for i in BOND_SERIES if i not in series] + [i for i, (c, _, _) in sov_ids.items() if c not in sov]
         st["errors"] = errs[:8]
@@ -1297,7 +1430,9 @@ def get_bond_market(wait: float = 15) -> dict:
         missing, errors = list(st["missing"]) if done else [], list(st["errors"])
     if done and not series and not sov:
         raise SourceError("FRED (fred.stlouisfed.org) did not answer for any bond series" + (f" ({errors[0]})" if errors else "") + ". Open /api/diag/sources to test this server's connections.")
-    return {"series": series, "sovereigns": sov, "missing": missing, "loading": not done, "errors": errors,
+    fb_used = sorted({v.get("src") for v in series.values() if v.get("src") and v.get("src") != "FRED"})
+    return {"series": series, "sovereigns": sov, "missing": missing, "loading": not done, "errors": errors, "fallback": fb_used,
+            "fredDown": _FRED_DOWN["until"] > time.time(),
             "asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "source": "FRED (St. Louis Fed): US Treasury, TIPS, breakevens, Kim–Wright term premium, ICE BofA option-adjusted spreads; OECD long-term rates for sovereigns"}
 
@@ -1306,6 +1441,7 @@ SOURCE_PROBES = [
     ("FRED", "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10&cosd=" + (date.today() - timedelta(days=14)).isoformat(), "BMKT, CURVE fallback, macro"),
     ("FRED API", "https://api.stlouisfed.org/fred/series?series_id=DGS10&file_type=json&api_key=" + (FRED_KEY or "x"), "used when FRED_API_KEY is set"),
     ("US Treasury", f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{date.today().year}/all?type=daily_treasury_yield_curve&field_tdr_date_value={date.today().year}&page=&_format=csv", "CURVE (primary)"),
+    ("New York Fed", "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json", "EFFR, SOFR, Fed target range (FRED fallback)"),
     ("Yahoo Finance", "https://query1.finance.yahoo.com/v8/finance/chart/%5ETNX?range=5d&interval=1d", "quotes, futures, Fed odds, CURVE last resort"),
 ]
 
@@ -2200,7 +2336,15 @@ def api_diag_sources():
 def api_bonds_fed():
     """30-day fed funds futures and the FOMC decision calendar, for meeting-by-meeting odds."""
     zq = guard(lambda: get_futures_curve("ZQ")) or {}
-    return {"contracts": zq.get("contracts", []), "decisions": FOMC_DECISIONS, "calendarSource": FOMC_SOURCE,
+    target = None
+    try:
+        nf = nyfed_rates()
+        if nf["DFEDTARL"] and nf["DFEDTARU"]:
+            target = {"lo": nf["DFEDTARL"][-1][1], "hi": nf["DFEDTARU"][-1][1], "effr": nf["EFFR"][-1][1] if nf["EFFR"] else None,
+                      "date": nf["DFEDTARL"][-1][0], "source": "New York Fed (EFFR and target range)"}
+    except Exception as exc:
+        log.info("nyfed target failed: %s", exc)
+    return {"contracts": zq.get("contracts", []), "decisions": FOMC_DECISIONS, "calendarSource": FOMC_SOURCE, "target": target,
             "source": "CME 30-day fed funds futures via Yahoo Finance (delayed)"}
 
 
@@ -15935,7 +16079,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       this.prep();
       const n = d ? Object.keys(d.series || {}).length + Object.keys(d.sovereigns || {}).length : 0;
       $('#bmSrc').textContent = this.loading ? `Collecting FRED series in the background… ${n} received so far; the screen fills in as they arrive.`
-        : this.d ? `${this.d.source}. Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}${this.cv ? '' : ' · Treasury curve unavailable'}`
+        : this.d ? `${this.d.fredDown || (this.d.fallback || []).length && !Object.values(this.d.series).some(x => x.src === 'FRED') ? `FRED is not reachable from this server: core rates come from ${this.d.fallback.some(x => /Treasury/.test(x)) ? 'the US Treasury' : ''}${this.d.fallback.some(x => /Treasury/.test(x)) && this.d.fallback.includes('New York Fed') ? ' and ' : ''}${this.d.fallback.includes('New York Fed') ? 'the New York Fed' : ''} instead; credit spreads, term premium and sovereigns need FRED.` : this.d.source + '.'} Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}${this.cv ? '' : ' · Treasury curve unavailable'}`
         : `Bond data unavailable${this.err ? ': ' + this.err.replace(/\.$/, '') : ''}. Treasury curve ${this.cv ? 'loaded' : 'also unavailable'}.`;
       this.show();
       const again = this.loading || (!this.d && !this.cv);
@@ -16050,7 +16194,8 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     /** No ICE BofA spreads: read credit from bond ETFs instead (credit ETF vs duration-matched Treasury ETF). */
     async creditProxy(body) {
       const all = this.d && this.d.errors ? this.d.errors : [], ice = all.filter(e => /BAML/.test(e)), errs = ice.length ? ice : all.filter(e => /batch/.test(e)).slice(0, 1);
-      const why = this.loading ? 'FRED is still sending series; ICE BofA spreads may arrive in a moment (the screen refreshes by itself).'
+      const why = this.d && this.d.fredDown ? 'This server cannot reach FRED, and the ICE BofA option-adjusted spreads are only published there. Setting FRED_API_KEY may help if only fred.stlouisfed.org is blocked (the API uses api.stlouisfed.org).'
+        : this.loading ? 'FRED is still sending series; ICE BofA spreads may arrive in a moment (the screen refreshes by itself).'
         : `FRED did not return the ICE BofA option-adjusted spreads${errs.length ? ` (${esc(errs.slice(0, 2).join('; '))})` : ''}. Since April 2026 FRED publishes only the last 3 years of ICE data, under ICE's license; the server now asks for exactly that window and retries on each refresh.`;
       body.innerHTML = `<div class="panel"><div class="small"><b class="key">Credit spreads unavailable.</b> ${why} <button class="btn sm ghost" id="bmCrDiag">Test connections</button></div><div id="bmCrDiagBox"></div></div>
         ${panel('Credit proxy from bond ETFs (Yahoo): credit ETF minus duration-matched Treasury ETF', '<div id="bmCrPx"><div class="empty small">Loading ETF history…</div></div>')}`;
@@ -16270,9 +16415,10 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       body.innerHTML = '<div class="empty">Loading 30-day fed funds futures…</div>';
       let j; try { j = await HUB.fedFutures(); } catch (e) { body.innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
       if (this.tab !== 'fed' || !$('#bmBody')) return;
-      const st = this.stOf(), lo = st.DFEDTARL ? st.DFEDTARL.last : null, hi = st.DFEDTARU ? st.DFEDTARU.last : null;
-      if (lo == null || hi == null) { body.innerHTML = '<div class="empty">The current fed funds target range (FRED DFEDTARL / DFEDTARU) is unavailable, so the odds can\'t be anchored.</div>'; return; }
-      const effr = st.EFFR ? st.EFFR.last : lo + 0.08;
+      const st = this.stOf(), T = j.target || {};
+      const lo = st.DFEDTARL ? st.DFEDTARL.last : isFinite(T.lo) ? T.lo : null, hi = st.DFEDTARU ? st.DFEDTARU.last : isFinite(T.hi) ? T.hi : null;
+      if (lo == null || hi == null) { body.innerHTML = '<div class="empty">The current fed funds target range is unavailable (neither FRED nor the New York Fed answered), so the odds can\'t be anchored. Use <b>Test connections</b> on the Overview tab to see which source this server cannot reach.</div>'; return; }
+      const effr = st.EFFR ? st.EFFR.last : isFinite(T.effr) ? T.effr : lo + 0.08;
       const rows = R.fedOdds({ contracts: j.contracts, decisions: j.decisions, effr, target: { lo, hi } });
       if (!rows.length) { body.innerHTML = `<div class="empty">No upcoming FOMC meeting is covered by the fed funds futures that loaded (${j.contracts.length} contracts). Try again later.</div>`; return; }
       const nx = rows[0], last = rows[rows.length - 1], ranges = [...new Set(rows.flatMap(r => r.bins.map(b => b.lo)))].sort((a, b) => b - a);
