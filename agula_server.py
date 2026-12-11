@@ -1321,6 +1321,8 @@ def bond_fallback_series(years: int = 5) -> tuple[dict[str, list[list]], list[st
         out[sid] = [[d, real[d][t]] for d in rdays if t in real[d]]
     for sid, t in (("T5YIE", 5.0), ("T10YIE", 10.0)):       # breakeven ≈ nominal par yield − real par yield
         out[sid] = [[d, round(nom[d][t] - real[d][t], 4)] for d in rdays if t in real[d] and d in nom and t in nom[d]]
+    be5, be10 = dict(map(tuple, out.get("T5YIE", []))), out.get("T10YIE", [])
+    out["T5YIFR"] = [[d, round(2 * v - be5[d], 4)] for d, v in be10 if d in be5]   # 5y5y forward ≈ 2 × 10y breakeven − 5y breakeven
     try:
         out.update(nyfed_rates())
     except Exception as exc:
@@ -1328,9 +1330,231 @@ def bond_fallback_series(years: int = 5) -> tuple[dict[str, list[list]], list[st
     return {k: v for k, v in out.items() if v}, errors
 
 
+# Sovereign 10-year yields without FRED: the ECB (EU members, "convergence" long-term rates) and the
+# OECD's own SDMX API (everyone else); the US from the Treasury curve. Term premium: the Fed Board.
+ECB_IRS = "https://data-api.ecb.europa.eu/service/data/IRS/M.{areas}.L.L40.CI.0000..N.Z"   # any currency: SE and PL report in SEK / PLN
+OECD_FINMARK = "https://sdmx.oecd.org/public/rest/data/OECD.SDD.STES,DSD_STES@DF_FINMARK,/{areas}.M.IRLT.PA....."
+ISO3 = {"US": "USA", "CA": "CAN", "MX": "MEX", "DE": "DEU", "FR": "FRA", "IT": "ITA", "ES": "ESP", "PT": "PRT", "GR": "GRC", "NL": "NLD",
+        "IE": "IRL", "GB": "GBR", "CH": "CHE", "SE": "SWE", "NO": "NOR", "PL": "POL", "JP": "JPN", "KR": "KOR", "AU": "AUS", "NZ": "NZL", "ZA": "ZAF"}
+ECB_AREAS = ["DE", "FR", "IT", "ES", "PT", "GR", "NL", "IE", "SE", "PL"]
+FED_TP_PAGE = "https://www.federalreserve.gov/data/three-factor-nominal-term-structure-model.htm"
+
+
+def _sdmx_csv(text: str, area_col: str = "REF_AREA") -> dict[str, list[list]]:
+    """SDMX-CSV (ECB csvdata, OECD csv): area -> [[YYYY-MM-01, value]]. Finds columns by name, any delimiter."""
+    text = text.lstrip("﻿")
+    first = text.split("\n", 1)[0]
+    delim = ";" if first.count(";") > first.count(",") else ","
+    rows = csv.reader(io.StringIO(text), delimiter=delim)
+    head = [h.strip() for h in next(rows, [])]
+    def col(*names):
+        for n in names:
+            for i, h in enumerate(head):
+                if h == n or h.split(":")[0].strip() == n:
+                    return i
+        return None
+    ia, it, iv = col(area_col), col("TIME_PERIOD"), col("OBS_VALUE")
+    if None in (ia, it, iv):
+        raise SourceError("unexpected SDMX file (no REF_AREA / TIME_PERIOD / OBS_VALUE columns)")
+    out: dict[str, list[list]] = defaultdict(list)
+    for r in rows:
+        try:
+            area, per, v = r[ia].split(":")[0].strip(), r[it].strip(), float(r[iv])
+        except (IndexError, ValueError):
+            continue
+        if not math.isfinite(v):
+            continue
+        if re.match(r"^\d{4}-\d{2}$", per):
+            per += "-01"
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", per):
+            out[area].append([per, v])
+    return {a: sorted(v) for a, v in out.items()}
+
+
+def sovereign_fallback(start_month: str) -> tuple[dict[str, tuple[list[list], str]], list[str]]:
+    """Two-letter country code -> (monthly 10-year yield, source), without FRED. Returns (series, errors)."""
+    def load():
+        got: dict[str, list[list]] = {}
+        src: dict[str, str] = {}
+        errs: list[str] = []
+        try:
+            r = http_get(ECB_IRS.format(areas="+".join(ECB_AREAS)), params={"format": "csvdata", "startPeriod": start_month[:7]},
+                         headers={**UA, "Accept": "text/csv"}, timeout=25, tries=2)
+            for a, sr in _sdmx_csv(r.text).items():
+                if a in ECB_AREAS and sr:
+                    got[a], src[a] = sr, "ECB"
+        except Exception as exc:
+            errs.append(f"ECB: {type(exc).__name__}")
+        need = [c for c in ISO3 if c not in got and c != "US"]
+        if need:
+            back = {v: k for k, v in ISO3.items()}
+            for fmt in ("csvfile", "csv"):
+                try:
+                    r = http_get(OECD_FINMARK.format(areas="+".join(ISO3[c] for c in need)), params={"startPeriod": start_month[:7], "format": fmt},
+                                 headers={**UA, "Accept": "text/csv"}, timeout=30, tries=1)
+                    for a, sr in _sdmx_csv(r.text).items():
+                        if a in back and sr and back[a] not in got:
+                            got[back[a]], src[back[a]] = sr, "OECD"
+                    break
+                except Exception as exc:
+                    errs.append(f"OECD ({fmt}): {type(exc).__name__}")
+        if not got:
+            raise SourceError("; ".join(errs) or "no sovereign data")
+        return {"series": got, "src": src, "errors": errs}
+    try:
+        j = cached(f"sovfb:{start_month[:7]}", 24 * 3600, load, persist=True)
+        return {c: (v, j["src"].get(c, "OECD")) for c, v in j["series"].items()}, j["errors"]
+    except Exception as exc:
+        return {}, [str(exc)[:200]]
+
+
+def fed_term_premium(start: str) -> list[list]:
+    """Kim–Wright 10-year term premium from the Fed Board's CSV (the page links the current file)."""
+    def load():
+        page = http_get(FED_TP_PAGE, timeout=20, tries=2).text
+        links = re.findall(r'href="([^"]+\.csv[^"]*)"', page, re.I)
+        if not links:
+            raise SourceError("Fed term-premium page has no CSV link")
+        url = links[0] if links[0].startswith("http") else "https://www.federalreserve.gov" + ("" if links[0].startswith("/") else "/data/") + links[0]
+        lines = http_get(url, timeout=30, tries=2).text.lstrip("﻿").splitlines()
+        hi = next((i for i, l in enumerate(lines[:40]) if re.match(r'^"?(date|series description)', l, re.I)), None)
+        if hi is None:
+            raise SourceError("Fed term-premium CSV: header row not found")
+        head = [h.strip().strip('"') for h in next(csv.reader([lines[hi]]))]
+        k = next((i for i, h in enumerate(head) if re.search(r"(TP|term premium).*\b10\b|^TPY?10$|THREEFYTP10", h, re.I)), None)
+        if k is None:
+            raise SourceError("Fed term-premium CSV: no 10-year term premium column")
+        out = []
+        for row in csv.reader(lines[hi + 1:]):
+            try:
+                d = row[0].strip()
+                d = datetime.strptime(d, "%m/%d/%Y").date().isoformat() if "/" in d else d
+                out.append([d, float(row[k])])
+            except (IndexError, ValueError):
+                continue
+        return out
+    s = cached("fedtp10", 24 * 3600, load, persist=True)
+    return [p for p in s if p[0] >= start]
+
+
+def _monthly_avg(series: list[list]) -> list[list]:
+    acc: dict[str, list[float]] = defaultdict(list)
+    for d, v in series:
+        acc[d[:7]].append(v)
+    return [[m + "-01", round(sum(v) / len(v), 4)] for m, v in sorted(acc.items())]
+
+
+# Daily benchmark yields and credit spreads that don't come from FRED. These are extra series on top of
+# BOND_SERIES (FRED is never asked for them), so they load on every host.
+BOND_EXTRA = {
+    "EA10AAA": "Euro area 10y govt yield, AAA issuers (ECB curve)", "EA10ALL": "Euro area 10y govt yield, all issuers (ECB curve)",
+    "EA10SPR": "Euro area 10y: all issuers − AAA", "GB5": "UK 5y gilt (BoE zero-coupon)", "GB10": "UK 10y gilt (BoE zero-coupon)",
+    "JP2": "Japan 2y JGB (MOF)", "JP10": "Japan 10y JGB (MOF)", "JP30": "Japan 30y JGB (MOF)",
+    "GZSPREAD": "Gilchrist–Zakrajšek US corporate spread", "EBP": "Excess bond premium", "EBPPROB": "Recession probability (EBP model, 12m ahead)",
+}
+EXTRA_SRC = {"EA10AAA": "ECB", "EA10ALL": "ECB", "EA10SPR": "ECB", "GB5": "Bank of England", "GB10": "Bank of England",
+             "JP2": "Japan MOF", "JP10": "Japan MOF", "JP30": "Japan MOF", "GZSPREAD": "Federal Reserve Board (EBP)",
+             "EBP": "Federal Reserve Board (EBP)", "EBPPROB": "Federal Reserve Board (EBP)"}
+ECB_YC = "https://data-api.ecb.europa.eu/service/data/YC/B.U2.EUR.4F.G_N_A+G_N_C.SV_C_YM.SR_10Y"
+BOE_IADB = "https://www.bankofengland.co.uk/boeapps/database/_iadb-fromshowcolumns.asp"
+MOF_JGB = "https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/"
+FED_EBP = "https://www.federalreserve.gov/econres/notes/feds-notes/ebp_csv.csv"
+BROWSER_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
+
+
+def _wide_csv(text: str, cols: dict[str, str]) -> dict[str, list[list]]:
+    """CSV with a 'Date'/'DATE'/'date' header row somewhere and one column per series: {our_id: header} -> {our_id: [[ISO date, value]]}.
+    Reads dates as YYYY-MM-DD, YYYY/M/D or DD Mon YYYY; skips notes, blanks and '-' cells."""
+    lines = text.lstrip("\ufeff").splitlines()
+    hi = next((i for i, l in enumerate(lines[:60]) if re.match(r'^"?date"?,', l, re.I)), None)
+    if hi is None:
+        raise SourceError("CSV header row (Date, ...) not found")
+    head = [h.strip().strip('"') for h in next(csv.reader([lines[hi]]))]
+    idx = {k: head.index(h) for k, h in cols.items() if h in head}
+    if not idx:
+        raise SourceError(f"CSV has none of the columns {', '.join(cols.values())}")
+    out: dict[str, list[list]] = {k: [] for k in idx}
+    for row in csv.reader(lines[hi + 1:]):
+        if not row:
+            continue
+        d = row[0].strip()
+        try:
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+                iso = d
+            elif re.match(r"^\d{4}/\d{1,2}/\d{1,2}$", d):
+                iso = datetime.strptime(d, "%Y/%m/%d").date().isoformat()
+            elif re.match(r"^\d{1,2} [A-Za-z]{3} \d{4}$", d):
+                iso = datetime.strptime(d, "%d %b %Y").date().isoformat()
+            else:
+                continue
+        except ValueError:
+            continue
+        for k, i in idx.items():
+            try:
+                v = float(row[i])
+            except (IndexError, ValueError):
+                continue
+            if math.isfinite(v):
+                out[k].append([iso, v])
+    return {k: sorted({p[0]: p for p in v}.values()) for k, v in out.items() if v}
+
+
+def ecb_euro_curve(start: str) -> dict[str, list[list]]:
+    """ECB euro-area government yield curves, 10y spot: AAA issuers vs all issuers, and the gap (a euro sovereign credit spread)."""
+    def load():
+        r = http_get(ECB_YC, params={"format": "csvdata", "startPeriod": start}, headers={**UA, "Accept": "text/csv"}, timeout=40, tries=2)
+        got = _sdmx_csv(r.text, area_col="INSTRUMENT_FM")
+        aaa, allc = got.get("G_N_A", []), got.get("G_N_C", [])
+        if not aaa and not allc:
+            raise SourceError("ECB yield-curve file had no 10y rows")
+        m = dict(map(tuple, aaa))
+        return {"EA10AAA": aaa, "EA10ALL": allc, "EA10SPR": [[d, round(v - m[d], 4)] for d, v in allc if d in m]}
+    return {k: v for k, v in cached(f"ecbyc10:{start[:7]}", 12 * 3600, load, persist=True).items() if v}
+
+
+def boe_gilts(start: str) -> dict[str, list[list]]:
+    """Bank of England nominal zero-coupon gilt yields (5y, 10y), daily, from the IADB CSV service."""
+    def load():
+        d0 = datetime.strptime(start, "%Y-%m-%d").strftime("%d/%b/%Y")
+        r = http_get(BOE_IADB, params={"csv.x": "yes", "Datefrom": d0, "Dateto": "now", "SeriesCodes": "IUDSNZC,IUDMNZC",
+                                       "CSVF": "TN", "UsingCodes": "Y", "VPD": "Y", "VFD": "N"}, headers=BROWSER_UA, timeout=40, tries=2)
+        return _wide_csv(r.text, {"GB5": "IUDSNZC", "GB10": "IUDMNZC"})
+    return cached(f"boegilt:{start[:7]}", 12 * 3600, load, persist=True)
+
+
+def mof_jgb(start: str) -> dict[str, list[list]]:
+    """Japan Ministry of Finance JGB benchmark yields (2y, 10y, 30y): the history file (to last month) + the current month."""
+    def load():
+        cols = {"JP2": "2Y", "JP10": "10Y", "JP30": "30Y"}
+        hist = _wide_csv(http_get(MOF_JGB + "historical/jgbcme_all.csv", headers=BROWSER_UA, timeout=60, tries=2).text, cols)
+        try:
+            cur = _wide_csv(http_get(MOF_JGB + "jgbcme.csv", headers=BROWSER_UA, timeout=30, tries=2).text, cols)
+        except Exception:
+            cur = {}
+        out = {}
+        for k in cols:
+            pts = {p[0]: p for p in hist.get(k, []) + cur.get(k, [])}
+            out[k] = [p for d, p in sorted(pts.items()) if d >= start]
+        return {k: v for k, v in out.items() if v}
+    return cached(f"mofjgb:{start[:7]}", 12 * 3600, load, persist=True)
+
+
+def fed_ebp() -> dict[str, list[list]]:
+    """Gilchrist–Zakrajšek spread, excess bond premium and the implied 12-month recession probability (monthly, Fed Board)."""
+    def load():
+        got = _wide_csv(http_get(FED_EBP, headers=BROWSER_UA, timeout=30, tries=2).text, {"GZSPREAD": "gz_spread", "EBP": "ebp", "EBPPROB": "est_prob"})
+        if "EBPPROB" in got:
+            got["EBPPROB"] = [[d, round(v * 100, 2)] for d, v in got["EBPPROB"]]     # probability -> percent
+        return got
+    return cached("fedebp", 24 * 3600, load, persist=True)
+
+
+EXTRA_LOADERS = [("ECB yield curve", ecb_euro_curve), ("Bank of England", boe_gilts), ("Japan MOF", mof_jgb), ("Fed EBP", lambda start: fed_ebp())]
+
+
 FALLBACK_SRC = {"DGS3MO": "US Treasury par curve", "DGS2": "US Treasury par curve", "DGS10": "US Treasury par curve", "DGS30": "US Treasury par curve",
                 "T10Y2Y": "US Treasury par curve", "T10Y3M": "US Treasury par curve", "DFII5": "US Treasury real par curve",
-                "DFII10": "US Treasury real par curve", "T5YIE": "Treasury nominal − real par yield", "T10YIE": "Treasury nominal − real par yield",
+                "DFII10": "US Treasury real par curve", "T5YIE": "Treasury nominal − real par yield", "T10YIE": "Treasury nominal − real par yield", "T5YIFR": "Treasury nominal − real par yield",
                 "EFFR": "New York Fed", "SOFR": "New York Fed", "DFEDTARL": "New York Fed", "DFEDTARU": "New York Fed"}
 
 
@@ -1350,8 +1574,13 @@ def _bond_load():
                 st["series"] = dict(series)
             elif sid in sov_ids:
                 c, n, r = sov_ids[sid]
-                sov[c] = {"name": n, "region": r, "series": s}
+                if src != "FRED" and sov.get(c, {}).get("src") == "FRED":
+                    return
+                sov[c] = {"name": n, "region": r, "series": s, "src": src}
                 st["sov"] = dict(sov)
+            elif sid in BOND_EXTRA:
+                series[sid] = {"label": BOND_EXTRA[sid], "data": _thin(s), "src": src}
+                st["series"] = dict(series)
     ice = [k for k in BOND_SERIES if k.startswith("BAML")]
     fb_errs: list[str] = []
 
@@ -1361,8 +1590,33 @@ def _bond_load():
             fb_errs.extend(e)
             for sid, data in got.items():
                 sink(sid, data, FALLBACK_SRC.get(sid, "fallback"))
+            if "DGS10" in got:                                   # US sovereign line = monthly average of the Treasury 10y
+                sink("IRLTLT01USM156N", _monthly_avg(got["DGS10"]), "US Treasury par curve")
         except Exception as exc:
             fb_errs.append(f"fallback: {type(exc).__name__}")
+        try:
+            sv, e = sovereign_fallback(start_d)
+            fb_errs.extend(e)
+            for c, (data, src) in sv.items():
+                sink(f"IRLTLT01{c}M156N", data, src)
+        except Exception as exc:
+            fb_errs.append(f"sovereigns: {type(exc).__name__}")
+        try:
+            tp = fed_term_premium(start_d)
+            if tp:
+                sink("THREEFYTP10", tp, "Federal Reserve Board (Kim–Wright)")
+        except Exception as exc:
+            fb_errs.append(f"Fed term premium: {type(exc).__name__}")
+        x_start = (date.today() - timedelta(days=5 * 366)).isoformat()
+        def extra(item):                                         # daily non-US benchmarks and public credit spreads
+            name, fn = item
+            try:
+                for sid, data in fn(x_start).items():
+                    sink(sid, data, EXTRA_SRC.get(sid, name))
+            except Exception as exc:
+                fb_errs.append(f"{name}: {type(exc).__name__}: {str(exc)[:80]}")
+        with ThreadPoolExecutor(max_workers=max(1, len(EXTRA_LOADERS)), thread_name_prefix="agula-bond-extra") as ex:
+            list(ex.map(extra, EXTRA_LOADERS))
     fb = threading.Thread(target=fallback, name="agula-bond-fallback", daemon=True)
     fb.start()
     try:
@@ -1376,11 +1630,11 @@ def _bond_load():
         errs += _fred_many(list(sov_ids), start_d, sink)
     except Exception as exc:                                            # never leave the state stuck in "loading"
         errs = [f"{type(exc).__name__}: {exc}"]
-    fb.join(90)
+    fb.join(150)
     errs += fb_errs
     with st["lock"]:
-        st["missing"] = [i for i in BOND_SERIES if i not in series] + [i for i, (c, _, _) in sov_ids.items() if c not in sov]
-        st["errors"] = errs[:8]
+        st["missing"] = [i for i in list(BOND_SERIES) + list(BOND_EXTRA) if i not in series] + [i for i, (c, _, _) in sov_ids.items() if c not in sov]
+        st["errors"] = errs[:12]
         st["done"], st["finished"] = True, time.time()
         if series or sov:
             p = _disk("bondmkt")
@@ -1429,11 +1683,12 @@ def get_bond_market(wait: float = 6) -> dict:
         missing, errors = list(st["missing"]) if done else [], list(st["errors"])
     if done and not series and not sov:
         raise SourceError("FRED (fred.stlouisfed.org) did not answer for any bond series" + (f" ({errors[0]})" if errors else "") + ". Open /api/diag/sources to test this server's connections.")
-    fb_used = sorted({v.get("src") for v in series.values() if v.get("src") and v.get("src") != "FRED"})
+    fb_used = sorted({v.get("src") for v in list(series.values()) + list(sov.values()) if v.get("src") and v.get("src") != "FRED"})
     return {"series": series, "sovereigns": sov, "missing": missing, "loading": not done, "errors": errors, "fallback": fb_used,
             "fredDown": _FRED_DOWN["until"] > time.time(),
             "asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "source": "FRED (St. Louis Fed): US Treasury, TIPS, breakevens, Kim–Wright term premium, ICE BofA option-adjusted spreads; OECD long-term rates for sovereigns"}
+            "source": "FRED (St. Louis Fed): US Treasury, TIPS, breakevens, Kim–Wright term premium, ICE BofA option-adjusted spreads; OECD long-term rates for sovereigns. "
+                      "ECB, Bank of England and Japan MOF for daily European, UK and Japanese yields; Fed Board for the GZ spread and excess bond premium"}
 
 
 SOURCE_PROBES = [
@@ -1441,6 +1696,12 @@ SOURCE_PROBES = [
     ("FRED API", "https://api.stlouisfed.org/fred/series?series_id=DGS10&file_type=json&api_key=" + (FRED_KEY or "x"), "used when FRED_API_KEY is set"),
     ("US Treasury", f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{date.today().year}/all?type=daily_treasury_yield_curve&field_tdr_date_value={date.today().year}&page=&_format=csv", "CURVE (primary)"),
     ("New York Fed", "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json", "EFFR, SOFR, Fed target range (FRED fallback)"),
+    ("ECB", "https://data-api.ecb.europa.eu/service/data/IRS/M.DE.L.L40.CI.0000..N.Z?format=csvdata&lastNObservations=1", "EU sovereign yields (FRED fallback), euro-area AAA vs all-issuer curve"),
+    ("OECD", "https://sdmx.oecd.org/public/rest/dataflow/OECD.SDD.STES/DSD_STES@DF_FINMARK/latest", "other sovereign yields (FRED fallback)"),
+    ("Federal Reserve Board", "https://www.federalreserve.gov/data/three-factor-nominal-term-structure-model.htm", "10y term premium (FRED fallback)"),
+    ("Fed Board EBP", FED_EBP, "GZ credit spread, excess bond premium, recession probability"),
+    ("Bank of England", BOE_IADB + "?csv.x=yes&Datefrom=01/Jan/2026&Dateto=now&SeriesCodes=IUDMNZC&CSVF=TN&UsingCodes=Y&VPD=Y&VFD=N", "UK gilt yields (daily)"),
+    ("Japan MOF", MOF_JGB + "jgbcme.csv", "JGB yields (daily)"),
     ("Yahoo Finance", "https://query1.finance.yahoo.com/v8/finance/chart/%5ETNX?range=5d&interval=1d", "quotes, futures, Fed odds, CURVE last resort"),
 ]
 
@@ -1450,7 +1711,7 @@ def probe_sources(timeout: float = 8) -> list[dict]:
         name, url, used = p
         t0 = time.time()
         try:
-            r = requests.get(url, headers=UA, timeout=timeout)
+            r = requests.get(url, headers=BROWSER_UA if name in ("Bank of England", "Japan MOF", "Fed Board EBP") else UA, timeout=timeout)
             ok = r.status_code < 400 or (name == "FRED API" and r.status_code == 400)   # 400 = reachable, key rejected
             return {"source": name, "ok": ok, "status": r.status_code, "ms": round((time.time() - t0) * 1000), "usedFor": used,
                     "host": url.split("/")[2]}
@@ -2326,7 +2587,11 @@ def api_bonds():
 def api_diag_sources():
     """Can this server reach each data provider? (Answers in under ~10 s.)"""
     with _BOND["lock"]:
-        bond = {"loading": not _BOND["done"], "series": len(_BOND["series"]), "sovereigns": len(_BOND["sov"]), "errors": _BOND["errors"][:4]}
+        by_src: dict[str, int] = defaultdict(int)
+        for v in list(_BOND["series"].values()) + list(_BOND["sov"].values()):
+            by_src[v.get("src") or "?"] += 1
+        bond = {"loading": not _BOND["done"], "series": len(_BOND["series"]), "sovereigns": len(_BOND["sov"]), "bySource": dict(sorted(by_src.items())),
+                "missing": _BOND["missing"][:60], "errors": _BOND["errors"][:8]}
     return {"probes": probe_sources(), "fredApiKey": bool(FRED_KEY), "bondLoader": bond,
             "hint": "If FRED or US Treasury fail here, the host blocks or throttles them: set FRED_API_KEY (free at fred.stlouisfed.org) or run Agula on another host."}
 

@@ -103,8 +103,10 @@ What to expect:
   FRED API, US Treasury and Yahoo from the server and reports which ones are blocked or slow.
 - **Server can't reach FRED:** the bond monitor then takes Treasury yields, TIPS real yields and
   breakevens from the US Treasury, and EFFR, SOFR and the Fed target range from the New York Fed
-  (markets.newyorkfed.org). The Fed odds tab keeps working. Credit spreads, the term premium and
-  sovereign yields still need FRED.
+  (markets.newyorkfed.org), sovereign 10-year yields from the ECB (EU members) and the OECD's own API
+  (the rest), and the Kim–Wright term premium from the Federal Reserve Board. The Fed odds tab keeps
+  working. Only the ICE BofA credit spreads have no other free source; the Credit tab then shows an
+  ETF-based proxy.
 - **Credit spreads (ICE BofA):** since April 2026 FRED publishes only the last 3 years of ICE BofA
   option-adjusted spreads. Agula asks for exactly that window (an earlier start date can fail), retries
   one series at a time, then without a start date, then through FRED's API if `FRED_API_KEY` is set.
