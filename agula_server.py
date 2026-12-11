@@ -1415,7 +1415,7 @@ def _bond_kick() -> None:
         st["thread"].start()
 
 
-def get_bond_market(wait: float = 15) -> dict:
+def get_bond_market(wait: float = 6) -> dict:
     """Never blocks for long: returns what has arrived so far, with loading=true while FRED is still answering."""
     _bond_kick()
     st, t0 = _BOND, time.time()

@@ -49,7 +49,7 @@ const HUB = (() => {
       let r;
       try { r = await fetch(url); } catch (e) { throw new Error('Cannot reach the Agula server. Is agula.py running?'); }
       let j = null; try { j = await r.json(); } catch (e) { /* non-JSON */ }
-      if (!r.ok) throw new Error((j && j.detail) || `Server returned ${r.status}`);
+      if (!r.ok) throw new Error((j && j.detail) || ([502, 503, 504].includes(r.status) ? `The hosting proxy returned ${r.status}: the server was restarting, waking up or overloaded` : `Server returned ${r.status}`));
       if (ttl) memo.set(url, { t: Date.now(), v: j });
       return j;
     })();
