@@ -37,15 +37,38 @@
         <span class="muted small" id="bmSrc">Loading bond-market data (FRED, US Treasury)…</span></div><div id="bmBody"><div class="empty">Loading…</div></div>`;
       $('#bmTabs').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (!b) return; this.tab = b.dataset.t; U.store.set('bmktTab', this.tab); $$('#bmTabs button').forEach(x => x.classList.toggle('on', x === b)); this.show(); });
       HUB.track('screen', ['^MOVE', '^TNX', '^IRX', ...ETFS.map(e => e[0])]);
+      this.tries = 0; await this.load();
+    },
+    /** Fetch bonds + curve; while the server is still collecting FRED series, show what arrived and poll again. */
+    async load() {
+      clearTimeout(this.retryT);
       const [bd, cv] = await Promise.allSettled([HUB.bonds(), HUB.curve()]);
       if (!$('#bmBody')) return;
-      this.d = bd.status === 'fulfilled' ? bd.value : null; this.cv = cv.status === 'fulfilled' ? cv.value : null;
+      const d = bd.status === 'fulfilled' ? bd.value : null;
+      this.d = d && (Object.keys(d.series || {}).length || Object.keys(d.sovereigns || {}).length) ? d : null;
+      this.cv = cv.status === 'fulfilled' ? cv.value : this.cv || null;
+      this.loading = !!(d && d.loading);
       this.err = bd.status === 'rejected' ? bd.reason.message : null;
+      this.cvErr = cv.status === 'rejected' ? cv.reason.message : null;
       this.prep();
-      $('#bmSrc').textContent = this.d ? `${this.d.source}. Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}` : `Bond data unavailable: ${this.err || 'unknown error'}. Treasury curve ${this.cv ? 'loaded' : 'also unavailable'}.`;
+      const n = d ? Object.keys(d.series || {}).length + Object.keys(d.sovereigns || {}).length : 0;
+      $('#bmSrc').textContent = this.loading ? `Collecting FRED series in the background… ${n} received so far; the screen fills in as they arrive.`
+        : this.d ? `${this.d.fredDown || (this.d.fallback || []).length && !Object.values(this.d.series).some(x => x.src === 'FRED') ? `FRED is not reachable from this server: core rates come from ${this.d.fallback.some(x => /Treasury/.test(x)) ? 'the US Treasury' : ''}${this.d.fallback.some(x => /Treasury/.test(x)) && this.d.fallback.includes('New York Fed') ? ' and ' : ''}${this.d.fallback.includes('New York Fed') ? 'the New York Fed' : ''} instead; credit spreads, term premium and sovereigns need FRED.` : this.d.source + '.'} Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}${this.cv ? '' : ' · Treasury curve unavailable'}`
+        : `Bond data unavailable${this.err ? ': ' + this.err.replace(/\.$/, '') : ''}. Treasury curve ${this.cv ? 'loaded' : 'also unavailable'}.`;
       this.show();
+      const again = this.loading || (!this.d && !this.cv);
+      if (again && this.tries < 30) { this.tries++; this.retryT = setTimeout(() => this.load(), this.loading ? 6000 : 30000); }
     },
-    destroy() { HUB.track('screen', []); },
+    /** Explain a failure: which provider this server cannot reach, and what to do about it. */
+    async diag(box) {
+      box.innerHTML = '<div class="muted small">Testing this server\'s connections to FRED, US Treasury and Yahoo…</div>';
+      let j; try { j = await HUB.diagSources(); } catch (e) { box.innerHTML = `<div class="err small">${esc(e.message)}</div>`; return; }
+      box.innerHTML = `<table class="tbl"><thead><tr><th>Source</th><th>Host</th><th class="r">Result</th><th class="r">Time</th><th>Used for</th></tr></thead><tbody>${j.probes.map(p =>
+        `<tr><td>${esc(p.source)}</td><td class="muted">${esc(p.host)}</td><td class="r ${p.ok ? 'up' : 'down'}">${p.ok ? 'OK' : esc(p.error || 'HTTP ' + p.status)}</td><td class="r">${p.ms} ms</td><td class="muted small">${esc(p.usedFor)}</td></tr>`).join('')}</tbody></table>
+        <p class="small muted">FRED API key set: <b>${j.fredApiKey ? 'yes' : 'no'}</b>. Bond loader: ${j.bondLoader.loading ? 'running' : 'idle'}, ${j.bondLoader.series} US series, ${j.bondLoader.sovereigns} sovereigns${j.bondLoader.errors.length ? ` · last errors: ${esc(j.bondLoader.errors.join('; '))}` : ''}.</p>
+        <p class="small">${esc(j.hint)}</p>`;
+    },
+    destroy() { clearTimeout(this.retryT); HUB.track('screen', []); },
     onTick() { if (this.tab === 'ov') this.etfTape(); },
     /** Turn raw payload into stats for every series. */
     prep() {
@@ -58,7 +81,16 @@
     ser(k) { return this.d && this.d.series[k] ? B.clean(this.d.series[k].data) : []; },
     show() {
       const body = $('#bmBody'); if (!body) return;
-      if (!this.d && !this.cv) { body.innerHTML = `<div class="empty err">${esc(this.err || 'No data.')} The server needs to reach fred.stlouisfed.org and home.treasury.gov.</div>`; return; }
+      const needsData = !['fed', 'basis', 'alr', 'res'].includes(this.tab);   // these tabs run on Yahoo futures or local settings
+      if (!this.d && !this.cv && needsData) {
+        body.innerHTML = this.loading || (!this.err && !this.cvErr) ? `<div class="empty">Collecting bond data from FRED… this first load can take up to a minute; the screen refreshes by itself.</div>`
+          : `<div class="panel"><div class="empty err">No bond data yet.<br><span class="small">Bond series (FRED): ${esc(this.err || 'none received')}<br>Treasury curve: ${esc(this.cvErr || 'none received')}</span></div>
+            <div class="row" style="justify-content:center;gap:8px"><button class="btn" id="bmRetry">Retry now</button><button class="btn" id="bmDiag">Test connections</button><span class="muted small">Retrying automatically every 30 s. Fed odds and futures basis tabs still work (Yahoo).</span></div><div id="bmDiagBox" style="margin-top:8px"></div></div>`;
+        const r = $('#bmRetry'), dg = $('#bmDiag');
+        if (r) r.onclick = () => { this.tries = 0; body.innerHTML = '<div class="empty">Retrying…</div>'; this.load(); };
+        if (dg) { dg.onclick = () => this.diag($('#bmDiagBox')); this.diag($('#bmDiagBox')); }
+        return;
+      }
       ({ ov: () => this.overview(body), sov: () => this.sovereigns(body), cr: () => this.credit(body), inf: () => this.inflation(body), lab: () => this.lab(body), fed: () => this.fed(body), basis: () => this.basis(body), mod: () => this.models(body), alr: () => this.alerts(body), res: () => this.research(body) })[this.tab]();
     },
 
@@ -69,7 +101,7 @@
         ['10y breakeven', g('T10YIE'), 'pct'], ['Term premium', g('THREEFYTP10'), 'bp'], ['IG OAS', g('BAMLC0A0CM'), 'bp'], ['HY OAS', g('BAMLH0A0HYM2'), 'bp']].map(([l, s, u]) =>
         kv(l, s ? (u === 'bp' ? (s.last * 100).toFixed(0) + 'bp' : pctS(s.last)) + ` <small>${chgBpInv(s.d1m)} 1m</small>` : '—')).join('');
       const O = this.orient, card = (k, title) => { const gr = O.groups[k]; const w = isFinite(gr.score) ? (gr.score + 1) * 50 : 50;
-        return `<div class="bmo"><div class="row"><b>${title}</b><span class="badge">${gr.n} factors</span></div><div class="bmo-l ${gr.score > 0.25 ? 'up' : gr.score < -0.25 ? 'down' : 'key'}">${gr.label}</div>
+        return `<div class="bmo"><div class="row"><b>${title}</b><span class="badge">${gr.n} factor${gr.n === 1 ? '' : 's'}</span></div><div class="bmo-l ${gr.score > 0.25 ? 'up' : gr.score < -0.25 ? 'down' : 'key'}">${gr.label}</div>
           <div class="bmo-bar"><i style="left:${w.toFixed(1)}%"></i></div><div class="row small muted"><span>${k === 'duration' ? 'short' : k === 'curve' ? 'flatten' : 'de-risk'}</span><span>score ${isFinite(gr.score) ? U.fmtSigned(gr.score, 2) : '—'}${isFinite(gr.agree) ? ` · ${(gr.agree * 100).toFixed(0)}% agree` : ''}</span><span>${k === 'duration' ? 'long' : k === 'curve' ? 'steepen' : 'add risk'}</span></div></div>`; };
       const reg = (lbl, back) => { if (!this.cv || !this.cv[back]) return ''; const at = (arr, t) => (arr.find(p => p[0] === t) || [])[1]; const d2 = y(2) - at(this.cv[back], 2), d10 = y(10) - at(this.cv[back], 10);
         const r = B.curveRegime(d2 * 100, d10 * 100); return r ? `<tr><td>${lbl}</td><td class="r">${chgBpInv(d2 * 100)}</td><td class="r">${chgBpInv(d10 * 100)}</td><td class="r">${bp(r.slopeBp)}</td><td class="wrap"><b>${r.name}</b><div class="small muted">${esc(r.read)}</div></td></tr>` : ''; };
@@ -133,9 +165,38 @@
     },
 
     // ------------------------------------------------------------------ CREDIT
+    /** No ICE BofA spreads: read credit from bond ETFs instead (credit ETF vs duration-matched Treasury ETF). */
+    async creditProxy(body) {
+      const all = this.d && this.d.errors ? this.d.errors : [], ice = all.filter(e => /BAML/.test(e)), errs = ice.length ? ice : all.filter(e => /batch/.test(e)).slice(0, 1);
+      const why = this.d && this.d.fredDown ? 'This server cannot reach FRED, and the ICE BofA option-adjusted spreads are only published there. Setting FRED_API_KEY may help if only fred.stlouisfed.org is blocked (the API uses api.stlouisfed.org).'
+        : this.loading ? 'FRED is still sending series; ICE BofA spreads may arrive in a moment (the screen refreshes by itself).'
+        : `FRED did not return the ICE BofA option-adjusted spreads${errs.length ? ` (${esc(errs.slice(0, 2).join('; '))})` : ''}. Since April 2026 FRED publishes only the last 3 years of ICE data, under ICE's license; the server now asks for exactly that window and retries on each refresh.`;
+      body.innerHTML = `<div class="panel"><div class="small"><b class="key">Credit spreads unavailable.</b> ${why} <button class="btn sm ghost" id="bmCrDiag">Test connections</button></div><div id="bmCrDiagBox"></div></div>
+        ${panel('Credit proxy from bond ETFs (Yahoo): credit ETF minus duration-matched Treasury ETF', '<div id="bmCrPx"><div class="empty small">Loading ETF history…</div></div>')}`;
+      $('#bmCrDiag').onclick = () => this.diag($('#bmCrDiagBox'));
+      const PAIRS = [['HYG', 'IEI', 'High yield vs 3–7y Treasuries'], ['JNK', 'IEI', 'High yield (SPDR) vs 3–7y Treasuries'], ['LQD', 'IEF', 'IG corporates vs 7–10y Treasuries'], ['VCSH', 'SHY', 'Short IG vs 1–3y Treasuries'], ['EMB', 'IEF', 'EM sovereigns (USD) vs 7–10y Treasuries']];
+      const syms = [...new Set(PAIRS.flat().filter(x => /^[A-Z]+$/.test(x) && x.length <= 4))];
+      const got = await Promise.allSettled(syms.map(x => HUB.history(x, '1D'))), H = {};
+      syms.forEach((x, i) => { if (got[i].status === 'fulfilled' && got[i].value.length > 300) H[x] = got[i].value; });
+      const box = $('#bmCrPx'); if (!box) return;
+      const rel = (a, b) => { const m = new Map(H[b].map(x => [new Date(x.t).toISOString().slice(0, 10), x.c])); const out = [];
+        H[a].forEach(x => { const d = new Date(x.t).toISOString().slice(0, 10), c = m.get(d); if (c) out.push([x.t, x.c / c]); }); const b0 = out.length ? out[0][1] : 1; return out.map(p => [p[0], p[1] / b0 * 100]); };
+      const ret = (r, n) => r.length > n ? r[r.length - 1][1] / r[r.length - 1 - n][1] - 1 : NaN;
+      const rows = PAIRS.filter(([a, b]) => H[a] && H[b]).map(([a, b, n]) => { const r = rel(a, b), n63 = [];
+        for (let i = 63; i < r.length; i++) n63.push(r[i][1] / r[i - 63][1] - 1);
+        const r3 = ret(r, 63); return { a, b, n, r, r1: ret(r, 21), r3, r12: ret(r, 252), pct: B.pctRank(n63, r3) }; });
+      if (!rows.length) { box.innerHTML = '<div class="empty small">ETF history is unavailable too (Yahoo did not answer).</div>'; return; }
+      const f = v => isFinite(v) ? `<span class="${v >= 0 ? 'up' : 'down'}">${U.fmtSigned(v * 100, 2)}%</span>` : '—';
+      box.innerHTML = `<div class="tblwrap"><table class="tbl"><thead><tr><th>Pair</th><th></th><th class="r">1m</th><th class="r">3m</th><th class="r">1y</th><th class="r">3m vs 5y history</th></tr></thead><tbody>${rows.map(r =>
+        `<tr><td><b>${r.a} − ${r.b}</b></td><td class="muted small">${esc(r.n)}</td><td class="r">${f(r.r1)}</td><td class="r">${f(r.r3)}</td><td class="r">${f(r.r12)}</td><td class="r">${pctTag(r.pct)}</td></tr>`).join('')}</tbody></table></div>
+        <div class="cv"><canvas id="bmCrCh"></canvas></div>
+        <p class="hint">Relative total return of the credit ETF over a Treasury ETF of similar duration: rising = credit outperforming = spreads tightening; falling = spreads widening. A low 3m percentile means an unusually sharp widening by the last 5 years' standard. ETF prices include rate moves the duration match does not fully remove, and they ignore distributions on ex-dividend days, so read the direction, not the exact level. This is not an option-adjusted spread.</p>`;
+      const col = CK.colors(), cs = [col.down, col.key, col.accent, col.muted, col.up];
+      CK.xy($('#bmCrCh'), { series: rows.map((r, i) => ({ name: `${r.a}/${r.b} (start = 100)`, data: r.r, color: cs[i % cs.length] })), xFmt: ym, yFmt: v => v.toFixed(0) });
+    },
     credit(body) {
       const st = this.st, rows = CREDIT.map(([k, n, grp, dur]) => st[k] ? { k, n, grp, dur, ...st[k], be: B.creditBreakeven(st[k].last, dur) } : null).filter(Boolean);
-      if (!rows.length) { body.innerHTML = '<div class="empty">Credit spreads are unavailable (ICE BofA series on FRED did not answer).</div>'; return; }
+      if (!rows.length) return this.creditProxy(body);
       const ccc = st.BAMLH0A3HYC, bb = st.BAMLH0A1HYBB, bbb = st.BAMLC0A4CBBB, hy = st.BAMLH0A0HYM2, ig = st.BAMLC0A0CM;
       body.innerHTML = `<div class="kvgrid c5 strip">${kv('IG OAS', ig ? (ig.last * 100).toFixed(0) + 'bp' : '—')}${kv('HY OAS', hy ? (hy.last * 100).toFixed(0) + 'bp' : '—')}${kv('HY − IG', hy && ig ? ((hy.last - ig.last) * 100).toFixed(0) + 'bp' : '—')}${kv('BB − BBB (crossover)', bb && bbb ? ((bb.last - bbb.last) * 100).toFixed(0) + 'bp' : '—')}${kv('CCC ÷ BB', ccc && bb ? (ccc.last / bb.last).toFixed(2) + '×' : '—')}
         ${kv('IG yield', st.BAMLC0A0CMEY ? pctS(st.BAMLC0A0CMEY.last) : '—')}${kv('HY yield', st.BAMLH0A0HYM2EY ? pctS(st.BAMLH0A0HYM2EY.last) : '—')}${kv('HY spread share of yield', hy && st.BAMLH0A0HYM2EY ? U.fmtPct(hy.last / st.BAMLH0A0HYM2EY.last, 0, false) : '—')}${kv('EM corp OAS', st.BAMLEMCBPIOAS ? (st.BAMLEMCBPIOAS.last * 100).toFixed(0) + 'bp' : '—')}${kv('Euro HY OAS', st.BAMLHE00EHYIOAS ? (st.BAMLHE00EHYIOAS.last * 100).toFixed(0) + 'bp' : '—')}</div>

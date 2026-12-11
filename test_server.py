@@ -1,4 +1,5 @@
 """Server endpoint tests with fake data providers (no network)."""
+import time
 import sys, os, pathlib
 import numpy as np
 import pandas as pd
@@ -240,6 +241,11 @@ def test_radar_archive_and_history(client, monkeypatch, tmp_path):
     assert client.get("/api/geo/radar/history", params={"days": 99}).status_code == 422
 
 
+def _bond_reset():
+    S._FRED_DOWN["until"] = 0.0
+    S._BOND.update(thread=None, series={}, sov={}, missing=[], errors=[], done=False, started=0.0, finished=0.0)
+
+
 def test_bond_market_endpoint(client, monkeypatch):
     calls = []
 
@@ -249,15 +255,125 @@ def test_bond_market_endpoint(client, monkeypatch):
             raise RuntimeError("down")             # a failing series is reported, not fatal
         return [[f"2024-{m:02d}-01", 3.0 + m / 10] for m in range(1, 13)]
     monkeypatch.setattr(S, "fred_series", fake_fred)
-    S._CACHE.pop("bondmkt", None)
+    monkeypatch.setattr(S, "fred_batch", lambda ids, start=None, timeout=25, cosd=None: (_ for _ in ()).throw(RuntimeError("batch down")))
+    monkeypatch.setattr(S, "_ice_rescue", lambda ids, sink: [f"rescue {i}" for i in ids])
+    monkeypatch.setattr(S, "bond_fallback_series", lambda years=5: ({}, []))
+    monkeypatch.setattr(S, "_CACHE", {})
+    _bond_reset()
     r = client.get("/api/bonds")
     assert r.status_code == 200
     j = r.json()
+    for _ in range(40):                             # the loader runs in the background; poll like the screen does
+        if not j["loading"]:
+            break
+        time.sleep(0.1)
+        j = client.get("/api/bonds").json()
+    assert j["loading"] is False
     assert "DGS10" in j["series"] and j["series"]["DGS10"]["label"] == "10-year Treasury"
     assert "DE" in j["sovereigns"] and j["sovereigns"]["DE"]["region"] == "Europe"
     assert "BAMLH0A3HYC" in j["missing"] and "IRLTLT01GRM156N" in j["missing"]
     assert "GR" not in j["sovereigns"]
-    S._CACHE.pop("bondmkt", None)
+    assert any("batch" in e for e in j["errors"])
+    _bond_reset()
+
+
+def test_bond_market_all_down_is_502(client, monkeypatch):
+    monkeypatch.setattr(S, "fred_series", lambda sid, start=None: (_ for _ in ()).throw(RuntimeError("down")))
+    monkeypatch.setattr(S, "fred_batch", lambda ids, start=None, timeout=25, cosd=None: (_ for _ in ()).throw(RuntimeError("blocked")))
+    monkeypatch.setattr(S, "_ice_rescue", lambda ids, sink: [])
+    monkeypatch.setattr(S, "bond_fallback_series", lambda years=5: ({}, ["US Treasury 2026: ConnectionError"]))
+    monkeypatch.setattr(S, "_CACHE", {})
+    monkeypatch.setattr(S, "_disk", lambda key: None)
+    _bond_reset()
+    r = client.get("/api/bonds")
+    assert r.status_code == 502 and "diag/sources" in r.json()["detail"]
+    _bond_reset()
+
+
+def test_ice_series_use_fred_3y_window(client, monkeypatch):
+    """FRED serves ICE BofA spreads for 3 years only: their batch must start inside that window,
+    and a series still missing goes to the rescue path (no start date / official API)."""
+    seen, rescued = [], []
+
+    def fake_batch(ids, start=None, timeout=25, cosd=None):
+        seen.append((tuple(ids), start, cosd))
+        if any(i.startswith("BAML") for i in ids) and cosd != S.ICE_START():
+            raise RuntimeError("cosd before ICE window")
+        return {i: [["2026-01-02", 1.0]] for i in ids if i != "BAMLH0A3HYC"}
+    monkeypatch.setattr(S, "fred_batch", fake_batch)
+    monkeypatch.setattr(S, "fred_series", lambda sid, start=None: [])
+    monkeypatch.setattr(S, "bond_fallback_series", lambda years=5: ({}, []))
+    monkeypatch.setattr(S, "_ice_rescue", lambda ids, sink: (rescued.extend(ids), sink(ids[0], [["2026-01-02", 9.0]]), [])[2])
+    monkeypatch.setattr(S, "_CACHE", {})
+    _bond_reset()
+    S._bond_kick(); S._BOND["thread"].join(10)
+    j = client.get("/api/bonds").json()
+    assert all(c == S.ICE_START() for ids, _, c in seen if any(i.startswith("BAML") for i in ids))
+    assert all(c is None for ids, _, c in seen if not any(i.startswith("BAML") for i in ids))
+    assert rescued == ["BAMLH0A3HYC"] and j["series"]["BAMLH0A3HYC"]["data"][-1][1] == 9.0
+    assert "BAMLH0A0HYM2" in j["series"] and "DGS10" in j["series"]
+    _bond_reset()
+
+
+def test_fred_series_clamps_ice_start(monkeypatch):
+    got = {}
+    monkeypatch.setattr(S, "cached", lambda key, ttl, fn, persist=False: got.setdefault("key", key))
+    S.fred_series("BAMLH0A0HYM2", "2015-01-01")
+    assert got["key"] == f"fred:BAMLH0A0HYM2:{S.ICE_START()}"
+
+
+def test_bonds_without_fred_use_treasury_and_nyfed(client, monkeypatch):
+    """A host that cannot reach FRED still gets core rates: Treasury nominal/real curves and the NY Fed."""
+    import requests as rq
+    batches = []
+
+    def dead(ids, start=None, timeout=25, cosd=None):
+        batches.append(ids)
+        raise rq.ConnectionError("blocked")
+    monkeypatch.setattr(S, "fred_batch", dead)
+    monkeypatch.setattr(S, "fred_series", lambda sid, start=None: (_ for _ in ()).throw(AssertionError("no per-series retries once FRED is down")))
+    monkeypatch.setattr(S, "_disk", lambda key: None)
+    monkeypatch.setattr(S, "treasury_year", lambda yr: {f"{yr}-03-02": {"3 Mo": 4.3, "2 Yr": 3.6, "5 Yr": 3.8, "10 Yr": 4.2, "30 Yr": 4.7}})
+    monkeypatch.setattr(S, "treasury_real_year", lambda yr: {f"{yr}-03-02": {5.0: 1.4, 10.0: 1.9}})
+
+    class R:
+        def __init__(self, rows): self.rows = rows
+        def json(self): return {"refRates": self.rows}
+    def fake_get(url, params=None, **k):
+        if "effr" in url:
+            return R([{"effectiveDate": "2026-12-09", "percentRate": 3.64, "targetRateFrom": 3.50, "targetRateTo": 3.75}])
+        return R([{"effectiveDate": "2026-12-09", "percentRate": 3.66}])
+    monkeypatch.setattr(S, "http_get", fake_get)
+    monkeypatch.setattr(S, "_CACHE", {})
+    _bond_reset()
+    S._bond_kick(); S._BOND["thread"].join(10)
+    j = client.get("/api/bonds").json()
+    sr = j["series"]
+    assert sr["DGS10"]["src"] == "US Treasury par curve" and sr["DGS10"]["data"][-1][1] == 4.2
+    assert abs(sr["T10YIE"]["data"][-1][1] - 2.3) < 1e-9 and abs(sr["T10Y2Y"]["data"][-1][1] - 0.6) < 1e-9
+    assert sr["DFEDTARL"]["data"][-1][1] == 3.5 and sr["SOFR"]["data"][-1][1] == 3.66
+    assert j["fredDown"] is True and "New York Fed" in j["fallback"]
+    assert len(batches) <= 3                                    # one failed round, then FRED is skipped
+    monkeypatch.setattr(S, "get_futures_curve", lambda root: {"contracts": []})
+    f = client.get("/api/bonds/fed").json()
+    assert f["target"]["lo"] == 3.5 and f["target"]["hi"] == 3.75 and f["target"]["effr"] == 3.64
+    _bond_reset()
+
+
+def test_fred_batch_parses_columns(monkeypatch):
+    class R:
+        text = "observation_date,DGS10,DGS2\n2015-01-02,2.1,0.6\n2024-01-02,4.0,\n2024-01-03,.,4.3\n"
+    monkeypatch.setattr(S, "http_get", lambda *a, **k: R())
+    monkeypatch.setattr(S, "_CACHE", {})
+    got = S.fred_batch(["DGS10", "DGS2"], "2020-01-01")
+    assert got == {"DGS10": [["2024-01-02", 4.0]], "DGS2": [["2024-01-03", 4.3]]}
+    assert S._CACHE["fred:DGS10:2020-01-01"][1] == [["2024-01-02", 4.0]]
+
+
+def test_diag_sources(client, monkeypatch):
+    monkeypatch.setattr(S, "probe_sources", lambda timeout=8: [{"source": "FRED", "ok": False, "status": None, "ms": 5, "host": "fred.stlouisfed.org", "usedFor": "x", "error": "ConnectTimeout"}])
+    j = client.get("/api/diag/sources").json()
+    assert j["probes"][0]["source"] == "FRED" and "fredApiKey" in j and "bondLoader" in j
 
 
 def test_thin_keeps_tail():
@@ -267,6 +383,7 @@ def test_thin_keeps_tail():
 
 
 def test_bonds_fed_endpoint(client, monkeypatch):
+    monkeypatch.setattr(S, "nyfed_rates", lambda days=0: (_ for _ in ()).throw(RuntimeError("offline")))
     monkeypatch.setattr(S, "get_futures_curve", lambda root: {"contracts": [{"sym": "ZQF27.CBT", "mi": 2027 * 12, "price": 96.3, "label": "Jan 2027"}]} if root == "ZQ" else {})
     j = client.get("/api/bonds/fed").json()
     assert j["contracts"][0]["price"] == 96.3

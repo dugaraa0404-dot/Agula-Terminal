@@ -55,9 +55,10 @@
       body.innerHTML = '<div class="empty">Loading 30-day fed funds futures…</div>';
       let j; try { j = await HUB.fedFutures(); } catch (e) { body.innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
       if (this.tab !== 'fed' || !$('#bmBody')) return;
-      const st = this.stOf(), lo = st.DFEDTARL ? st.DFEDTARL.last : null, hi = st.DFEDTARU ? st.DFEDTARU.last : null;
-      if (lo == null || hi == null) { body.innerHTML = '<div class="empty">The current fed funds target range (FRED DFEDTARL / DFEDTARU) is unavailable, so the odds can\'t be anchored.</div>'; return; }
-      const effr = st.EFFR ? st.EFFR.last : lo + 0.08;
+      const st = this.stOf(), T = j.target || {};
+      const lo = st.DFEDTARL ? st.DFEDTARL.last : isFinite(T.lo) ? T.lo : null, hi = st.DFEDTARU ? st.DFEDTARU.last : isFinite(T.hi) ? T.hi : null;
+      if (lo == null || hi == null) { body.innerHTML = '<div class="empty">The current fed funds target range is unavailable (neither FRED nor the New York Fed answered), so the odds can\'t be anchored. Use <b>Test connections</b> on the Overview tab to see which source this server cannot reach.</div>'; return; }
+      const effr = st.EFFR ? st.EFFR.last : isFinite(T.effr) ? T.effr : lo + 0.08;
       const rows = R.fedOdds({ contracts: j.contracts, decisions: j.decisions, effr, target: { lo, hi } });
       if (!rows.length) { body.innerHTML = `<div class="empty">No upcoming FOMC meeting is covered by the fed funds futures that loaded (${j.contracts.length} contracts). Try again later.</div>`; return; }
       const nx = rows[0], last = rows[rows.length - 1], ranges = [...new Set(rows.flatMap(r => r.bins.map(b => b.lo)))].sort((a, b) => b - a);
