@@ -56,8 +56,19 @@
         : this.d ? `${this.d.fredDown || (this.d.fallback || []).length && !Object.values(this.d.series).some(x => x.src === 'FRED') ? `FRED is not reachable from this server: core rates come from ${this.d.fallback.some(x => /Treasury/.test(x)) ? 'the US Treasury' : ''}${this.d.fallback.some(x => /Treasury/.test(x)) && this.d.fallback.includes('New York Fed') ? ' and ' : ''}${this.d.fallback.includes('New York Fed') ? 'the New York Fed' : ''} instead; credit spreads, term premium and sovereigns need FRED.` : this.d.source + '.'} Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}${this.cv ? '' : ' · Treasury curve unavailable'}`
         : `Bond data unavailable${this.err ? ': ' + this.err.replace(/\.$/, '') : ''}. Treasury curve ${this.cv ? 'loaded' : 'also unavailable'}.`;
       this.show();
-      const again = this.loading || (!this.d && !this.cv);
-      if (again && this.tries < 30) { this.tries++; this.retryT = setTimeout(() => this.load(), this.loading ? 6000 : 30000); }
+      const again = this.loading || !this.d || !this.cv;        // keep trying for whatever is still missing
+      if (again && this.tries < 40) { this.tries++; this.retryT = setTimeout(() => this.load(), this.loading ? 6000 : [5, 10, 20, 30][Math.min(this.tries - 1, 3)] * 1000); }
+      this.banner();
+    },
+    /** A strip above the tabs' content when bond data is missing but the screen still has something to show. */
+    banner() {
+      let el = $('#bmBan'); const body = $('#bmBody'); if (!body) return;
+      if (this.d || this.loading || (!this.d && !this.cv)) { if (el) el.remove(); return; }
+      if (!el) { el = document.createElement('div'); el.id = 'bmBan'; el.className = 'panel'; body.parentNode.insertBefore(el, body); }
+      el.innerHTML = `<div class="row" style="gap:8px;flex-wrap:wrap"><span class="small"><b class="key">Bond series not loaded</b> (${esc((this.err || 'unknown error').replace(/\.$/, ''))}). Showing what the Treasury curve allows; retrying automatically.</span>
+        <button class="btn sm ghost" id="bmBanRetry">Retry now</button><button class="btn sm ghost" id="bmBanDiag">Test connections</button></div><div id="bmBanBox"></div>`;
+      $('#bmBanRetry').onclick = () => { this.tries = 0; this.load(); };
+      $('#bmBanDiag').onclick = () => this.diag($('#bmBanBox'));
     },
     /** Explain a failure: which provider this server cannot reach, and what to do about it. */
     async diag(box) {
