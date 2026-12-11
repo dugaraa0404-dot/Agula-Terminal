@@ -201,7 +201,7 @@ const HUB = (() => {
   const diagSources = () => get('/api/diag/sources');
   const fedFutures = () => get('/api/bonds/fed', {}, 10 * 60e3);
   const mm = () => get('/api/mm', {}, 30 * 60e3);
-  const curveHistory = () => get('/api/curve/history', {}, 60 * 60e3);
+  const curveHistory = (years = 6) => get('/api/curve/history', years === 6 ? {} : { years }, 60 * 60e3);
   const worldCurves = () => get('/api/curves/world', {}, 60 * 60e3);
   curve().catch(() => {});
 
