@@ -3050,9 +3050,9 @@ def api_curve():
 
 
 @app.get("/api/curve/history")
-def api_curve_history():
-    """Daily US Treasury par yields, every tenor, about six years."""
-    return guard(get_curve_history)
+def api_curve_history(years: int = Query(6, ge=1, le=30)):
+    """Daily US Treasury par yields, every tenor, for the last `years` years (default 6)."""
+    return guard(lambda: get_curve_history(years))
 
 
 @app.get("/api/curves/world")

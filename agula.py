@@ -3051,9 +3051,9 @@ def api_curve():
 
 
 @app.get("/api/curve/history")
-def api_curve_history():
-    """Daily US Treasury par yields, every tenor, about six years."""
-    return guard(get_curve_history)
+def api_curve_history(years: int = Query(6, ge=1, le=30)):
+    """Daily US Treasury par yields, every tenor, for the last `years` years (default 6)."""
+    return guard(lambda: get_curve_history(years))
 
 
 @app.get("/api/curves/world")
@@ -8604,7 +8604,7 @@ const HUB = (() => {
   const diagSources = () => get('/api/diag/sources');
   const fedFutures = () => get('/api/bonds/fed', {}, 10 * 60e3);
   const mm = () => get('/api/mm', {}, 30 * 60e3);
-  const curveHistory = () => get('/api/curve/history', {}, 60 * 60e3);
+  const curveHistory = (years = 6) => get('/api/curve/history', years === 6 ? {} : { years }, 60 * 60e3);
   const worldCurves = () => get('/api/curves/world', {}, 60 * 60e3);
   curve().catch(() => {});
 
@@ -12728,6 +12728,153 @@ const WCE = (() => {
 if (typeof module !== 'undefined' && module.exports) module.exports = WCE;
 
 /* ============================================================================
+   Agula Terminal — bond portfolio stress engine (BSTR)
+   · Prices fixed-coupon bonds off a zero curve plus a spread (semiannual coupons)
+   · Risk: market value, modified duration, convexity, DV01, key-rate DV01s (triangular bumps)
+   · Scenarios: any curve change given as bp by tenor, fully repriced; duration and
+     duration + convexity approximations for comparison
+   · Historical curve changes between dates (named episodes, worst rolling windows)
+   · Historical-simulation and factor Monte Carlo VaR / expected shortfall
+   · Hedge ratios that neutralize level, slope and curvature (PCA) or key-rate DV01s
+   No DOM, no network: loads in the browser (as BSE) and in Node for tests.
+   ========================================================================== */
+'use strict';
+
+const BSE = (() => {
+  const isNum = x => typeof x === 'number' && isFinite(x);
+  const KEYS = [0.25, 0.5, 1, 2, 3, 5, 7, 10, 20, 30];
+  const interp = (pts, t) => { if (!pts.length) return 0; if (t <= pts[0][0]) return pts[0][1]; if (t >= pts[pts.length - 1][0]) return pts[pts.length - 1][1];
+    for (let i = 1; i < pts.length; i++) if (t <= pts[i][0]) { const [x0, y0] = pts[i - 1], [x1, y1] = pts[i]; return y0 + (y1 - y0) * (t - x0) / (x1 - x0); } return 0; };
+  const quantile = (a, q) => { if (!a.length) return NaN; const b = Float64Array.from(a).sort(), i = (b.length - 1) * q, lo = Math.floor(i), hi = Math.ceil(i); return b[lo] + (b[hi] - b[lo]) * (i - lo); };
+
+  /** Cash-flow times and amounts per 100 face. Coupon in %, maturity in years from today. */
+  function flows(bond) {
+    const T = bond.mat, c = bond.cpn / 2, out = [];
+    for (let t = T; t > 1e-9; t -= 0.5) out.push([t, (Math.abs(t - T) < 1e-9 ? 100 : 0) + c]);
+    return out.reverse();
+  }
+
+  /**
+   * Dirty price per 100 face. zero: t → continuously compounded zero rate (decimal).
+   * shift: [[tenor, bp]] curve change; spread in bp (bond.spr) added to every discount rate.
+   */
+  function price(bond, zero, shift = null, extraBp = 0) {
+    const s = ((bond.spr || 0) + extraBp) / 1e4;
+    return flows(bond).reduce((pv, [t, cf]) => pv + cf * Math.exp(-(zero(t) + (shift ? interp(shift, t) / 1e4 : 0) + s) * t), 0);
+  }
+
+  /** Risk of one position: value, DV01, duration, convexity, key-rate DV01s ($ per 1bp, positive = loses when yields rise). */
+  function risk(pos, zero, keys = KEYS) {
+    const P = price(pos, zero), up = price(pos, zero, null, 1), dn = price(pos, zero, null, -1), q = pos.face / 100;
+    const mv = P * q, dv01 = (dn - up) / 2 * q, dur = (dn - up) / (2 * P * 1e-4), conv = (up + dn - 2 * P) / (P * 1e-8);
+    const krd = keys.map((k, i) => { const tri = keys.map((x, j) => [x, j === i ? 1 : 0]); return (P - price(pos, zero, tri)) * q; });
+    return { price: P, mv, dv01, dur, conv, krd };
+  }
+
+  /** Portfolio risk: positions summed, plus weighted duration and convexity. */
+  function portfolio(positions, zero, keys = KEYS) {
+    const rows = positions.filter(p => p.face && p.mat > 0).map(p => ({ ...p, ...risk(p, zero, keys) }));
+    const mv = rows.reduce((s, r) => s + r.mv, 0), dv01 = rows.reduce((s, r) => s + r.dv01, 0);
+    return { rows, mv, dv01, dur: mv ? rows.reduce((s, r) => s + r.dur * r.mv, 0) / mv : 0, conv: mv ? rows.reduce((s, r) => s + r.conv * r.mv, 0) / mv : 0,
+      krd: keys.map((_, i) => rows.reduce((s, r) => s + r.krd[i], 0)), keys };
+  }
+
+  /** P&L of a curve change: full revaluation, plus duration-only and duration + convexity estimates (using the average shift). */
+  function scenario(positions, zero, shift, spreadBp = 0) {
+    let full = 0, base = 0;
+    positions.filter(p => p.face && p.mat > 0).forEach(p => { const q = p.face / 100, P0 = price(p, zero); base += P0 * q; full += (price(p, zero, shift, spreadBp) - P0) * q; });
+    return { pnl: full, pct: base ? full / base : 0 };
+  }
+  function approx(port, dyBp) { const dy = dyBp / 1e4; return { dur: -port.dur * dy * port.mv, durConv: (-port.dur * dy + 0.5 * port.conv * dy * dy) * port.mv }; }
+
+  /** Fast P&L from key-rate DV01s and convexity for a shift at the key tenors (bp). */
+  function krdPnl(port, shiftAtKeys) {
+    const lin = -port.krd.reduce((s, k, i) => s + k * shiftAtKeys[i], 0);
+    const avg = shiftAtKeys.reduce((s, x) => s + x, 0) / shiftAtKeys.length / 1e4;
+    return lin + 0.5 * port.conv * avg * avg * port.mv;
+  }
+
+  /** Curve change (bp) at the key tenors between two dates of a curve matrix { tenors, dates, Y }. */
+  function changeBetween(mat, d0, d1, keys = KEYS) {
+    const i0 = mat.dates.findIndex(d => d >= d0), i1 = (() => { let k = -1; mat.dates.forEach((d, i) => { if (d <= d1) k = i; }); return k; })();
+    if (i0 < 0 || i1 < 0 || i1 <= i0) return null;
+    const pts = (row) => mat.tenors.map((t, j) => [t, row[j]]).filter(p => isNum(p[1]));
+    const a = pts(mat.Y[i0]), b = pts(mat.Y[i1]); if (a.length < 3 || b.length < 3) return null;
+    return { from: mat.dates[i0], to: mat.dates[i1], shift: keys.map(k => [k, (interp(b, k) - interp(a, k)) * 100]) };
+  }
+
+  /** All overlapping h-day curve changes (bp at the key tenors) from a curve matrix. */
+  function historicalShifts(mat, h = 10, keys = KEYS) {
+    const pts = row => mat.tenors.map((t, j) => [t, row[j]]).filter(p => isNum(p[1]));
+    const out = [];
+    for (let i = h; i < mat.Y.length; i++) {
+      const a = pts(mat.Y[i - h]), b = pts(mat.Y[i]); if (a.length < 4 || b.length < 4) continue;
+      out.push({ date: mat.dates[i], from: mat.dates[i - h], shift: keys.map(k => (interp(b, k) - interp(a, k)) * 100) });
+    }
+    return out;
+  }
+
+  /** Historical-simulation VaR and expected shortfall (losses positive) from P&L samples. */
+  function varES(pnls, levels = [0.95, 0.99]) {
+    return levels.map(l => { const q = quantile(pnls, 1 - l), tail = pnls.filter(x => x <= q); return { level: l, var: -q, es: tail.length ? -tail.reduce((s, x) => s + x, 0) / tail.length : -q }; });
+  }
+
+  // seeded normal RNG
+  function rng(seed = 7) {
+    let a = seed >>> 0;
+    const u = () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+    return () => { let x = 0, y = 0; while (x === 0) x = u(); while (y === 0) y = u(); return Math.sqrt(-2 * Math.log(x)) * Math.cos(2 * Math.PI * y); };
+  }
+
+  /**
+   * Factor Monte Carlo: shifts = Σ_f z_f · σ_f · √h · loading_f (PCA factors, bp per day), mapped to the
+   * key tenors; P&L by key-rate DV01s + convexity. Optional fat tails via Student-t (df).
+   */
+  function factorMC(port, pca, { h = 10, n = 20000, seed = 3, df = 0, keys = KEYS } = {}) {
+    const z = rng(seed), k = pca.loadings.length, maps = pca.loadings.map(l => keys.map(t => interp(pca.tenors.map((x, j) => [x, l[j]]), t)));
+    const chi = df > 2 ? () => { let s = 0; for (let i = 0; i < df; i++) { const g = z(); s += g * g; } return Math.sqrt(s / df) * Math.sqrt(df / (df - 2)); } : null;
+    const out = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const sc = chi ? 1 / chi() : 1, shift = keys.map(() => 0);
+      for (let f = 0; f < k; f++) { const a = z() * sc * pca.volBp[f] * Math.sqrt(h); for (let j = 0; j < keys.length; j++) shift[j] += a * maps[f][j]; }
+      out[i] = krdPnl(port, shift);
+    }
+    return Array.from(out);
+  }
+
+  /** Solve a small dense linear system A x = b (Gaussian elimination, partial pivoting). */
+  function solve(A, b) {
+    const n = b.length, M = A.map((r, i) => [...r, b[i]]);
+    for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r; [M[c], M[p]] = [M[p], M[c]]; if (Math.abs(M[c][c]) < 1e-14) return null;
+      for (let r = 0; r < n; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let q = c; q <= n; q++) M[r][q] -= f * M[c][q]; } }
+    return M.map((r, i) => r[n] / M[i][i]);
+  }
+
+  /**
+   * Hedge with par bonds at the given tenors (face per instrument) so the portfolio's exposure to
+   * each PCA factor is zero. Exposure to factor f = Σ_i KRD_i · loading_f(key_i).
+   */
+  function factorHedge(port, pca, zero, hedgeTenors = [2, 10, 30], keys = KEYS) {
+    const k = Math.min(pca.loadings.length, hedgeTenors.length), maps = pca.loadings.slice(0, k).map(l => keys.map(t => interp(pca.tenors.map((x, j) => [x, l[j]]), t)));
+    const expo = krd => maps.map(m => krd.reduce((s, x, i) => s + x * m[i], 0));
+    const inst = hedgeTenors.slice(0, k).map(T => { const cpn = parYield(zero, T) * 100, b = { mat: T, cpn, face: 1e6 }; return { T, cpn, ...risk(b, zero, keys) }; });
+    const A = maps.map((_, f) => inst.map(x => expo(x.krd)[f] / 1e6)), target = expo(port.krd).map(v => -v);
+    const face = solve(A, target); if (!face) return null;
+    const after = keys.map((_, i) => port.krd[i] + inst.reduce((s, x, j) => s + x.krd[i] / 1e6 * face[j], 0));
+    return { inst: inst.map((x, j) => ({ T: x.T, cpn: x.cpn, face: face[j], dv01: x.dv01 / 1e6 * face[j] })), before: expo(port.krd), after: expo(after), krdAfter: after };
+  }
+
+  /** Semiannual par yield (decimal) implied by a zero curve. */
+  function parYield(zero, T) {
+    let ann = 0; for (let t = T; t > 1e-9; t -= 0.5) ann += 0.5 * Math.exp(-zero(t) * t);
+    return (1 - Math.exp(-zero(T) * T)) / ann;
+  }
+
+  return { KEYS, interp, flows, price, risk, portfolio, scenario, approx, krdPnl, changeBetween, historicalShifts, varES, factorMC, factorHedge, parYield, quantile, solve };
+})();
+if (typeof module !== 'undefined' && module.exports) module.exports = BSE;
+
+/* ============================================================================
    Agula Terminal — shell: command line, router, watchlist, tape, alerts
    ========================================================================== */
 'use strict';
@@ -12745,7 +12892,7 @@ const APP = (() => {
   const ALIAS = { GP: 'CHART', G: 'CHART', GIP: 'CHART', CN: 'DES', Q: 'DES', QUOTE: 'DES', VAL: 'DCF', VALUE: 'DCF', OPTIONS: 'OPT', OMON: 'OPT', RISK: 'PORT', PRT: 'PORT', YC: 'CURVE', FI: 'CURVE', GC: 'CURVE',
     FXC: 'FX', WCRS: 'FX', SCREEN: 'SCRN', EQS: 'SCRN', CAL: 'ECO', CALENDAR: 'ECO', MACRO: 'ECO', ECOW: 'ECO', MARKET: 'MON', TOP: 'NEWS', N: 'NEWS', HEADLINES: 'NEWS', WIRE: 'NEWS', SETTINGS: 'SET', '?': 'HELP',
     LAUNCHPAD: 'LP', BLP: 'LP', HEAT: 'IMAP', HEATMAP: 'IMAP', MOVERS: 'MOST', ACTIVE: 'MOST', ERN: 'EVTS', EARNINGS: 'EVTS', EA: 'EVTS', COMM: 'GLCO', COMMODITIES: 'GLCO', BTMM: 'CURVE',
-    CRYPTOS: 'CRYP', COINS: 'CRYP', COR: 'CORR', CORRELATION: 'CORR', MAP: 'GEO', GEOPOLITICS: 'GEO', GPR: 'GEO', ALERTS: 'ALRT', ALRTS: 'ALRT', BOND: 'YAS', BONDS: 'YAS', YA: 'YAS', DUR: 'YAS', DURATION: 'YAS', BOND_CALC: 'YAS', BMON: 'BMKT', BONDMKT: 'BMKT', BONDMARKET: 'BMKT', FIM: 'BMKT', SOV: 'BMKT', SOVEREIGN: 'BMKT', SOVEREIGNS: 'BMKT', WGB: 'BMKT', CREDIT: 'BMKT', SPREADS: 'BMKT', OAS: 'BMKT', BREAKEVEN: 'BMKT', BREAKEVENS: 'BMKT', TIPS: 'BMKT', TERMPREMIUM: 'BMKT', RATES: 'BMKT', FEDWATCH: 'WIRP', FOMC: 'WIRP', FEDODDS: 'WIRP', RATEODDS: 'WIRP', CHEAPEST: 'CTD', IMPLIEDREPO: 'CTD', TBASIS: 'CTD', RATEMODELS: 'BMOD', WORLDCURVES: 'WCRV', GLOBALCURVES: 'WCRV', WCURVE: 'WCRV', JGB: 'WCRV', JGBS: 'WCRV', GILTS: 'WCRV', BUNDS: 'WCRV', EUSOV: 'WCRV', PERIPHERY: 'WCRV', HEDGED: 'WCRV', SPILLOVER: 'WCRV', PCA: 'CRVM', CURVEPCA: 'CRVM', CIR: 'CRVM', HULLWHITE: 'CRVM', HW: 'CRVM', SHORTRATE: 'CRVM', RATESIM: 'CRVM', MONEY: 'MMKT', MONEYMKT: 'MMKT', MMR: 'MMKT', SOFR: 'MMKT', ESTR: 'MMKT', SONIA: 'MMKT', TONA: 'MMKT', REPO: 'MMKT', OIS: 'MMKT', IORB: 'MMKT', RRP: 'MMKT', LIQUIDITY: 'MMKT', VASICEK: 'BMOD', RECESSION: 'BMOD', TRADE: 'DESK', BOT: 'DESK', BOTS: 'DESK', PAPER: 'DESK', EMSX: 'DESK', AGENT: 'DESK', AGENTS: 'DESK', BT: 'LAB', BACKTEST: 'LAB', STRAT: 'LAB', STRATEGY: 'LAB', STRATEGIES: 'LAB', OSA: 'DRV', OV: 'DRV', OPTSTRAT: 'DRV', STRATEGIES_OPT: 'DRV', DERIV: 'DRV', DERIVATIVES: 'DRV', FUTURES: 'FUT', CT: 'FUT', TERM: 'FUT', BASIS: 'FUT', PERP: 'FUT', PERPS: 'FUT', FUNDING: 'FUT', COT: 'FUT', CFTC: 'FUT', SEAS: 'FUT', SEASONALITY: 'FUT', CARRY: 'FUT', BETA: 'RISK', VAR: 'RISK', HRA: 'RISK', DRAWDOWN: 'RISK', CRYPTOA: 'CRX', ONCHAIN: 'CRX', HALVING: 'CRX', WORLD: 'WEI', INDICES: 'WEI', COMMITTEE: 'DESK', TA: 'CHART', TECH: 'CHART', TECHNICAL: 'CHART', TECHNICALS: 'CHART', PIVOT: 'CHART', PIVOTS: 'CHART', FIB: 'CHART', ICHIMOKU: 'CHART', PATTERNS: 'CHART', DAYTRADE: 'DAY', INTRADAY: 'DAY', ORB: 'DAY', VWAP: 'DAY', RVOL: 'DAY', GAPS: 'DAY', VERDICT: 'DESK', TRADEDESK: 'DESK',
+    CRYPTOS: 'CRYP', COINS: 'CRYP', COR: 'CORR', CORRELATION: 'CORR', MAP: 'GEO', GEOPOLITICS: 'GEO', GPR: 'GEO', ALERTS: 'ALRT', ALRTS: 'ALRT', BOND: 'YAS', BONDS: 'YAS', YA: 'YAS', DUR: 'YAS', DURATION: 'YAS', BOND_CALC: 'YAS', BMON: 'BMKT', BONDMKT: 'BMKT', BONDMARKET: 'BMKT', FIM: 'BMKT', SOV: 'BMKT', SOVEREIGN: 'BMKT', SOVEREIGNS: 'BMKT', WGB: 'BMKT', CREDIT: 'BMKT', SPREADS: 'BMKT', OAS: 'BMKT', BREAKEVEN: 'BMKT', BREAKEVENS: 'BMKT', TIPS: 'BMKT', TERMPREMIUM: 'BMKT', RATES: 'BMKT', FEDWATCH: 'WIRP', FOMC: 'WIRP', FEDODDS: 'WIRP', RATEODDS: 'WIRP', CHEAPEST: 'CTD', IMPLIEDREPO: 'CTD', TBASIS: 'CTD', RATEMODELS: 'BMOD', BSTRESS: 'BSTR', BONDSTRESS: 'BSTR', STRESSLAB: 'BSTR', BVAR: 'BSTR', BONDVAR: 'BSTR', KRD: 'BSTR', IRRBB: 'BSTR', WORLDCURVES: 'WCRV', GLOBALCURVES: 'WCRV', WCURVE: 'WCRV', JGB: 'WCRV', JGBS: 'WCRV', GILTS: 'WCRV', BUNDS: 'WCRV', EUSOV: 'WCRV', PERIPHERY: 'WCRV', HEDGED: 'WCRV', SPILLOVER: 'WCRV', PCA: 'CRVM', CURVEPCA: 'CRVM', CIR: 'CRVM', HULLWHITE: 'CRVM', HW: 'CRVM', SHORTRATE: 'CRVM', RATESIM: 'CRVM', MONEY: 'MMKT', MONEYMKT: 'MMKT', MMR: 'MMKT', SOFR: 'MMKT', ESTR: 'MMKT', SONIA: 'MMKT', TONA: 'MMKT', REPO: 'MMKT', OIS: 'MMKT', IORB: 'MMKT', RRP: 'MMKT', LIQUIDITY: 'MMKT', VASICEK: 'BMOD', RECESSION: 'BMOD', TRADE: 'DESK', BOT: 'DESK', BOTS: 'DESK', PAPER: 'DESK', EMSX: 'DESK', AGENT: 'DESK', AGENTS: 'DESK', BT: 'LAB', BACKTEST: 'LAB', STRAT: 'LAB', STRATEGY: 'LAB', STRATEGIES: 'LAB', OSA: 'DRV', OV: 'DRV', OPTSTRAT: 'DRV', STRATEGIES_OPT: 'DRV', DERIV: 'DRV', DERIVATIVES: 'DRV', FUTURES: 'FUT', CT: 'FUT', TERM: 'FUT', BASIS: 'FUT', PERP: 'FUT', PERPS: 'FUT', FUNDING: 'FUT', COT: 'FUT', CFTC: 'FUT', SEAS: 'FUT', SEASONALITY: 'FUT', CARRY: 'FUT', BETA: 'RISK', VAR: 'RISK', HRA: 'RISK', DRAWDOWN: 'RISK', CRYPTOA: 'CRX', ONCHAIN: 'CRX', HALVING: 'CRX', WORLD: 'WEI', INDICES: 'WEI', COMMITTEE: 'DESK', TA: 'CHART', TECH: 'CHART', TECHNICAL: 'CHART', TECHNICALS: 'CHART', PIVOT: 'CHART', PIVOTS: 'CHART', FIB: 'CHART', ICHIMOKU: 'CHART', PATTERNS: 'CHART', DAYTRADE: 'DAY', INTRADAY: 'DAY', ORB: 'DAY', VWAP: 'DAY', RVOL: 'DAY', GAPS: 'DAY', VERDICT: 'DESK', TRADEDESK: 'DESK',
     FIN: 'FA', FS: 'FA', FINANCIALS: 'FA', STATEMENTS: 'FA', RATIOS: 'RATIO', FSA: 'RATIO', ALTMAN: 'RATIO', PIOTROSKI: 'RATIO', DUPONT: 'RATIO', HOLDERS: 'HDS', OWNERS: 'HDS', OWNERSHIP: 'HDS', INSIDERS: 'HDS', DIVIDENDS: 'DVD', DIVS: 'DVD', SPLITS: 'DVD',
     SIM: 'GSIM', SCENARIO: 'GSIM', SCENARIOS: 'GSIM', SIMULATOR: 'GSIM', WHATIF: 'GSIM', WARGAME: 'GSIM', HISTORY: 'HIST', EVENTS: 'HIST', TIMELINE: 'HIST', COUNTRY: 'CTRY', COUNTRIES: 'CTRY', WB: 'CTRY', DIRECTORY: 'MENU', FUNCTIONS: 'MENU', CALCULATOR: 'CALC', CALCULATORS: 'CALC', TVM: 'CALC', LOANCALC: 'CALC' };
   // Bloomberg's yellow market-sector keys -> the monitor for that market
@@ -12757,7 +12904,7 @@ const APP = (() => {
     WEI: ['MON', 'IMAP', 'GEO', 'FX', 'CURVE', 'GLCO'], GLCO: ['WEI', 'GEO', 'FX', 'CURVE'], CRYP: ['CRX', 'FUT', 'WEI', 'CORR', 'DES'], IMAP: ['MOST', 'SCRN', 'WEI', 'EVTS', 'CORR'], MOST: ['IMAP', 'SCRN', 'EVTS', 'DES'],
     EVTS: ['ECO', 'MOST', 'DES', 'NEWS'], GEO: ['GSIM', 'HIST', 'CTRY', 'NEWS', 'GLCO', 'WEI', 'FX', 'ALRT'], FA: ['RATIO', 'HDS', 'DVD', 'DCF', 'DES', 'EVTS', 'NEWS', 'CHART'], RATIO: ['FA', 'DCF', 'HDS', 'DVD', 'DES', 'SCRN', 'CORR'], HDS: ['DES', 'FA', 'DVD', 'NEWS'], DVD: ['FA', 'RATIO', 'HDS', 'DES'],
     GSIM: ['HIST', 'GEO', 'CTRY', 'GLCO', 'PORT', 'FX', 'NEWS'], HIST: ['GSIM', 'GEO', 'CTRY', 'NEWS', 'WEI', 'GLCO'], CTRY: ['GSIM', 'GEO', 'FX', 'WEI', 'ECO', 'HIST'], MENU: ['HELP', 'CALC', 'SET'], CALC: ['YAS', 'PORT', 'DCF'], ALRT: ['DESK', 'MON', 'LP'], CORR: ['PORT', 'CHART', 'IMAP'],
-    NEWS: ['GEO', 'ECO', 'EVTS'], PORT: ['RISK', 'CORR', 'GSIM', 'DES'], DCF: ['DES', 'EVTS', 'SCRN'], OPT: ['DRV', 'DES', 'CHART', 'FUT'], CURVE: ['BMKT', 'YAS', 'ECO', 'FX', 'WEI'], YAS: ['BMKT', 'CURVE', 'ECO', 'FX', 'PORT'], BMKT: ['WIRP', 'CTD', 'BMOD', 'MMKT', 'YAS', 'CURVE', 'ECO', 'FUT', 'NEWS'], WIRP: ['BMKT', 'CURVE', 'ECO', 'FUT'], CTD: ['BMKT', 'FUT', 'YAS', 'CURVE'], BMOD: ['BMKT', 'WIRP', 'MMKT', 'CRVM', 'CURVE', 'ECO'], MMKT: ['WIRP', 'BMKT', 'BMOD', 'CTD', 'FX', 'CURVE'], CRVM: ['CURVE', 'BMOD', 'BMKT', 'YAS', 'MMKT', 'WCRV'], WCRV: ['BMKT', 'CRVM', 'MMKT', 'CURVE', 'FX', 'WEI'], FX: ['GEO', 'CURVE', 'WEI'], SCRN: ['IMAP', 'MOST', 'EVTS'],
+    NEWS: ['GEO', 'ECO', 'EVTS'], PORT: ['RISK', 'CORR', 'GSIM', 'DES'], DCF: ['DES', 'EVTS', 'SCRN'], OPT: ['DRV', 'DES', 'CHART', 'FUT'], CURVE: ['BMKT', 'YAS', 'ECO', 'FX', 'WEI'], YAS: ['BMKT', 'CURVE', 'ECO', 'FX', 'PORT'], BMKT: ['WIRP', 'CTD', 'BMOD', 'MMKT', 'YAS', 'CURVE', 'ECO', 'FUT', 'NEWS'], WIRP: ['BMKT', 'CURVE', 'ECO', 'FUT'], CTD: ['BMKT', 'FUT', 'YAS', 'CURVE'], BMOD: ['BMKT', 'WIRP', 'MMKT', 'CRVM', 'CURVE', 'ECO'], MMKT: ['WIRP', 'BMKT', 'BMOD', 'CTD', 'FX', 'CURVE'], CRVM: ['CURVE', 'BMOD', 'BMKT', 'YAS', 'MMKT', 'WCRV'], WCRV: ['BMKT', 'CRVM', 'MMKT', 'CURVE', 'FX', 'WEI'], BSTR: ['YAS', 'CRVM', 'BMKT', 'CTD', 'RISK'], FX: ['GEO', 'CURVE', 'WEI'], SCRN: ['IMAP', 'MOST', 'EVTS'],
     ECO: ['EVTS', 'CURVE', 'NEWS'], LP: ['MON', 'DESK', 'GEO'],
   };
 
@@ -13114,6 +13261,7 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
         ['SCRN', 'Screener of 65 US large caps with filter expressions, factor score and scatter plot'],
         ['WIRP', 'Fed meeting odds from 30-day fed funds futures: implied rate, cut/hold/hike probabilities and target-range distribution for each FOMC decision (also FEDWATCH, FOMC)'],
         ['CTD', 'Treasury futures basis (ZT/ZF/ZN/ZB/UB): conversion factors, gross and net basis, carry, implied repo, cheapest-to-deliver, futures DV01; model basket or paste the real one'],
+        ['BSTR', 'Bond portfolio stress lab: build a bond portfolio priced off the Treasury curve; duration, convexity and key-rate DV01s; parallel shifts (full repricing vs duration / convexity), twists, PCA shocks, credit-spread widening; replays of 2008, 2013, 2020, 2022, 2023 and 2025; worst historical windows; historical and PCA Monte Carlo VaR / ES; level-slope-curvature and DV01 hedges (aliases BSTRESS, BVAR, KRD, IRRBB)'],
         ['WCRV', 'World government curves: US, euro area (AAA and all issuers), UK, Japan, Canada and Australia from official sources, Nelson–Siegel level / slope / curvature by region, 2s10s and 5s30s, 10-year spreads and spillover betas to US yields, a correlation matrix, euro-area and EU sovereign spreads to Bunds, and FX-hedged 10-year yields for USD, EUR, GBP and JPY investors (aliases JGB, GILTS, BUNDS, EUSOV, HEDGED)'],
         ['CRVM', 'Curve factors & short-rate simulation: PCA of the Treasury curve (level, slope, curvature loadings, factor history, rich / cheap tenors), PCA scenario shocks, Vasicek and CIR fitted to the 3-month bill, Hull–White fitted to today\'s curve, and Monte Carlo fan charts of the short rate and of future 2- and 10-year yields (aliases PCA, CIR, HW, HULLWHITE, SHORTRATE)'],
         ['MMKT', 'Money markets: SOFR, €STR, SONIA and TONA against policy rates, the Fed corridor (IORB, ON RRP, SOFR percentiles), a funding-stress index, Ornstein–Uhlenbeck fits of each spread to policy, month/quarter-end effects, spikes, pass-through, compounded-in-arrears rates and a Monte Carlo of the compounded rate under a policy path (aliases SOFR, ESTR, SONIA, TONA, REPO, MONEY)'],
@@ -18529,6 +18677,181 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
 })();
 
 /* ============================================================================
+   Agula Terminal — BSTR: bond portfolio scenario & stress lab
+   Build a portfolio of fixed-coupon bonds priced off today's US Treasury curve (plus a credit
+   spread), see its duration, convexity and key-rate DV01s, then stress it: parallel shifts and
+   twists (full repricing vs duration / convexity estimates), PCA factor shocks, replayed
+   historical episodes (2008, 2013, 2020, 2022, 2023, 2025…), the worst historical windows,
+   historical-simulation and factor Monte Carlo VaR, and factor-neutral hedges.
+   Source: US Treasury daily par yield curve, up to 20 years (no FRED).
+   ========================================================================== */
+'use strict';
+
+(() => {
+  const { panel, kv, $, $$ } = APP;
+  const esc = U.esc, B = BSE, C = CRVE;
+  const tl = t => t < 1 ? Math.round(t * 12) + 'm' : t + 'y';
+  const usd = (x, d = 0) => x == null || !isFinite(x) ? '—' : (x < 0 ? '−$' : '$') + U.fmt(Math.abs(x), d);
+  const usdS = x => x == null || !isFinite(x) ? '—' : (x < 0 ? '−$' : '+$') + U.fmtBig(Math.abs(x), 2).replace(/^\$/, '');
+  const pct = (x, d = 2) => x == null || !isFinite(x) ? '—' : (x * 100).toFixed(d) + '%';
+  const TABS = [['port', 'Portfolio & risk'], ['scn', 'Scenarios'], ['hist', 'History & VaR'], ['hedge', 'Hedging'], ['guide', 'Methods']];
+  const DEFAULT = [
+    { name: 'UST 2y', face: 10e6, cpn: 3.5, mat: 2, spr: 0 }, { name: 'UST 5y', face: 10e6, cpn: 3.75, mat: 5, spr: 0 }, { name: 'UST 10y', face: 10e6, cpn: 4.25, mat: 10, spr: 0 },
+    { name: 'UST 30y', face: 5e6, cpn: 4.75, mat: 30, spr: 0 }, { name: 'IG corporate 7y', face: 5e6, cpn: 5, mat: 7, spr: 110 },
+  ];
+  const EPISODES = [
+    ['Lehman and the flight to quality', '2008-09-12', '2008-12-31', 'Treasuries rallied as the Fed cut to zero and launched QE1.'],
+    ['Taper tantrum', '2013-05-01', '2013-09-05', 'Bernanke hinted at slowing QE; 10-year yields rose about 140bp.'],
+    ['Covid rally', '2020-02-19', '2020-03-09', 'Flight to safety: 10-year yields fell to 0.5%.'],
+    ['Covid dash for cash', '2020-03-09', '2020-03-18', 'Even Treasuries were sold for cash; long yields jumped until the Fed bought $1tn.'],
+    ['2022 hiking shock', '2022-01-03', '2022-10-21', 'The fastest Fed hikes since 1980: the worst bond-market year on record.'],
+    ['SVB and regional banks', '2023-03-08', '2023-03-24', '2-year yields fell about 100bp in two weeks as markets priced cuts.'],
+    ['2023 bear steepener', '2023-07-31', '2023-10-19', 'Term premium returned: the 10-year hit 5% on supply and fiscal worries.'],
+    ['2024 cutting rally', '2024-04-25', '2024-09-16', 'Bull steepening into the first Fed cut.'],
+    ['April 2025 tariff shock', '2025-04-02', '2025-04-11', 'Tariff announcements: long yields rose sharply as foreign selling and basis-trade unwinds hit.'],
+  ];
+  const S = { tab: U.store.get('bstrTab', 'port'), port: U.store.get('bstrPort', DEFAULT), spr: U.store.get('bstrSpr', 100), h: U.store.get('bstrH', 10) };
+
+  APP.register('BSTR', {
+    title: 'Bond portfolio stress lab · scenarios, history, VaR, hedges', global: true,
+    async render(root) {
+      if (!TABS.some(t => t[0] === S.tab)) S.tab = 'port';
+      root.innerHTML = `<div class="toolbar"><div class="seg" id="bsTabs">${TABS.map(([k, l]) => `<button data-t="${k}" class="${S.tab === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+        <span class="muted small" id="bsSrc">Loading 20 years of US Treasury curves…</span></div><div id="bsBody"><div class="empty"><span class="spin"></span> Loading…</div></div>`;
+      $('#bsTabs').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (!b) return; S.tab = b.dataset.t; U.store.set('bstrTab', S.tab); $$('#bsTabs button').forEach(x => x.classList.toggle('on', x === b)); this.show(); });
+      try { this.h = await HUB.curveHistory(20); } catch (e) { const b = $('#bsBody'); if (b) b.innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
+      if (!$('#bsBody')) return;
+      $('#bsSrc').textContent = `${this.h.source}, ${this.h.dates[0]} to ${this.h.dates[this.h.dates.length - 1]}. Bonds priced off today's curve; par-yield changes applied as zero-rate changes.`;
+      this.prepCurve(); this.recalc(); this.show();
+    },
+    destroy() {},
+    prepCurve() {
+      const h = this.h;
+      this.full = { tenors: h.tenors, dates: h.dates, Y: h.rows };                // with gaps, for history
+      const m = C.matrix(h, [0.25, 0.5, 1, 2, 3, 5, 7, 10, 20, 30]), cut = new Date(Date.parse(m.dates[m.dates.length - 1]) - 3 * 365.25 * 864e5).toISOString().slice(0, 10);
+      const keep = m.dates.map((d, i) => d >= cut ? i : -1).filter(i => i >= 0);
+      this.pca = C.pca({ tenors: m.tenors, dates: keep.map(i => m.dates[i]), Y: keep.map(i => m.Y[i]) });
+      const last = m.Y[m.Y.length - 1]; this.today = m.dates[m.dates.length - 1];
+      this.par = m.tenors.map((t, j) => [t, last[j]]);
+      const bs = C.bootstrap(this.par); this.zero = bs.zero; this.curve = bs;
+    },
+    recalc() { this.P = B.portfolio(S.port, this.zero); },
+    show() {
+      const body = $('#bsBody'); if (!body) return;
+      if (S.tab === 'guide') return this.guide(body);
+      if (!this.P) return;
+      try { this[S.tab](body); } catch (e) { body.innerHTML = `<div class="empty err">${esc(e.message)}</div>`; console.error(e); }
+    },
+    strip() { const P = this.P; return `<div class="kvgrid c5 strip">${kv('Market value', usd(P.mv), 'key')}${kv('DV01', usd(P.dv01) + ' / bp')}${kv('Modified duration', P.dur.toFixed(2))}${kv('Convexity', P.conv.toFixed(1))}${kv('Curve date', this.today)}</div>`; },
+
+    // ------------------------------------------------------------------ portfolio
+    port(body) {
+      const col = CK.colors(), P = this.P;
+      body.innerHTML = `${this.strip()}<div class="grid g2">
+          ${panel('Positions', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Name</th><th class="r">Face ($m)</th><th class="r">Coupon %</th><th class="r">Maturity (y)</th><th class="r">Spread (bp)</th><th class="r">Price</th><th class="r">Value</th><th class="r">Duration</th><th class="r">DV01</th><th></th></tr></thead><tbody>
+            ${S.port.map((p, i) => { const r = p.face && p.mat > 0 ? B.risk(p, this.zero) : {}; return `<tr><td><input class="txt xs" data-i="${i}" data-k="name" value="${esc(p.name)}" style="width:120px"></td><td class="r"><input class="num xs" data-i="${i}" data-k="face" type="number" step="0.5" value="${p.face / 1e6}"></td><td class="r"><input class="num xs" data-i="${i}" data-k="cpn" type="number" step="0.125" value="${p.cpn}"></td><td class="r"><input class="num xs" data-i="${i}" data-k="mat" type="number" step="0.5" min="0.5" value="${p.mat}"></td><td class="r"><input class="num xs" data-i="${i}" data-k="spr" type="number" step="5" value="${p.spr || 0}"></td>
+              <td class="r">${r.price ? r.price.toFixed(3) : '—'}</td><td class="r">${usd(r.mv)}</td><td class="r">${r.dur ? r.dur.toFixed(2) : '—'}</td><td class="r">${usd(r.dv01)}</td><td><button class="btn ghost sm" data-rm="${i}" title="Remove">×</button></td></tr>`; }).join('')}</tbody></table></div>
+            <div class="row"><button class="btn sm" id="bsAdd">Add bond</button><button class="btn ghost sm" id="bsReset">Reset example</button></div>
+            <p class="hint">Fixed-coupon bonds with semiannual coupons, priced as the present value of their cash flows off today's Treasury zero curve (bootstrapped from par yields) plus the spread. Face is negative for a short position. Prices are dirty (include accrued interest).</p>`)}
+          ${panel('Key-rate DV01: where the risk sits on the curve', `<div class="cv"><canvas id="bsKrd"></canvas></div><p class="hint">Dollar loss for a 1bp rise in each key tenor alone (triangular bumps between neighbouring tenors). They add up to the total DV01 of ${usd(P.dv01)}. A barbell and a bullet with the same duration have very different key-rate profiles, and so very different losses in a twist.</p>`)}
+        </div>`;
+      CK.bars($('#bsKrd'), { labels: P.keys.map(tl), values: P.krd, fmt: v => usd(v), colors: P.krd.map(v => v >= 0 ? col.accent : col.down) });
+      body.querySelectorAll('[data-i]').forEach(el => el.addEventListener('change', () => { const p = S.port[+el.dataset.i], k = el.dataset.k; p[k] = k === 'name' ? el.value : k === 'face' ? +el.value * 1e6 : +el.value; this.save(); }));
+      body.querySelectorAll('[data-rm]').forEach(el => el.addEventListener('click', () => { S.port.splice(+el.dataset.rm, 1); this.save(); }));
+      $('#bsAdd').onclick = () => { S.port.push({ name: 'New bond', face: 1e6, cpn: 4, mat: 5, spr: 0 }); this.save(); };
+      $('#bsReset').onclick = () => { S.port = JSON.parse(JSON.stringify(DEFAULT)); this.save(); };
+    },
+    save() { U.store.set('bstrPort', S.port); this.recalc(); this.show(); },
+
+    // ------------------------------------------------------------------ scenarios
+    scn(body) {
+      const col = CK.colors(), P = this.P, keys = B.KEYS, sh = f => keys.map(k => [k, f(k)]);
+      const run = (shift, spr = 0) => B.scenario(S.port, this.zero, shift, 0).pnl + (spr ? this.creditPnl(shift, spr) : 0);
+      const par = [-200, -100, -50, -25, 25, 50, 100, 200].map(d => { const full = run(sh(() => d)), a = B.approx(P, d); return { d, full, dur: a.dur, dc: a.durConv }; });
+      const twist = [['Bear steepener: 2y +0, 30y +50bp', k => k <= 2 ? 0 : Math.min(50, (k - 2) / 28 * 50)], ['Bull flattener: 2y +0, 30y −50bp', k => k <= 2 ? 0 : -Math.min(50, (k - 2) / 28 * 50)],
+        ['Bear flattener: 2y +75, 30y +25bp', k => 75 - Math.min(50, Math.max(0, (k - 2) / 28 * 50))], ['Bull steepener: 2y −75, 30y −25bp', k => -75 + Math.min(50, Math.max(0, (k - 2) / 28 * 50))],
+        ['Belly up: 5–7y +25bp, wings 0', k => k >= 3 && k <= 10 ? 25 * (1 - Math.abs(k - 6) / 4) : 0]].map(([n, f]) => ({ n, shift: sh(f), pnl: run(sh(f)) }));
+      const pcaS = this.pca ? [0, 1, 2].flatMap(f => [2, -2].map(k => { const s = C.pcaShock(this.pca, f, k, 21); const shift = keys.map(t => [t, B.interp(s.map(x => [x.t, x.bp]), t)]); return { n: `${['Level', 'Slope', 'Curvature'][f]} ${k > 0 ? '+' : '−'}2σ (1 month)`, shift, pnl: run(shift) }; })) : [];
+      const credit = this.creditPnl(null, S.spr);
+      const all = [...twist, ...pcaS], worst = all.reduce((a, b) => (b.pnl < a.pnl ? b : a), all[0]);
+      body.innerHTML = `${this.strip()}<div class="grid g2">
+          ${panel('Parallel shifts: full repricing vs approximations', `<div class="tblwrap"><table class="tbl"><thead><tr><th class="r">Shift</th><th class="r">Full repricing</th><th class="r">% of value</th><th class="r">Duration only</th><th class="r">Duration + convexity</th><th class="r">Convexity effect</th></tr></thead><tbody>${par.map(r => `<tr><td class="r">${r.d > 0 ? '+' : ''}${r.d}bp</td><td class="r ${U.cls(r.full)}"><b>${usdS(r.full)}</b></td><td class="r">${pct(r.full / P.mv)}</td><td class="r muted">${usdS(r.dur)}</td><td class="r">${usdS(r.dc)}</td><td class="r">${usdS(r.full - r.dur)}</td></tr>`).join('')}</tbody></table></div>
+            <div class="cv sm"><canvas id="bsPar"></canvas></div><p class="hint">Positive convexity makes losses smaller and gains bigger than duration alone predicts; the gap grows with the square of the move, which is why duration is fine for daily risk but not for a 200bp stress.</p>`)}
+          ${panel('Curve twists and PCA factor shocks', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Scenario</th><th class="r">P&amp;L</th><th class="r">% of value</th></tr></thead><tbody>${all.map(r => `<tr class="clk ${r === worst ? 'self' : ''}" data-n="${esc(r.n)}"><td>${esc(r.n)}</td><td class="r ${U.cls(r.pnl)}">${usdS(r.pnl)}</td><td class="r">${pct(r.pnl / P.mv)}</td></tr>`).join('')}</tbody></table></div>
+            <div class="row mt"><span class="small muted">Credit spreads widen by</span><input class="num xs" id="bsSpr" type="number" step="25" value="${S.spr}"><span class="small muted">bp on bonds with a spread: <b class="${U.cls(credit)}">${usdS(credit)}</b></span></div>
+            <div class="cv sm"><canvas id="bsTw"></canvas></div><p class="hint">PCA shocks use the factor volatilities of the last three years (see CRVM): a 2σ one-month move is roughly a 1-in-40 month. Highlighted: the worst scenario for this portfolio. Click a row to draw its curve change.</p>`)}
+        </div>`;
+      CK.xy($('#bsPar'), { series: [{ name: 'Full repricing', data: par.map(r => [r.d, r.full]), color: col.accent, width: 2, points: true }, { name: 'Duration only', data: par.map(r => [r.d, r.dur]), color: col.muted, dash: [4, 3] }, { name: 'Duration + convexity', data: par.map(r => [r.d, r.dc]), color: col.key, dash: [2, 2] }], hlines: [{ y: 0 }], xFmt: v => v + 'bp', yFmt: v => U.fmtBig(v, 1) });
+      const draw = r => CK.xy($('#bsTw'), { series: [{ name: r.n + ' (bp)', data: r.shift, color: col.down, points: true, width: 2 }], hlines: [{ y: 0 }], xFmt: v => tl(+v.toFixed(2)), yFmt: v => v.toFixed(0), xTicks: [0.25, 2, 5, 10, 20, 30] });
+      draw(worst);
+      body.querySelectorAll('[data-n]').forEach(el => el.addEventListener('click', () => { const r = all.find(x => x.n === el.dataset.n); body.querySelectorAll('[data-n]').forEach(x => x.classList.toggle('self', x === el)); draw(r); }));
+      $('#bsSpr').addEventListener('change', e => { S.spr = +e.target.value || 0; U.store.set('bstrSpr', S.spr); this.show(); });
+    },
+    /** P&L of widening spreads by `bp` on positions that carry a spread (credit), with an optional curve shift. */
+    creditPnl(shift, bp) {
+      let pnl = 0; S.port.filter(p => p.face && p.mat > 0 && (p.spr || 0) > 0).forEach(p => { const q = p.face / 100; pnl += (B.price(p, this.zero, shift, bp) - B.price(p, this.zero, shift)) * q; });
+      return pnl;
+    },
+
+    // ------------------------------------------------------------------ history & VaR
+    hist(body) {
+      const col = CK.colors(), P = this.P, ep = EPISODES.map(([n, a, b, why]) => { const c = B.changeBetween(this.full, a, b); return c ? { n, why, ...c, pnl: B.scenario(S.port, this.zero, c.shift).pnl } : { n, why, missing: true }; });
+      const hs = B.historicalShifts(this.full, S.h).map(x => ({ ...x, pnl: B.krdPnl(P, x.shift) })), pn = hs.map(x => x.pnl), vr = B.varES(pn);
+      const worst = [...hs].sort((a, b) => a.pnl - b.pnl), picks = []; worst.forEach(w => { if (picks.length < 6 && !picks.some(p => Math.abs(Date.parse(p.date) - Date.parse(w.date)) < 60 * 864e5)) picks.push(w); });
+      const mcN = this.pca ? B.factorMC(P, this.pca, { h: S.h, n: 20000, seed: 5 }) : [], mcT = this.pca ? B.factorMC(P, this.pca, { h: S.h, n: 20000, seed: 6, df: 4 }) : [];
+      const vN = mcN.length ? B.varES(mcN) : null, vT = mcT.length ? B.varES(mcT) : null;
+      body.innerHTML = `${this.strip()}<div class="grid g2">
+          ${panel('Historical episodes replayed on today\'s portfolio', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Episode</th><th>Dates</th><th class="r">2y</th><th class="r">10y</th><th class="r">30y</th><th class="r">P&amp;L</th><th class="r">%</th></tr></thead><tbody>${ep.map(e => e.missing ? `<tr><td>${esc(e.n)}</td><td colspan="6" class="muted small">outside the loaded history</td></tr>` : `<tr title="${esc(e.why)}"><td>${esc(e.n)}</td><td class="small muted">${e.from} → ${e.to}</td>${[2, 10, 30].map(k => { const v = e.shift.find(s => s[0] === k)[1]; return `<td class="r">${v > 0 ? '+' : ''}${v.toFixed(0)}</td>`; }).join('')}<td class="r ${U.cls(e.pnl)}"><b>${usdS(e.pnl)}</b></td><td class="r">${pct(e.pnl / P.mv, 1)}</td></tr>`).join('')}</tbody></table></div>
+            <p class="hint">The actual change in the Treasury curve over each episode (bp), applied instantly to today's portfolio and fully repriced. Hover a row for what happened. Spreads are held constant, so corporate bonds' credit losses in 2008 and 2020 are not included: add them with the credit-spread input on the Scenarios tab.</p>`)}
+          ${panel(`Value at risk over ${S.h} trading days`, `<div class="row mb"><span class="small muted">Horizon</span><div class="seg" id="bsH">${[[1, '1 day'], [10, '10 days'], [21, '1 month'], [63, '3 months']].map(([v, l]) => `<button data-h="${v}" class="${S.h === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
+            <div class="tblwrap"><table class="tbl"><thead><tr><th>Method</th><th class="r">VaR 95%</th><th class="r">ES 95%</th><th class="r">VaR 99%</th><th class="r">ES 99%</th></tr></thead><tbody>
+              <tr><td>Historical simulation (${hs.length.toLocaleString()} windows since ${hs.length ? hs[0].date.slice(0, 4) : '—'})</td>${vr.map(v => `<td class="r">${usd(v.var)}</td><td class="r">${usd(v.es)}</td>`).join('')}</tr>
+              ${vN ? `<tr><td>PCA Monte Carlo, normal (3 factors, last 3 years)</td>${vN.map(v => `<td class="r">${usd(v.var)}</td><td class="r">${usd(v.es)}</td>`).join('')}</tr>` : ''}
+              ${vT ? `<tr><td>PCA Monte Carlo, fat tails (Student-t, 4 df)</td>${vT.map(v => `<td class="r">${usd(v.var)}</td><td class="r">${usd(v.es)}</td>`).join('')}</tr>` : ''}</tbody></table></div>
+            <div class="cv"><canvas id="bsHs"></canvas></div>
+            <p class="hint">Historical simulation applies every overlapping ${S.h}-day curve change since the start of the data to today's key-rate DV01s and convexity. It keeps real fat tails and regime shifts but weights 2008 the same as last month. The PCA Monte Carlo reflects recent volatility only; Student-t draws show how much fatter tails add. Expected shortfall (ES) is the average loss beyond VaR.</p>`)}
+        </div>
+        ${panel(`Worst ${S.h}-day windows in the history`, `<div class="tblwrap"><table class="tbl"><thead><tr><th>Window</th>${B.KEYS.map(k => `<th class="r">${tl(k)}</th>`).join('')}<th class="r">P&amp;L</th></tr></thead><tbody>${picks.map(w => `<tr><td class="small">${w.from} → ${w.date}</td>${w.shift.map(v => `<td class="r ${v > 0 ? 'down' : 'up'}">${v.toFixed(0)}</td>`).join('')}<td class="r down"><b>${usdS(w.pnl)}</b></td></tr>`).join('')}</tbody></table></div><p class="hint">The six worst non-overlapping windows for this portfolio: they reveal which kind of move hurts it most (parallel sell-offs, steepeners or front-end shocks).</p>`)}`;
+      CK.hist($('#bsHs'), { values: pn, bins: 70, color: col.accent, xFmt: v => U.fmtBig(v, 1), vlines: [{ x: -vr[0].var, label: 'VaR 95', color: col.key }, { x: -vr[1].var, label: 'VaR 99', color: col.down }] });
+      $('#bsH').addEventListener('click', e => { const b = e.target.closest('[data-h]'); if (!b) return; S.h = +b.dataset.h; U.store.set('bstrH', S.h); this.show(); });
+    },
+
+    // ------------------------------------------------------------------ hedging
+    hedge(body) {
+      const col = CK.colors(), P = this.P, hd = this.pca ? B.factorHedge(P, this.pca, this.zero, [2, 10, 30]) : null;
+      const dvHedge = (() => { const b = { mat: 10, cpn: B.parYield(this.zero, 10) * 100, face: 1e6 }, r = B.risk(b, this.zero); return { cpn: b.cpn, face: -P.dv01 / r.dv01 * 1e6 }; })();
+      body.innerHTML = `${this.strip()}<div class="grid g2">
+          ${panel('Level, slope and curvature hedge with 2y, 10y and 30y par bonds', hd ? `<div class="tblwrap"><table class="tbl"><thead><tr><th>Hedge bond</th><th class="r">Coupon (par)</th><th class="r">Face to trade</th><th class="r">DV01</th></tr></thead><tbody>${hd.inst.map(x => `<tr><td>${x.T}-year Treasury</td><td class="r">${x.cpn.toFixed(3)}%</td><td class="r ${U.cls(x.face)}"><b>${x.face < 0 ? 'Sell ' : 'Buy '}${usd(Math.abs(x.face))}</b></td><td class="r">${usd(x.dv01)}</td></tr>`).join('')}</tbody></table></div>
+              <table class="tbl"><thead><tr><th>Exposure ($ per 1 unit of factor)</th><th class="r">Before</th><th class="r">After</th></tr></thead><tbody>${['Level', 'Slope', 'Curvature'].map((n, f) => `<tr><td>${n}</td><td class="r">${usd(hd.before[f])}</td><td class="r">${usd(hd.after[f])}</td></tr>`).join('')}</tbody></table>
+              <div class="cv sm"><canvas id="bsHk"></canvas></div>
+              <p class="hint">Solves for the three hedge notionals that set the portfolio's sensitivity to each PCA factor to zero. What remains is exposure to the smaller factors and to spreads. Factors re-estimated over a different window give different hedges: re-hedge as they drift.</p>` : '<div class="empty small">PCA unavailable.</div>')}
+          ${panel('Simple DV01 hedge', `<div class="interp small"><p>To flatten total rate risk with a single 10-year par Treasury (coupon ${dvHedge.cpn.toFixed(3)}%): <b class="${U.cls(dvHedge.face)}">${dvHedge.face < 0 ? 'sell' : 'buy'} ${usd(Math.abs(dvHedge.face))}</b> face. With Treasury futures, divide by the contract DV01 (about $80 per 1bp for a 10-year note future at today's yields; see CTD for the exact cheapest-to-deliver DV01).</p>
+            <p>A single-instrument DV01 hedge protects against parallel moves only: a steepener or flattener still produces P&amp;L because the portfolio's key-rate profile differs from the 10-year's. The three-bond factor hedge on the left fixes that, at the cost of more trades.</p>
+            <p>Hedging also changes carry: selling Treasuries against a portfolio gives up roll-down and coupon. BMKT's trade lab shows carry and roll-down by tenor.</p></div>`)}
+        </div>`;
+      if (hd) CK.bars($('#bsHk'), { labels: P.keys.map(tl), values: hd.krdAfter, fmt: v => usd(v), colors: hd.krdAfter.map(v => v >= 0 ? col.accent : col.down) });
+    },
+
+    // ------------------------------------------------------------------ guide
+    guide(body) {
+      body.innerHTML = `<div class="grid g2">${panel('Methods', `<div class="interp small">
+        <p><b>Pricing.</b> Each bond is a stream of semiannual coupons and principal, discounted at the Treasury zero rate for its date plus the bond's spread (continuous compounding). The zero curve is bootstrapped from today's par yields with log-linear discount factors.</p>
+        <p><b>Risk.</b> DV01, duration and convexity by symmetric 1bp shifts; key-rate DV01s by triangular bumps at 3m, 6m, 1, 2, 3, 5, 7, 10, 20 and 30 years (Ho 1992).</p>
+        <p><b>Scenarios.</b> Curve changes are given in bp at the key tenors, interpolated in between, and the portfolio is fully repriced. Historical episodes use the actual change in Treasury par yields between the two dates, applied as zero-rate changes (a close approximation for moderate moves).</p>
+        <p><b>VaR.</b> Historical simulation: every overlapping h-day change since the data start, P&amp;L from key-rate DV01s plus convexity. Monte Carlo: three PCA factors with volatilities from the last three years, normal or Student-t.</p>
+        <p><b>Limits.</b> Bullet bonds only (no calls, floaters or mortgages); spreads move only when you set them; no funding or carry over the horizon.</p></div>`)}
+        ${panel('Further reading', `<div class="tblwrap"><table class="tbl"><tbody>${[
+          ['Ho (1992)', 'Key rate durations: measures of interest rate risks', 'The key-rate DV01s used here.'],
+          ['Litterman & Scheinkman (1991)', 'Common factors affecting bond returns', 'Level, slope, curvature and factor hedging.'],
+          ['Basel Committee (2019)', 'Interest rate risk in the banking book (IRRBB)', 'Supervisory parallel, steepener, flattener and short-rate shocks banks must run.'],
+          ['Jorion, Value at Risk (3rd ed.)', 'Historical simulation, Monte Carlo and expected shortfall', 'Reference for the VaR methods.'],
+          ['Tuckman & Serrat, Fixed Income Securities', 'Duration, convexity, hedging with key rates and factors', 'The standard practitioner text.'],
+        ].map(s => `<tr><td>${esc(s[0])}</td><td><i>${esc(s[1])}</i><div class="muted small wrap">${esc(s[2])}</div></td></tr>`).join('')}</tbody></table></div>`)}</div>`;
+    },
+  });
+})();
+
+/* ============================================================================
    Agula Terminal — GSIM: geopolitical scenario simulator
    A causal graph (events → energy / shipping / sanctions / fear channels → prices, rates, FX → markets)
    with editable assumptions, Monte-Carlo ranges, sensitivity, 3D visuals and a portfolio stress test.
@@ -20335,7 +20658,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
 'use strict';
 
 const MENUS = [
-  ['Markets', [['MON', 'Market monitor', 'World indices, yields, FX, commodities, crypto, heatmap'], ['WEI', 'World indices', 'By region with 1W / 1M / YTD / 1Y'], ['IMAP', 'Equity heatmap', 'S&P sectors sized by market cap'], ['MOST', 'Movers and volume', 'Most active, gainers, losers, 52-week highs and lows'], ['GLCO', 'Commodities', 'Energy, metals, grains, softs, livestock'], ['CRYP', 'Crypto', 'Crypto monitor'], ['CRX', 'Crypto analytics', 'Cycle, stretch, drawdown, vol cone, correlation', true], ['FX', 'Currencies', 'Cross rates, converter, carry, forwards'], ['CURVE', 'Treasury curve', 'Fitted, zero and forward curves'], ['BMKT', 'Bond market monitor', 'Sovereigns, credit spreads, inflation, orientation, trade lab'], ['WIRP', 'Fed meeting odds', 'Cut / hold / hike probabilities from fed funds futures'], ['CTD', 'Treasury futures basis', 'Cheapest-to-deliver, net basis, implied repo'], ['BMOD', 'Rates models', 'Yield cone, curve forecast, recession odds, Vasicek'], ['MMKT', 'Money markets', 'SOFR, €STR, SONIA, TONA, funding stress, simulations'], ['CRVM', 'Curve factors & short rates', 'PCA, Vasicek, CIR, Hull–White Monte Carlo'], ['WCRV', 'World government curves', 'US, euro area, UK, Japan, Canada, Australia; EU spreads; hedged yields'], ['YAS', 'Bond analytics', 'Yield, duration, convexity, spreads'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['EVTS', 'Earnings calendar', 'Reports and estimates']]],
+  ['Markets', [['MON', 'Market monitor', 'World indices, yields, FX, commodities, crypto, heatmap'], ['WEI', 'World indices', 'By region with 1W / 1M / YTD / 1Y'], ['IMAP', 'Equity heatmap', 'S&P sectors sized by market cap'], ['MOST', 'Movers and volume', 'Most active, gainers, losers, 52-week highs and lows'], ['GLCO', 'Commodities', 'Energy, metals, grains, softs, livestock'], ['CRYP', 'Crypto', 'Crypto monitor'], ['CRX', 'Crypto analytics', 'Cycle, stretch, drawdown, vol cone, correlation', true], ['FX', 'Currencies', 'Cross rates, converter, carry, forwards'], ['CURVE', 'Treasury curve', 'Fitted, zero and forward curves'], ['BMKT', 'Bond market monitor', 'Sovereigns, credit spreads, inflation, orientation, trade lab'], ['WIRP', 'Fed meeting odds', 'Cut / hold / hike probabilities from fed funds futures'], ['CTD', 'Treasury futures basis', 'Cheapest-to-deliver, net basis, implied repo'], ['BMOD', 'Rates models', 'Yield cone, curve forecast, recession odds, Vasicek'], ['MMKT', 'Money markets', 'SOFR, €STR, SONIA, TONA, funding stress, simulations'], ['CRVM', 'Curve factors & short rates', 'PCA, Vasicek, CIR, Hull–White Monte Carlo'], ['BSTR', 'Bond stress lab', 'Portfolio scenarios, historical episodes, VaR, factor hedges'], ['WCRV', 'World government curves', 'US, euro area, UK, Japan, Canada, Australia; EU spreads; hedged yields'], ['YAS', 'Bond analytics', 'Yield, duration, convexity, spreads'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['EVTS', 'Earnings calendar', 'Reports and estimates']]],
   ['Equity', [['DES', 'Security overview', 'Quote, statistics, profile, news', true], ['FA', 'Financial statements', 'Income, balance sheet, cash flow, annual / quarterly / TTM', true], ['RATIO', 'Ratio analysis', 'Margins, returns, leverage, DuPont, Altman Z, Piotroski', true], ['DCF', 'DCF valuation', 'Cost of capital, drivers, scenarios, Excel model', true], ['OPT', 'Options chain', 'Chains, Greeks, smile and surface', true], ['DRV', 'Option strategy lab', 'Optimal strategies under your view, payoff graphs, P&L grid', true], ['FUT', 'Futures & perpetuals', 'Curve vs 1W/1M, calendar spreads, carry + trend scan, seasonality, CFTC positioning, hedge, crypto funding'], ['HDS', 'Holders and insiders', 'Institutions, funds, insider transactions', true], ['DVD', 'Dividends and splits', 'History, growth, yield, payout', true], ['SCRN', 'Screener', 'Filter 65 US large caps'], ['CORR', 'Correlation', 'Matrix, clustering, rolling'], ['NEWS', 'News', 'By theme next to the prices it moves']]],
   ['Technical analysis', [['CHART', 'Technical analysis', 'Chart, 23-indicator summary, pivots, support/resistance, Fibonacci, patterns, timeframes', true], ['DAY', 'Day trading playbook', 'VWAP bands, opening-range backtest, gaps, relative volume', true], ['LAB', 'Strategy lab', 'Backtest rules out of sample, walk-forward, bootstrap', true], ['MOST', 'Scanner', 'Movers, unusual volume, 52-week highs and lows'], ['IMAP', 'Sector heatmap', 'Relative strength by sector, 1D to 1Y'], ['CORR', 'Correlation', 'Matrix, clustering, rolling correlation'], ['RISK', 'Risk and beta', 'Volatility cone, drawdowns, VaR', true], ['ALRT', 'Alerts', 'Price and move alerts on your levels']]],
   ['Macro & geopolitics', [['GEO', 'Geopolitical risk map', 'Countries, sea lanes and themes from the news'], ['GSIM', 'Scenario simulator', 'Causal model with 3D network, ranges, sensitivity, portfolio stress'], ['HIST', 'History of shocks', '45 events and the measured market reaction'], ['CTRY', 'Country profile', 'World Bank macro data and shock exposure'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['CURVE', 'Treasury curve', 'Rates backdrop'], ['NEWS', 'News', 'Wire by theme']]],
