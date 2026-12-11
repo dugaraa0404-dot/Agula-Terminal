@@ -451,3 +451,51 @@ def test_money_markets_survives_a_failed_source(client, monkeypatch):
     j = client.get("/api/mm").json()
     assert "SONIA" not in j["series"] and "SOFR" in j["series"]
     assert any("Bank of England" in e for e in j["errors"])
+
+
+# ---------------------------------------------------------------- curve history (CRVM) and world curves (WCRV)
+def _wc_fake_get(url, params=None, timeout=20, tries=3, headers=None):
+    if "treasury.gov" in url:
+        return _Resp(text="Date,1 Mo,3 Mo,6 Mo,1 Yr,2 Yr,3 Yr,5 Yr,7 Yr,10 Yr,20 Yr,30 Yr\n12/10/2026,3.70,3.68,3.6,3.5,3.4,3.45,3.6,3.8,4.1,4.6,4.7\n12/09/2026,3.71,3.69,3.6,3.5,3.41,3.46,3.61,3.81,4.12,4.61,4.71\n")
+    if "data-api.ecb" in url and "/YC/" in url:
+        return _Resp(text="KEY,FREQ,TIME_PERIOD,OBS_VALUE\nYC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_2Y,B,2026-12-10,2.05\nYC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y,B,2026-12-10,2.55\nYC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_3M,B,2026-12-10,1.95\n")
+    if "data-api.ecb" in url and "/IRS/" in url:
+        return _Resp(text="KEY,FREQ,TIME_PERIOD,OBS_VALUE\nIRS.M.DE.L.L40.CI.0000.EUR.N.Z,M,2026-10,2.60\nIRS.M.IT.L.L40.CI.0000.EUR.N.Z,M,2026-10,3.45\n")
+    if "bankofengland" in url:
+        return _Resp(text="DATE,IUDSNPY,IUDMNPY,IUDLNPY\n10 Dec 2026,3.9,4.4,4.9\n")
+    if "mof.go.jp" in url:
+        return _Resp(text="Interest Rate,,,\nDate,1Y,2Y,10Y,30Y\n2026/12/10,0.95,1.05,1.85,-\n")
+    if "bankofcanada" in url:
+        return _Resp(js={"observations": [{"d": "2026-12-10", "BD.CDN.2YR.DQ.YLD": {"v": "2.60"}, "BD.CDN.10YR.DQ.YLD": {"v": "3.20"}}]})
+    if "rba.gov.au" in url:
+        return _Resp(text="F2 CAPITAL MARKET YIELDS\nTitle,2y,3y,5y,10y\nSeries ID,FCMYGBAG2,FCMYGBAG3,FCMYGBAG5,FCMYGBAG10\n10-Dec-2026,3.6,3.7,3.9,4.3\n")
+    raise AssertionError(url)
+
+
+class _RespC(_Resp):
+    @property
+    def content(self):
+        return self.text.encode()
+
+
+def _wc_get(url, **kw):
+    r = _wc_fake_get(url, **kw)
+    out = _RespC(r.text, r._js)
+    return out
+
+
+def test_curve_history_and_world_curves(client, monkeypatch):
+    monkeypatch.setattr(S, "http_get", _wc_get)
+    monkeypatch.setattr(S, "_disk", lambda k: None)
+    for k in [k for k in S._CACHE if k.startswith(("ust:", "curvehist:", "wcurves:"))]:
+        S._CACHE.pop(k)
+    h = client.get("/api/curve/history").json()
+    assert h["tenors"][0] == 1 / 12 and h["dates"][-1] == "2026-12-10" and h["rows"][-1][8] == 4.1
+    w = client.get("/api/curves/world").json()
+    c = w["curves"]
+    assert c["US"]["series"]["10Y"][-1] == ["2026-12-10", 4.1]
+    assert c["EA_AAA"]["series"]["10Y"] == [["2026-12-10", 2.55]] and c["EA_AAA"]["tenors"]["3M"] == 0.25
+    assert c["UK"]["series"]["10Y"] == [["2026-12-10", 4.4]]
+    assert c["JP"]["series"]["10Y"][-1] == ["2026-12-10", 1.85] and "30Y" not in c["JP"]["series"], "'-' is skipped"
+    assert c["CA"]["series"]["10Y"] == [["2026-12-10", 3.2]] and c["AU"]["series"]["10Y"] == [["2026-12-10", 4.3]]
+    assert w["eu10y"]["IT"] == [["2026-10", 3.45]] and w["eu10y"]["DE"] == [["2026-10", 2.6]]

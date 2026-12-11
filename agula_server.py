@@ -1617,6 +1617,194 @@ def get_money_markets(days: int = 3 * 366) -> dict:
     return cached("mm:v1", ttl, load, persist=True, keep_empty_for=120)
 
 
+# -----------------------------------------------------------------------------
+# World government curves (WCRV), straight from official sources, no FRED:
+# US Treasury, ECB (euro-area AAA and all-issuer curves, Svensson spot rates; EU 10-year
+# convergence yields by country, monthly), Bank of England (gilt par yields), Japan's
+# Ministry of Finance (JGB curve), Bank of Canada (benchmark bonds) and the Reserve Bank of
+# Australia (F2 table). Each source loads on its own.
+# -----------------------------------------------------------------------------
+ECB_YC_TENORS = ["3M", "6M", "1Y", "2Y", "3Y", "5Y", "7Y", "10Y", "20Y", "30Y"]
+EU_SOV = {"EUR": ["DE", "FR", "IT", "ES", "PT", "GR", "NL", "BE", "AT", "IE", "FI"], "OTHER": ["PL", "HU", "CZ", "RO", "SE", "DK"]}
+
+
+def _tenor_years(lbl: str) -> float | None:
+    m = re.match(r"^\s*(\d+)\s*([MY])", lbl.upper())
+    if not m:
+        return None
+    n = float(m.group(1))
+    return n / 12 if m.group(2) == "M" else n
+
+
+def _ecb_multi(flow_key: str, start: str, key_part: int) -> dict[str, list[list]]:
+    """Several ECB series in one request; returns {code taken from the series KEY: [[date, v]]}."""
+    r = http_get(f"{ECB_API}/{flow_key}", params={"format": "csvdata", "startPeriod": start}, timeout=40, tries=2, headers=BROWSER_UA)
+    out: dict[str, list[list]] = {}
+    for row in csv.DictReader(io.StringIO(r.text.lstrip("﻿"))):
+        key, d, v = (row.get("KEY") or "").split("."), (row.get("TIME_PERIOD") or "").strip(), (row.get("OBS_VALUE") or "").strip()
+        if len(key) <= key_part or not d or not v:
+            continue
+        try:
+            out.setdefault(key[key_part], []).append([d, float(v)])
+        except ValueError:
+            pass
+    for v in out.values():
+        v.sort()
+    if not out:
+        raise SourceError(f"ECB {flow_key.split('/')[0]}: no observations.")
+    return out
+
+
+def _wc_ecb_curve(issuers: str, start: str) -> dict[str, list[list]]:
+    codes = "+".join("SR_" + t for t in ECB_YC_TENORS)
+    raw = _ecb_multi(f"YC/B.U2.EUR.4F.{issuers}.SV_C_YM.{codes}", start, 7)
+    return {k.replace("SR_", ""): v for k, v in raw.items()}
+
+
+def _wc_boe(start: date) -> dict[str, list[list]]:
+    r = http_get(BOE_IADB, params={"csv.x": "yes", "SeriesCodes": "IUDSNPY,IUDMNPY,IUDLNPY", "UsingCodes": "Y", "CSVF": "TN",
+                                   "Datefrom": start.strftime("%d/%b/%Y"), "Dateto": "now"}, timeout=30, tries=2, headers=BROWSER_UA)
+    raw = _boe_parse(r.text)
+    out = {lbl: raw[c] for c, lbl in (("IUDSNPY", "5Y"), ("IUDMNPY", "10Y"), ("IUDLNPY", "20Y")) if raw.get(c)}
+    if not out:
+        raise SourceError("The Bank of England database returned no gilt yields.")
+    return out
+
+
+def _mof_parse(text: str, start: str) -> dict[str, list[list]]:
+    lines = text.splitlines()
+    hdr_i = next((i for i, l in enumerate(lines) if l.strip().lower().startswith("date")), None)
+    if hdr_i is None:
+        raise SourceError("Japan MoF JGB file: header not found.")
+    out: dict[str, list[list]] = {}
+    for row in csv.DictReader(io.StringIO("\n".join(lines[hdr_i:]))):
+        raw = (row.get("Date") or row.get("DATE") or "").strip()
+        try:
+            d = datetime.strptime(raw, "%Y/%m/%d").date().isoformat()
+        except ValueError:
+            continue
+        if d < start:
+            continue
+        for col, v in row.items():
+            if not col or _tenor_years(col) is None:
+                continue
+            try:
+                out.setdefault(col.strip().upper(), []).append([d, float(v)])
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def _wc_mof(start: str) -> dict[str, list[list]]:
+    out: dict[str, dict[str, float]] = {}
+    errs = []
+    for url in ("https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/historical/jgbcme_all.csv",
+                "https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/jgbcme.csv"):
+        try:
+            r = http_get(url, timeout=40, tries=2, headers=BROWSER_UA)
+            for k, v in _mof_parse(r.content.decode("utf-8", "replace"), start).items():
+                out.setdefault(k, {}).update(dict(v))
+        except Exception as exc:
+            errs.append(type(exc).__name__)
+    if not out:
+        raise SourceError("Japan MoF JGB files did not answer" + (f" ({', '.join(errs)})" if errs else "") + ".")
+    return {k: sorted([d, x] for d, x in v.items()) for k, v in out.items()}
+
+
+def _wc_boc(start: str) -> dict[str, list[list]]:
+    r = http_get("https://www.bankofcanada.ca/valet/observations/group/bond_yields_benchmark/json", params={"start_date": start}, timeout=30, tries=2, headers=BROWSER_UA)
+    labels = {"BD.CDN.2YR.DQ.YLD": "2Y", "BD.CDN.3YR.DQ.YLD": "3Y", "BD.CDN.5YR.DQ.YLD": "5Y", "BD.CDN.7YR.DQ.YLD": "7Y", "BD.CDN.10YR.DQ.YLD": "10Y", "BD.CDN.LONG.DQ.YLD": "30Y"}
+    out: dict[str, list[list]] = {}
+    for ob in r.json().get("observations", []):
+        d = ob.get("d")
+        for code, lbl in labels.items():
+            try:
+                out.setdefault(lbl, []).append([d, float(ob[code]["v"])])
+            except (KeyError, TypeError, ValueError):
+                pass
+    if not out:
+        raise SourceError("Bank of Canada Valet returned no bond yields.")
+    return out
+
+
+def _wc_rba(start: str) -> dict[str, list[list]]:
+    r = http_get("https://www.rba.gov.au/statistics/tables/csv/f2-data.csv", timeout=30, tries=2, headers=BROWSER_UA)
+    rows = list(csv.reader(io.StringIO(r.content.decode("utf-8-sig", "replace"))))
+    ids = next((row for row in rows if row and row[0].strip().lower() == "series id"), None)
+    if not ids:
+        raise SourceError("RBA F2: series row not found.")
+    want = {"FCMYGBAG2": "2Y", "FCMYGBAG3": "3Y", "FCMYGBAG5": "5Y", "FCMYGBAG10": "10Y"}
+    cols = {i: want[c.strip()] for i, c in enumerate(ids) if c.strip() in want}
+    out: dict[str, list[list]] = {}
+    for row in rows:
+        if not row:
+            continue
+        try:
+            d = datetime.strptime(row[0].strip(), "%d-%b-%Y").date().isoformat()
+        except ValueError:
+            continue
+        if d < start:
+            continue
+        for i, lbl in cols.items():
+            try:
+                out.setdefault(lbl, []).append([d, float(row[i])])
+            except (IndexError, ValueError):
+                pass
+    if not out:
+        raise SourceError("RBA F2 returned no yields.")
+    return out
+
+
+def _wc_us(start: str) -> dict[str, list[list]]:
+    h = get_curve_history(4)
+    out: dict[str, list[list]] = {}
+    for j, lbl in enumerate(h["labels"]):
+        key = lbl.replace(" Mo", "M").replace(" Yr", "Y")
+        out[key] = [[d, r[j]] for d, r in zip(h["dates"], h["rows"]) if r[j] is not None and d >= start]
+    return out
+
+
+def get_world_curves(years: int = 3) -> dict:
+    """Government yield curves for the US, euro area, UK, Japan, Canada and Australia, plus EU 10-year yields by country."""
+    def load():
+        st = date.today() - timedelta(days=int(years * 365.25))
+        s = st.isoformat()
+        jobs = {
+            "US": POOL.submit(_wc_us, s),
+            "EA_AAA": POOL.submit(_wc_ecb_curve, "G_N_A", s),
+            "EA_ALL": POOL.submit(_wc_ecb_curve, "G_N_C", s),
+            "UK": POOL.submit(_wc_boe, st),
+            "JP": POOL.submit(_wc_mof, s),
+            "CA": POOL.submit(_wc_boc, s),
+            "AU": POOL.submit(_wc_rba, s),
+            "EU_EUR": POOL.submit(_ecb_multi, f"IRS/M.{'+'.join(EU_SOV['EUR'])}.L.L40.CI.0000.EUR.N.Z", (st - timedelta(days=3650)).strftime("%Y-%m"), 2),
+            "EU_OTHER": POOL.submit(_ecb_multi, f"IRS/M.{'+'.join(EU_SOV['OTHER'])}.L.L40.CI.0000..N.Z", (st - timedelta(days=3650)).strftime("%Y-%m"), 2),
+        }
+        label = {"US": "US Treasury", "EA_AAA": "ECB euro-area AAA curve", "EA_ALL": "ECB euro-area all-issuer curve", "UK": "Bank of England gilt yields",
+                 "JP": "Japan MoF JGB curve", "CA": "Bank of Canada benchmark bonds", "AU": "RBA government bond yields", "EU_EUR": "ECB EU 10-year yields (euro area)", "EU_OTHER": "ECB EU 10-year yields (non-euro)"}
+        curves: dict[str, dict] = {}
+        eu: dict[str, list[list]] = {}
+        errors: list[str] = []
+        for k, f in jobs.items():
+            try:
+                v = f.result(timeout=90)
+            except Exception as exc:
+                errors.append(f"{label[k]}: {str(exc)[:120] if isinstance(exc, SourceError) else type(exc).__name__}")
+                continue
+            if k.startswith("EU_"):
+                eu.update({c: x for c, x in v.items() if x})
+            else:
+                v = {lbl: x for lbl, x in v.items() if x}
+                curves[k] = {"series": v, "tenors": {lbl: _tenor_years(lbl) for lbl in v}}
+        if not curves and not eu:
+            raise SourceError("No government-curve source answered: " + "; ".join(errors[:4]))
+        return {"curves": curves, "eu10y": eu, "errors": errors, "asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "names": {"US": "United States", "EA_AAA": "Euro area (AAA)", "EA_ALL": "Euro area (all issuers)", "UK": "United Kingdom", "JP": "Japan", "CA": "Canada", "AU": "Australia"}}
+    hit = _CACHE.get("wcurves:v1")
+    ttl = 900 if hit and isinstance(hit[1], dict) and hit[1].get("errors") else 6 * 3600
+    return cached("wcurves:v1", ttl, load, persist=True, keep_empty_for=120)
+
+
 def _bond_load():
     st = _BOND
     start_d = (date.today() - timedelta(days=10 * 366)).isoformat()
@@ -2604,6 +2792,12 @@ def api_curve():
 def api_curve_history():
     """Daily US Treasury par yields, every tenor, about six years."""
     return guard(get_curve_history)
+
+
+@app.get("/api/curves/world")
+def api_world_curves():
+    """Government yield curves by region and EU 10-year yields by country (official sources, no FRED)."""
+    return guard(get_world_curves)
 
 
 @app.get("/api/bonds")
