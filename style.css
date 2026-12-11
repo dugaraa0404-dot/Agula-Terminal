@@ -702,14 +702,3 @@ i.dn, .dn { color: var(--down); }
 .nkw{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px}
 .nkw a{color:var(--text)}
 .ndet-h{font-size:14px;line-height:1.4}.ndet-h a{color:var(--text)}
-/* BMKT: bond market monitor */
-.kvgrid.c5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-@media (max-width: 900px) { .kvgrid.c5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.bmo { border: 1px solid var(--line); padding: 10px 12px; background: var(--panel); }
-.bmo .row { justify-content: space-between; }
-.bmo-l { font: 700 18px var(--f-mono); margin: 6px 0 8px; }
-.bmo-bar { position: relative; height: 8px; border-radius: 4px; background: linear-gradient(90deg, var(--down), var(--line) 50%, var(--up)); margin-bottom: 4px; }
-.bmo-bar i { position: absolute; top: -4px; width: 4px; height: 16px; margin-left: -2px; background: var(--text); border-radius: 2px; }
-.pbar { position: relative; display: inline-block; width: 68px; height: 15px; background: var(--line); border-radius: 2px; vertical-align: middle; overflow: hidden; }
-.pbar i { position: absolute; left: 0; top: 0; bottom: 0; opacity: .45; } .pbar.up i { background: var(--up); } .pbar.down i { background: var(--down); } .pbar.key i { background: var(--key); }
-.pbar em { position: relative; font: 600 10px var(--f-mono); font-style: normal; padding-left: 4px; line-height: 15px; color: var(--text); }
