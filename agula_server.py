@@ -924,6 +924,29 @@ def treasury_year(year: int) -> dict[str, dict[str, float]]:
     return cached(f"ust:{year}", 3 * 3600 if current else 7 * 86400, load, persist=True)
 
 
+def get_curve_history(years: int = 6) -> dict:
+    """Daily US Treasury par curve (all tenors) for the last `years` years, for curve PCA and
+    short-rate model fitting. Source: US Treasury (no FRED)."""
+    def load():
+        y0 = date.today().year
+        futs = {yr: POOL.submit(treasury_year, yr) for yr in range(y0, y0 - years, -1)}
+        rows: dict[str, dict[str, float]] = {}
+        errors: list[str] = []
+        for yr, f in futs.items():
+            try:
+                rows.update(f.result(timeout=60))
+            except Exception as exc:
+                errors.append(f"US Treasury {yr}: {type(exc).__name__}")
+        if not rows:
+            raise SourceError("The US Treasury yield-curve files did not answer.")
+        cols = list(TREASURY_COLS)
+        dates = sorted(rows)
+        return {"tenors": [TREASURY_COLS[c] for c in cols], "labels": cols, "dates": dates,
+                "rows": [[rows[d].get(c) for c in cols] for d in dates], "errors": errors,
+                "source": "US Treasury daily par yield curve"}
+    return cached(f"curvehist:{years}", 3 * 3600, load, persist=True)
+
+
 def _curve_treasury(deadline: float = 35) -> dict:
     y, t0 = date.today().year, time.time()
     futs = {yr: POOL.submit(treasury_year, yr) for yr in (y, y - 1, y - 2, y - 3)}   # one request per year, in parallel
@@ -2575,6 +2598,12 @@ def api_surface(symbol: str, spot: float):
 @app.get("/api/curve")
 def api_curve():
     return guard(get_curve)
+
+
+@app.get("/api/curve/history")
+def api_curve_history():
+    """Daily US Treasury par yields, every tenor, about six years."""
+    return guard(get_curve_history)
 
 
 @app.get("/api/bonds")
