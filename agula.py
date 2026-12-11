@@ -1322,6 +1322,8 @@ def bond_fallback_series(years: int = 5) -> tuple[dict[str, list[list]], list[st
         out[sid] = [[d, real[d][t]] for d in rdays if t in real[d]]
     for sid, t in (("T5YIE", 5.0), ("T10YIE", 10.0)):       # breakeven ≈ nominal par yield − real par yield
         out[sid] = [[d, round(nom[d][t] - real[d][t], 4)] for d in rdays if t in real[d] and d in nom and t in nom[d]]
+    be5, be10 = dict(map(tuple, out.get("T5YIE", []))), out.get("T10YIE", [])
+    out["T5YIFR"] = [[d, round(2 * v - be5[d], 4)] for d, v in be10 if d in be5]   # 5y5y forward ≈ 2 × 10y breakeven − 5y breakeven
     try:
         out.update(nyfed_rates())
     except Exception as exc:
@@ -1329,9 +1331,123 @@ def bond_fallback_series(years: int = 5) -> tuple[dict[str, list[list]], list[st
     return {k: v for k, v in out.items() if v}, errors
 
 
+# Sovereign 10-year yields without FRED: the ECB (EU members, "convergence" long-term rates) and the
+# OECD's own SDMX API (everyone else); the US from the Treasury curve. Term premium: the Fed Board.
+ECB_IRS = "https://data-api.ecb.europa.eu/service/data/IRS/M.{areas}.L.L40.CI.0000.EUR.N.Z"
+OECD_FINMARK = "https://sdmx.oecd.org/public/rest/data/OECD.SDD.STES,DSD_STES@DF_FINMARK,/{areas}.M.IRLT.PA....."
+ISO3 = {"US": "USA", "CA": "CAN", "MX": "MEX", "DE": "DEU", "FR": "FRA", "IT": "ITA", "ES": "ESP", "PT": "PRT", "GR": "GRC", "NL": "NLD",
+        "IE": "IRL", "GB": "GBR", "CH": "CHE", "SE": "SWE", "NO": "NOR", "PL": "POL", "JP": "JPN", "KR": "KOR", "AU": "AUS", "NZ": "NZL", "ZA": "ZAF"}
+ECB_AREAS = ["DE", "FR", "IT", "ES", "PT", "GR", "NL", "IE", "SE", "PL"]
+FED_TP_PAGE = "https://www.federalreserve.gov/data/three-factor-nominal-term-structure-model.htm"
+
+
+def _sdmx_csv(text: str, area_col: str = "REF_AREA") -> dict[str, list[list]]:
+    """SDMX-CSV (ECB csvdata, OECD csv): area -> [[YYYY-MM-01, value]]. Finds columns by name, any delimiter."""
+    text = text.lstrip("﻿")
+    first = text.split("\n", 1)[0]
+    delim = ";" if first.count(";") > first.count(",") else ","
+    rows = csv.reader(io.StringIO(text), delimiter=delim)
+    head = [h.strip() for h in next(rows, [])]
+    def col(*names):
+        for n in names:
+            for i, h in enumerate(head):
+                if h == n or h.split(":")[0].strip() == n:
+                    return i
+        return None
+    ia, it, iv = col(area_col), col("TIME_PERIOD"), col("OBS_VALUE")
+    if None in (ia, it, iv):
+        raise SourceError("unexpected SDMX file (no REF_AREA / TIME_PERIOD / OBS_VALUE columns)")
+    out: dict[str, list[list]] = defaultdict(list)
+    for r in rows:
+        try:
+            area, per, v = r[ia].split(":")[0].strip(), r[it].strip(), float(r[iv])
+        except (IndexError, ValueError):
+            continue
+        if not math.isfinite(v):
+            continue
+        if re.match(r"^\d{4}-\d{2}$", per):
+            per += "-01"
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", per):
+            out[area].append([per, v])
+    return {a: sorted(v) for a, v in out.items()}
+
+
+def sovereign_fallback(start_month: str) -> tuple[dict[str, tuple[list[list], str]], list[str]]:
+    """Two-letter country code -> (monthly 10-year yield, source), without FRED. Returns (series, errors)."""
+    def load():
+        got: dict[str, list[list]] = {}
+        src: dict[str, str] = {}
+        errs: list[str] = []
+        try:
+            r = http_get(ECB_IRS.format(areas="+".join(ECB_AREAS)), params={"format": "csvdata", "startPeriod": start_month[:7]},
+                         headers={**UA, "Accept": "text/csv"}, timeout=25, tries=2)
+            for a, sr in _sdmx_csv(r.text).items():
+                if a in ECB_AREAS and sr:
+                    got[a], src[a] = sr, "ECB"
+        except Exception as exc:
+            errs.append(f"ECB: {type(exc).__name__}")
+        need = [c for c in ISO3 if c not in got and c != "US"]
+        if need:
+            back = {v: k for k, v in ISO3.items()}
+            for fmt in ("csvfile", "csv"):
+                try:
+                    r = http_get(OECD_FINMARK.format(areas="+".join(ISO3[c] for c in need)), params={"startPeriod": start_month[:7], "format": fmt},
+                                 headers={**UA, "Accept": "text/csv"}, timeout=30, tries=1)
+                    for a, sr in _sdmx_csv(r.text).items():
+                        if a in back and sr and back[a] not in got:
+                            got[back[a]], src[back[a]] = sr, "OECD"
+                    break
+                except Exception as exc:
+                    errs.append(f"OECD ({fmt}): {type(exc).__name__}")
+        if not got:
+            raise SourceError("; ".join(errs) or "no sovereign data")
+        return {"series": got, "src": src, "errors": errs}
+    try:
+        j = cached(f"sovfb:{start_month[:7]}", 24 * 3600, load, persist=True)
+        return {c: (v, j["src"].get(c, "OECD")) for c, v in j["series"].items()}, j["errors"]
+    except Exception as exc:
+        return {}, [str(exc)[:200]]
+
+
+def fed_term_premium(start: str) -> list[list]:
+    """Kim–Wright 10-year term premium from the Fed Board's CSV (the page links the current file)."""
+    def load():
+        page = http_get(FED_TP_PAGE, timeout=20, tries=2).text
+        links = re.findall(r'href="([^"]+\.csv[^"]*)"', page, re.I)
+        if not links:
+            raise SourceError("Fed term-premium page has no CSV link")
+        url = links[0] if links[0].startswith("http") else "https://www.federalreserve.gov" + ("" if links[0].startswith("/") else "/data/") + links[0]
+        lines = http_get(url, timeout=30, tries=2).text.lstrip("﻿").splitlines()
+        hi = next((i for i, l in enumerate(lines[:40]) if re.match(r'^"?(date|series description)', l, re.I)), None)
+        if hi is None:
+            raise SourceError("Fed term-premium CSV: header row not found")
+        head = [h.strip().strip('"') for h in next(csv.reader([lines[hi]]))]
+        k = next((i for i, h in enumerate(head) if re.search(r"(TP|term premium).*\b10\b|^TPY?10$|THREEFYTP10", h, re.I)), None)
+        if k is None:
+            raise SourceError("Fed term-premium CSV: no 10-year term premium column")
+        out = []
+        for row in csv.reader(lines[hi + 1:]):
+            try:
+                d = row[0].strip()
+                d = datetime.strptime(d, "%m/%d/%Y").date().isoformat() if "/" in d else d
+                out.append([d, float(row[k])])
+            except (IndexError, ValueError):
+                continue
+        return out
+    s = cached("fedtp10", 24 * 3600, load, persist=True)
+    return [p for p in s if p[0] >= start]
+
+
+def _monthly_avg(series: list[list]) -> list[list]:
+    acc: dict[str, list[float]] = defaultdict(list)
+    for d, v in series:
+        acc[d[:7]].append(v)
+    return [[m + "-01", round(sum(v) / len(v), 4)] for m, v in sorted(acc.items())]
+
+
 FALLBACK_SRC = {"DGS3MO": "US Treasury par curve", "DGS2": "US Treasury par curve", "DGS10": "US Treasury par curve", "DGS30": "US Treasury par curve",
                 "T10Y2Y": "US Treasury par curve", "T10Y3M": "US Treasury par curve", "DFII5": "US Treasury real par curve",
-                "DFII10": "US Treasury real par curve", "T5YIE": "Treasury nominal − real par yield", "T10YIE": "Treasury nominal − real par yield",
+                "DFII10": "US Treasury real par curve", "T5YIE": "Treasury nominal − real par yield", "T10YIE": "Treasury nominal − real par yield", "T5YIFR": "Treasury nominal − real par yield",
                 "EFFR": "New York Fed", "SOFR": "New York Fed", "DFEDTARL": "New York Fed", "DFEDTARU": "New York Fed"}
 
 
@@ -1351,7 +1467,9 @@ def _bond_load():
                 st["series"] = dict(series)
             elif sid in sov_ids:
                 c, n, r = sov_ids[sid]
-                sov[c] = {"name": n, "region": r, "series": s}
+                if src != "FRED" and sov.get(c, {}).get("src") == "FRED":
+                    return
+                sov[c] = {"name": n, "region": r, "series": s, "src": src}
                 st["sov"] = dict(sov)
     ice = [k for k in BOND_SERIES if k.startswith("BAML")]
     fb_errs: list[str] = []
@@ -1362,8 +1480,23 @@ def _bond_load():
             fb_errs.extend(e)
             for sid, data in got.items():
                 sink(sid, data, FALLBACK_SRC.get(sid, "fallback"))
+            if "DGS10" in got:                                   # US sovereign line = monthly average of the Treasury 10y
+                sink("IRLTLT01USM156N", _monthly_avg(got["DGS10"]), "US Treasury par curve")
         except Exception as exc:
             fb_errs.append(f"fallback: {type(exc).__name__}")
+        try:
+            sv, e = sovereign_fallback(start_d)
+            fb_errs.extend(e)
+            for c, (data, src) in sv.items():
+                sink(f"IRLTLT01{c}M156N", data, src)
+        except Exception as exc:
+            fb_errs.append(f"sovereigns: {type(exc).__name__}")
+        try:
+            tp = fed_term_premium(start_d)
+            if tp:
+                sink("THREEFYTP10", tp, "Federal Reserve Board (Kim–Wright)")
+        except Exception as exc:
+            fb_errs.append(f"Fed term premium: {type(exc).__name__}")
     fb = threading.Thread(target=fallback, name="agula-bond-fallback", daemon=True)
     fb.start()
     try:
@@ -1377,7 +1510,7 @@ def _bond_load():
         errs += _fred_many(list(sov_ids), start_d, sink)
     except Exception as exc:                                            # never leave the state stuck in "loading"
         errs = [f"{type(exc).__name__}: {exc}"]
-    fb.join(90)
+    fb.join(150)
     errs += fb_errs
     with st["lock"]:
         st["missing"] = [i for i in BOND_SERIES if i not in series] + [i for i, (c, _, _) in sov_ids.items() if c not in sov]
@@ -1430,7 +1563,7 @@ def get_bond_market(wait: float = 6) -> dict:
         missing, errors = list(st["missing"]) if done else [], list(st["errors"])
     if done and not series and not sov:
         raise SourceError("FRED (fred.stlouisfed.org) did not answer for any bond series" + (f" ({errors[0]})" if errors else "") + ". Open /api/diag/sources to test this server's connections.")
-    fb_used = sorted({v.get("src") for v in series.values() if v.get("src") and v.get("src") != "FRED"})
+    fb_used = sorted({v.get("src") for v in list(series.values()) + list(sov.values()) if v.get("src") and v.get("src") != "FRED"})
     return {"series": series, "sovereigns": sov, "missing": missing, "loading": not done, "errors": errors, "fallback": fb_used,
             "fredDown": _FRED_DOWN["until"] > time.time(),
             "asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1442,6 +1575,9 @@ SOURCE_PROBES = [
     ("FRED API", "https://api.stlouisfed.org/fred/series?series_id=DGS10&file_type=json&api_key=" + (FRED_KEY or "x"), "used when FRED_API_KEY is set"),
     ("US Treasury", f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{date.today().year}/all?type=daily_treasury_yield_curve&field_tdr_date_value={date.today().year}&page=&_format=csv", "CURVE (primary)"),
     ("New York Fed", "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json", "EFFR, SOFR, Fed target range (FRED fallback)"),
+    ("ECB", "https://data-api.ecb.europa.eu/service/data/IRS/M.DE.L.L40.CI.0000.EUR.N.Z?format=csvdata&lastNObservations=1", "EU sovereign yields (FRED fallback)"),
+    ("OECD", "https://sdmx.oecd.org/public/rest/dataflow/OECD.SDD.STES/DSD_STES@DF_FINMARK/latest", "other sovereign yields (FRED fallback)"),
+    ("Federal Reserve Board", "https://www.federalreserve.gov/data/three-factor-nominal-term-structure-model.htm", "10y term premium (FRED fallback)"),
     ("Yahoo Finance", "https://query1.finance.yahoo.com/v8/finance/chart/%5ETNX?range=5d&interval=1d", "quotes, futures, Fed odds, CURVE last resort"),
 ]
 
@@ -16055,6 +16191,9 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     ['BAMLEMCBPIOAS', 'EM corporates', 'EM', 4.5], ['BAMLHE00EHYIOAS', 'Euro high yield', 'EUR', 3.0]];
   const TABS = [['ov', 'Overview'], ['sov', 'Sovereigns'], ['cr', 'Credit'], ['inf', 'Inflation & real'], ['lab', 'Trade lab'], ['fed', 'Fed odds'], ['basis', 'Futures basis'], ['mod', 'Models & odds'], ['alr', 'Alerts'], ['res', 'Research & tools']];
 
+  const fbNames = l => { const n = []; const has = re => (l || []).some(x => re.test(x));
+    if (has(/Treasury/)) n.push('the US Treasury'); if (has(/New York Fed/)) n.push('the New York Fed'); if (has(/^ECB$/)) n.push('the ECB'); if (has(/^OECD$/)) n.push('the OECD'); if (has(/Federal Reserve Board/)) n.push('the Fed Board');
+    return n.length > 1 ? n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1] : n[0] || 'other sources'; };
   APP.register('BMKT', {
     title: 'Bond Market Monitor · sovereigns, credit, inflation, direction', global: true,
     async render(root) {
@@ -16079,7 +16218,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       this.prep();
       const n = d ? Object.keys(d.series || {}).length + Object.keys(d.sovereigns || {}).length : 0;
       $('#bmSrc').textContent = this.loading ? `Collecting FRED series in the background… ${n} received so far; the screen fills in as they arrive.`
-        : this.d ? `${this.d.fredDown || (this.d.fallback || []).length && !Object.values(this.d.series).some(x => x.src === 'FRED') ? `FRED is not reachable from this server: core rates come from ${this.d.fallback.some(x => /Treasury/.test(x)) ? 'the US Treasury' : ''}${this.d.fallback.some(x => /Treasury/.test(x)) && this.d.fallback.includes('New York Fed') ? ' and ' : ''}${this.d.fallback.includes('New York Fed') ? 'the New York Fed' : ''} instead; credit spreads, term premium and sovereigns need FRED.` : this.d.source + '.'} Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}${this.cv ? '' : ' · Treasury curve unavailable'}`
+        : this.d ? `${this.d.fredDown || (this.d.fallback || []).length && !Object.values(this.d.series).some(x => x.src === 'FRED') ? `FRED is not reachable from this server; using ${fbNames(this.d.fallback)} instead. ICE BofA credit spreads exist only on FRED (Credit tab shows an ETF proxy).` : this.d.source + '.'} Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}${this.cv ? '' : ' · Treasury curve unavailable'}`
         : `Bond data unavailable${this.err ? ': ' + this.err.replace(/\.$/, '') : ''}. Treasury curve ${this.cv ? 'loaded' : 'also unavailable'}.`;
       this.show();
       const again = this.loading || !this.d || !this.cv;        // keep trying for whatever is still missing
@@ -16181,7 +16320,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     // ------------------------------------------------------------------ SOVEREIGNS
     sovereigns(body) {
       const sov = this.d ? this.d.sovereigns : {};
-      if (!Object.keys(sov).length) { body.innerHTML = '<div class="empty">Sovereign yields are unavailable (OECD long-term rates on FRED did not answer).</div>'; return; }
+      if (!Object.keys(sov).length) { body.innerHTML = `<div class="empty">Sovereign yields are unavailable: FRED, the ECB and the OECD did not answer${this.loading ? ' yet (still loading)' : ''}. Use <b>Test connections</b> on the Overview tab to see which ones this server can reach.</div>`; return; }
       const rows = B.sovereigns(sov, 'US'), region = this.sovReg || 'All', shown = rows.filter(r => region === 'All' || r.region === region);
       const regions = ['All', ...new Set(rows.map(r => r.region))];
       const de = rows.find(r => r.code === 'DE'), us = rows.find(r => r.code === 'US'), jp = rows.find(r => r.code === 'JP');
@@ -16192,7 +16331,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
         ${panel('Reading the sovereign map', `<div class="interp small"><p><b>Level.</b> A 10-year yield ≈ expected average policy rate over 10 years + a term premium. High-yield sovereigns (EM, high-inflation economies) pay for inflation and currency risk; very low yields (Japan, Switzerland) reflect low inflation and, in Japan's case, decades of central-bank yield control.</p>
           <p><b>Spreads vs Bund / UST.</b> Inside the euro area, the spread to Germany is mostly credit and redenomination risk because the currency is shared. Across currencies, a spread mixes credit risk with expected inflation and currency moves: compare on a currency-hedged basis before calling a bond "cheap".</p>
           <p><b>Direction.</b> The 1-year change column shows whether the global rates cycle is synchronized. When most countries move the same way, global factors (US yields, oil, risk appetite) dominate; dispersion means local central banks are diverging, which is where relative-value trades live.</p>
-          <p class="muted">Data: OECD long-term interest rates (monthly averages of 10-year benchmark yields) via FRED; they arrive with a lag of about one month.</p></div>`)}`;
+          <p class="muted">Data: OECD long-term interest rates (monthly averages of 10-year benchmark yields) via FRED; when FRED is unreachable, the ECB's long-term "convergence" rates for EU members, the OECD's own API for the rest and the Treasury 10y for the US (${esc([...new Set(Object.values(sov).map(x => x.src || 'FRED'))].join(', '))} on this load). They arrive with a lag of about one month.</p></div>`)}`;
       $('#bmReg').addEventListener('click', e => { const b = e.target.closest('[data-r]'); if (!b) return; this.sovReg = b.dataset.r; this.sovereigns(body); });
       body.querySelectorAll('canvas.spk').forEach(c => CK.spark(c, shown[+c.dataset.i].spark, U.last(shown[+c.dataset.i].spark) <= shown[+c.dataset.i].spark[0]));
       const col = CK.colors();

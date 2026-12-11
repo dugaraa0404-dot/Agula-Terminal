@@ -10246,6 +10246,9 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     ['BAMLEMCBPIOAS', 'EM corporates', 'EM', 4.5], ['BAMLHE00EHYIOAS', 'Euro high yield', 'EUR', 3.0]];
   const TABS = [['ov', 'Overview'], ['sov', 'Sovereigns'], ['cr', 'Credit'], ['inf', 'Inflation & real'], ['lab', 'Trade lab'], ['fed', 'Fed odds'], ['basis', 'Futures basis'], ['mod', 'Models & odds'], ['alr', 'Alerts'], ['res', 'Research & tools']];
 
+  const fbNames = l => { const n = []; const has = re => (l || []).some(x => re.test(x));
+    if (has(/Treasury/)) n.push('the US Treasury'); if (has(/New York Fed/)) n.push('the New York Fed'); if (has(/^ECB$/)) n.push('the ECB'); if (has(/^OECD$/)) n.push('the OECD'); if (has(/Federal Reserve Board/)) n.push('the Fed Board');
+    return n.length > 1 ? n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1] : n[0] || 'other sources'; };
   APP.register('BMKT', {
     title: 'Bond Market Monitor · sovereigns, credit, inflation, direction', global: true,
     async render(root) {
@@ -10270,7 +10273,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
       this.prep();
       const n = d ? Object.keys(d.series || {}).length + Object.keys(d.sovereigns || {}).length : 0;
       $('#bmSrc').textContent = this.loading ? `Collecting FRED series in the background… ${n} received so far; the screen fills in as they arrive.`
-        : this.d ? `${this.d.fredDown || (this.d.fallback || []).length && !Object.values(this.d.series).some(x => x.src === 'FRED') ? `FRED is not reachable from this server: core rates come from ${this.d.fallback.some(x => /Treasury/.test(x)) ? 'the US Treasury' : ''}${this.d.fallback.some(x => /Treasury/.test(x)) && this.d.fallback.includes('New York Fed') ? ' and ' : ''}${this.d.fallback.includes('New York Fed') ? 'the New York Fed' : ''} instead; credit spreads, term premium and sovereigns need FRED.` : this.d.source + '.'} Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}${this.cv ? '' : ' · Treasury curve unavailable'}`
+        : this.d ? `${this.d.fredDown || (this.d.fallback || []).length && !Object.values(this.d.series).some(x => x.src === 'FRED') ? `FRED is not reachable from this server; using ${fbNames(this.d.fallback)} instead. ICE BofA credit spreads exist only on FRED (Credit tab shows an ETF proxy).` : this.d.source + '.'} Updated ${this.d.asOf.slice(0, 16).replace('T', ' ')} UTC${this.d.missing.length ? ` · ${this.d.missing.length} series unavailable` : ''}${this.cv ? '' : ' · Treasury curve unavailable'}`
         : `Bond data unavailable${this.err ? ': ' + this.err.replace(/\.$/, '') : ''}. Treasury curve ${this.cv ? 'loaded' : 'also unavailable'}.`;
       this.show();
       const again = this.loading || !this.d || !this.cv;        // keep trying for whatever is still missing
@@ -10372,7 +10375,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
     // ------------------------------------------------------------------ SOVEREIGNS
     sovereigns(body) {
       const sov = this.d ? this.d.sovereigns : {};
-      if (!Object.keys(sov).length) { body.innerHTML = '<div class="empty">Sovereign yields are unavailable (OECD long-term rates on FRED did not answer).</div>'; return; }
+      if (!Object.keys(sov).length) { body.innerHTML = `<div class="empty">Sovereign yields are unavailable: FRED, the ECB and the OECD did not answer${this.loading ? ' yet (still loading)' : ''}. Use <b>Test connections</b> on the Overview tab to see which ones this server can reach.</div>`; return; }
       const rows = B.sovereigns(sov, 'US'), region = this.sovReg || 'All', shown = rows.filter(r => region === 'All' || r.region === region);
       const regions = ['All', ...new Set(rows.map(r => r.region))];
       const de = rows.find(r => r.code === 'DE'), us = rows.find(r => r.code === 'US'), jp = rows.find(r => r.code === 'JP');
@@ -10383,7 +10386,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
         ${panel('Reading the sovereign map', `<div class="interp small"><p><b>Level.</b> A 10-year yield ≈ expected average policy rate over 10 years + a term premium. High-yield sovereigns (EM, high-inflation economies) pay for inflation and currency risk; very low yields (Japan, Switzerland) reflect low inflation and, in Japan's case, decades of central-bank yield control.</p>
           <p><b>Spreads vs Bund / UST.</b> Inside the euro area, the spread to Germany is mostly credit and redenomination risk because the currency is shared. Across currencies, a spread mixes credit risk with expected inflation and currency moves: compare on a currency-hedged basis before calling a bond "cheap".</p>
           <p><b>Direction.</b> The 1-year change column shows whether the global rates cycle is synchronized. When most countries move the same way, global factors (US yields, oil, risk appetite) dominate; dispersion means local central banks are diverging, which is where relative-value trades live.</p>
-          <p class="muted">Data: OECD long-term interest rates (monthly averages of 10-year benchmark yields) via FRED; they arrive with a lag of about one month.</p></div>`)}`;
+          <p class="muted">Data: OECD long-term interest rates (monthly averages of 10-year benchmark yields) via FRED; when FRED is unreachable, the ECB's long-term "convergence" rates for EU members, the OECD's own API for the rest and the Treasury 10y for the US (${esc([...new Set(Object.values(sov).map(x => x.src || 'FRED'))].join(', '))} on this load). They arrive with a lag of about one month.</p></div>`)}`;
       $('#bmReg').addEventListener('click', e => { const b = e.target.closest('[data-r]'); if (!b) return; this.sovReg = b.dataset.r; this.sovereigns(body); });
       body.querySelectorAll('canvas.spk').forEach(c => CK.spark(c, shown[+c.dataset.i].spark, U.last(shown[+c.dataset.i].spark) <= shown[+c.dataset.i].spark[0]));
       const col = CK.colors();

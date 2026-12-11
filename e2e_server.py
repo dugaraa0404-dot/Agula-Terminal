@@ -162,6 +162,8 @@ S.fred_series = fake_fred
 S.fred_batch = lambda ids, start=None, timeout=25, cosd=None: (_ for _ in ()).throw(RuntimeError("offline"))
 S.treasury_year = lambda year: (_ for _ in ()).throw(RuntimeError("offline"))
 S.treasury_real_year = lambda year: (_ for _ in ()).throw(RuntimeError("offline"))
+S.sovereign_fallback = lambda start: ({}, ["offline"])
+S.fed_term_premium = lambda start: []
 S.nyfed_rates = lambda days=0: {"EFFR": fake_fred("EFFR"), "SOFR": fake_fred("SOFR"), "DFEDTARL": fake_fred("DFEDTARL"), "DFEDTARU": fake_fred("DFEDTARU")}
 
 

@@ -9,6 +9,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 os.environ.setdefault("AGULA_DATA_DIR", "/tmp/agula_test_data")
 import agula_server as S  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+REAL_FED_TP, REAL_SOV_FB = S.fed_term_premium, S.sovereign_fallback
 
 
 def _frame(rows, cols):
@@ -241,6 +242,13 @@ def test_radar_archive_and_history(client, monkeypatch, tmp_path):
     assert client.get("/api/geo/radar/history", params={"days": 99}).status_code == 422
 
 
+@pytest.fixture(autouse=True)
+def _no_external_bond_fallbacks(monkeypatch):
+    """Bond tests must never reach the ECB, OECD or Fed sites; tests that need them patch these again."""
+    monkeypatch.setattr(S, "sovereign_fallback", lambda start: ({}, []))
+    monkeypatch.setattr(S, "fed_term_premium", lambda start: [])
+
+
 def _bond_reset():
     S._FRED_DOWN["until"] = 0.0
     S._BOND.update(thread=None, series={}, sov={}, missing=[], errors=[], done=False, started=0.0, finished=0.0)
@@ -350,13 +358,74 @@ def test_bonds_without_fred_use_treasury_and_nyfed(client, monkeypatch):
     j = client.get("/api/bonds").json()
     sr = j["series"]
     assert sr["DGS10"]["src"] == "US Treasury par curve" and sr["DGS10"]["data"][-1][1] == 4.2
-    assert abs(sr["T10YIE"]["data"][-1][1] - 2.3) < 1e-9 and abs(sr["T10Y2Y"]["data"][-1][1] - 0.6) < 1e-9
+    assert abs(sr["T10YIE"]["data"][-1][1] - 2.3) < 1e-9 and abs(sr["T5YIFR"]["data"][-1][1] - 2.2) < 1e-9 and abs(sr["T10Y2Y"]["data"][-1][1] - 0.6) < 1e-9
     assert sr["DFEDTARL"]["data"][-1][1] == 3.5 and sr["SOFR"]["data"][-1][1] == 3.66
     assert j["fredDown"] is True and "New York Fed" in j["fallback"]
     assert len(batches) <= 3                                    # one failed round, then FRED is skipped
     monkeypatch.setattr(S, "get_futures_curve", lambda root: {"contracts": []})
     f = client.get("/api/bonds/fed").json()
     assert f["target"]["lo"] == 3.5 and f["target"]["hi"] == 3.75 and f["target"]["effr"] == 3.64
+    _bond_reset()
+
+
+def test_sdmx_csv_ecb_and_oecd_layouts():
+    ecb = ("KEY,FREQ,REF_AREA,IR_TYPE,TIME_PERIOD,OBS_VALUE,OBS_STATUS\n"
+           "IRS.M.DE.L.L40.CI.0000.EUR.N.Z,M,DE,L,2025-01,2.46,A\nIRS.M.DE.L.L40.CI.0000.EUR.N.Z,M,DE,L,2025-02,2.47,A\n"
+           "IRS.M.IT.L.L40.CI.0000.EUR.N.Z,M,IT,L,2025-01,3.6,A\nIRS.M.IT.L.L40.CI.0000.EUR.N.Z,M,IT,L,2025-02,NaN,M\n")
+    got = S._sdmx_csv(ecb)
+    assert got == {"DE": [["2025-01-01", 2.46], ["2025-02-01", 2.47]], "IT": [["2025-01-01", 3.6]]}
+    oecd = ("STRUCTURE;STRUCTURE_ID;ACTION;REF_AREA: Reference area;FREQ: Frequency;MEASURE: Measure;TIME_PERIOD: Time period;OBS_VALUE\n"
+            "DATAFLOW;OECD.SDD.STES:DSD_STES@DF_FINMARK(4.0);I;JPN: Japan;M: Monthly;IRLT: Long-term interest rates;2025-03;1.52\n")
+    assert S._sdmx_csv(oecd) == {"JPN": [["2025-03-01", 1.52]]}
+    with pytest.raises(S.SourceError):
+        S._sdmx_csv("a,b,c\n1,2,3\n")
+
+
+def test_fed_term_premium_parser(monkeypatch):
+    page = '<a href="/data/yield-curve-tables/feds200533_1.csv">CSV</a>'
+    csvtxt = ('"Three-factor model, notes"\n"Series Description","TP1","TPY10","SVENY10"\n'
+              '"01/02/2025","0.1","0.55","4.5"\n"12/10/2026","0.2","0.71","4.2"\n')
+    urls = []
+    class R:
+        def __init__(self, t): self.text = t
+    def fake(url, **k):
+        urls.append(url)
+        return R(page if url.endswith(".htm") else csvtxt)
+    monkeypatch.setattr(S, "http_get", fake)
+    monkeypatch.setattr(S, "_CACHE", {})
+    monkeypatch.setattr(S, "_disk", lambda key: None)
+    assert REAL_FED_TP("2026-01-01") == [["2026-12-10", 0.71]]
+    assert urls[1] == "https://www.federalreserve.gov/data/yield-curve-tables/feds200533_1.csv"
+
+
+def test_sovereign_fallback_ecb_then_oecd(monkeypatch):
+    ecb = "KEY,REF_AREA,TIME_PERIOD,OBS_VALUE\nx,DE,2026-10,2.6\nx,IT,2026-10,3.4\n"
+    oecd = "STRUCTURE,REF_AREA,TIME_PERIOD,OBS_VALUE\nD,JPN,2026-10,1.6\nD,GBR,2026-10,4.4\n"
+    class R:
+        def __init__(self, t): self.text = t
+    monkeypatch.setattr(S, "http_get", lambda url, **k: R(ecb if "ecb" in url else oecd))
+    monkeypatch.setattr(S, "_CACHE", {})
+    monkeypatch.setattr(S, "_disk", lambda key: None)
+    got, errs = REAL_SOV_FB("2016-01-01")
+    assert got["DE"] == ([["2026-10-01", 2.6]], "ECB") and got["JP"] == ([["2026-10-01", 1.6]], "OECD") and got["GB"][1] == "OECD"
+    assert errs == []
+
+
+def test_sovereigns_without_fred(client, monkeypatch):
+    import requests as rq
+    monkeypatch.setattr(S, "fred_batch", lambda *a, **k: (_ for _ in ()).throw(rq.ConnectionError("blocked")))
+    monkeypatch.setattr(S, "_disk", lambda key: None)
+    monkeypatch.setattr(S, "_CACHE", {})
+    monkeypatch.setattr(S, "bond_fallback_series", lambda years=5: ({"DGS10": [["2026-11-02", 4.0], ["2026-11-30", 4.2], ["2026-12-01", 4.1]]}, []))
+    monkeypatch.setattr(S, "sovereign_fallback", lambda start: ({"DE": ([["2026-10-01", 2.6]], "ECB"), "JP": ([["2026-10-01", 1.6]], "OECD")}, []))
+    monkeypatch.setattr(S, "fed_term_premium", lambda start: [["2026-12-10", 0.71]])
+    _bond_reset()
+    S._bond_kick(); S._BOND["thread"].join(10)
+    j = client.get("/api/bonds").json()
+    sv = j["sovereigns"]
+    assert sv["DE"]["src"] == "ECB" and sv["JP"]["src"] == "OECD" and sv["JP"]["region"] == "Asia-Pacific"
+    assert sv["US"]["series"] == [["2026-11-01", 4.1], ["2026-12-01", 4.1]]
+    assert j["series"]["THREEFYTP10"]["data"][-1][1] == 0.71 and "ECB" in j["fallback"]
     _bond_reset()
 
 
