@@ -203,11 +203,12 @@ const HUB = (() => {
   const mm = () => get('/api/mm', {}, 30 * 60e3);
   const curveHistory = (years = 6) => get('/api/curve/history', years === 6 ? {} : { years }, 60 * 60e3);
   const worldCurves = () => get('/api/curves/world', {}, 60 * 60e3);
+  const sovLongrun = () => get('/api/sovereign/longrun', {}, 6 * 3600e3);
   curve().catch(() => {});
 
   return {
     API, settings, saveSettings, resolve, why, meta: metaOf, ensureMeta, cls, RATE, NAMES,
-    track, quote, refreshQuote, history, profile, fundamentals, news, book, expirations, chain, surface, universe, macro, calendar, fxRates, sparks, search, health, curve, bonds, diagSources, fedFutures, mm, curveHistory, worldCurves, headlines, damodaran, dcfWorkbook, rf,
+    track, quote, refreshQuote, history, profile, fundamentals, news, book, expirations, chain, surface, universe, macro, calendar, fxRates, sparks, search, health, curve, bonds, diagSources, fedFutures, mm, curveHistory, worldCurves, sovLongrun, headlines, damodaran, dcfWorkbook, rf,
     perf, earnings, geo, geoCountry, geoReaction, statements, eventStudy, country, holders, dividends, futuresRoots, futuresCurve, futuresScan, futuresCot, cryptoDerivs, geoRadar, geoRadarHistory, bot,
     onTick: fn => { listeners.add(fn); return () => listeners.delete(fn); },
     status: () => ({ lastPoll, pollErr }), src: sym => /-USD$/.test(sym) ? 'YAHOO+BINANCE' : 'YAHOO', isLive: () => true,

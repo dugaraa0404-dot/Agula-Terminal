@@ -215,6 +215,31 @@ _now = int(_t.time() * 1000)
 S.radar_archive_add([{"title": f"Red Sea shipping update {k}: convoy passes", "url": f"https://example.com/old{k}", "site": "Wire A", "ts": _now - (12 + 10 * k) * 3600_000, "q": "redsea"} for k in range(14)]
                     + [{"title": f"Taiwan Strait drills continue day {k}", "url": f"https://example.com/tw{k}", "site": "Wire B", "ts": _now - (8 + 7 * k) * 3600_000, "q": "taiwan"} for k in range(20)], _now)
 
+# SOVR: synthetic monthly 10-year yields with crisis-shaped spread bumps
+def fake_sov_longrun():
+    rng = np.random.default_rng(42)
+    months = pd.period_range("1990-01", pd.Timestamp.today().strftime("%Y-%m"), freq="M")
+    n = len(months); t = np.arange(n)
+    core = 8.5 - 8.0 * t / n + np.cumsum(rng.normal(0, 0.12, n)) * 0.6
+    core = core - core[-1] + 2.6
+    bumps = {"GR": [("2010-01", 30, 2500), ("2015-06", 4, 900)], "IT": [("2011-06", 8, 450), ("2018-05", 6, 180)], "ES": [("2011-06", 14, 480)], "PT": [("2010-10", 18, 1100)],
+             "IE": [("2010-09", 12, 800)], "FR": [("2011-09", 4, 120), ("2024-06", 14, 45)], "GB": [("2022-09", 2, 90)], "JP": [("2025-05", 14, 100)]}
+    base = {"FR": 40, "IT": 150, "ES": 110, "PT": 150, "GR": 250, "NL": 20, "BE": 50, "AT": 30, "IE": 80, "FI": 25, "PL": 300, "HU": 450, "CZ": 150, "RO": 450, "SE": 20, "DK": 10,
+            "GB": 150, "US": 170, "JP": -150, "CA": 100, "AU": 180, "NZ": 200, "CH": -180, "NO": 120, "KR": 150, "MX": 650, "ZA": 800, "TR": 1800, "IS": 450, "IL": 250, "CL": 330, "CO": 700}
+    out = {"DE": [[str(m), round(float(v), 3)] for m, v in zip(months, core)]}
+    for c, b in base.items():
+        spr = b + np.cumsum(rng.normal(0, 6, n)) * 0.5
+        for start, dur, size in bumps.get(c, []):
+            i0 = months.get_loc(pd.Period(start, "M"))
+            for k in range(i0, n):
+                x = k - i0
+                spr[k] += size * (x / dur if x < dur else np.exp(-(x - dur) / 18))
+        y = core + spr / 100
+        out[c] = [[str(m), round(float(v), 3)] for m, v in zip(months, y)]
+    return {"asOf": "2027-01-01T00:00:00+00:00", "series": out, "src": {c: ("ECB" if c in S.SOV_LR_EU else "OECD") for c in out}, "errors": []}
+S.get_sovereign_longrun = fake_sov_longrun
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(S.app, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")

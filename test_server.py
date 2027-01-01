@@ -657,3 +657,24 @@ def test_curve_history_and_world_curves(client, monkeypatch):
     assert c["JP"]["series"]["10Y"][-1] == ["2026-12-10", 1.85] and "30Y" not in c["JP"]["series"], "'-' is skipped"
     assert c["CA"]["series"]["10Y"] == [["2026-12-10", 3.2]] and c["AU"]["series"]["10Y"] == [["2026-12-10", 4.3]]
     assert w["eu10y"]["IT"] == [["2026-10", 3.45]] and w["eu10y"]["DE"] == [["2026-10", 2.6]]
+
+
+def test_sovereign_longrun(client, monkeypatch):
+    calls = []
+
+    def fake(url, **kw):
+        calls.append(url)
+        if "data-api.ecb" in url:
+            return _Resp(text="KEY,REF_AREA,TIME_PERIOD,OBS_VALUE\nIRS.M.IT.L.L40.CI.0000.EUR.N.Z,IT,2011-11,7.06\nIRS.M.DE.L.L40.CI.0000.EUR.N.Z,DE,2011-11,1.91\nIRS.M.GR.L.L40.CI.0000.EUR.N.Z,GR,2012-02,29.2\n")
+        if "sdmx.oecd.org" in url:
+            return _Resp(text="REF_AREA,TIME_PERIOD,OBS_VALUE\nUSA,1981-09,15.32\nJPN,1998-10,0.87\nBEL,1995-01,8.1\n")
+        raise AssertionError(url)
+    monkeypatch.setattr(S, "http_get", fake)
+    monkeypatch.setattr(S, "_disk", lambda k: None)
+    S._CACHE.pop("sovlr:v1", None)
+    j = client.get("/api/sovereign/longrun").json()
+    assert j["series"]["IT"] == [["2011-11", 7.06]] and j["series"]["GR"] == [["2012-02", 29.2]]
+    assert j["series"]["US"] == [["1981-09", 15.32]] and j["series"]["JP"] == [["1998-10", 0.87]]
+    assert j["series"]["BE"] == [["1995-01", 8.1]], "EU members missing from the ECB answer come from the OECD"
+    assert j["src"]["IT"] == "ECB" and j["src"]["US"] == "OECD" and not j["errors"]
+    S._CACHE.pop("sovlr:v1", None)
