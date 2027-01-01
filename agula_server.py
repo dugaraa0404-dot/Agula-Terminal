@@ -3061,6 +3061,52 @@ def api_world_curves():
     return guard(get_world_curves)
 
 
+# ---- SOVR: long-run monthly 10-year sovereign yields for research (crises, regimes, analogs, short backtests)
+SOV_LR_OECD = {"US": "USA", "GB": "GBR", "JP": "JPN", "CA": "CAN", "AU": "AUS", "NZ": "NZL", "CH": "CHE", "NO": "NOR", "KR": "KOR", "MX": "MEX",
+               "ZA": "ZAF", "IS": "ISL", "IL": "ISR", "CL": "CHL", "CO": "COL", "TR": "TUR"}
+SOV_LR_EU = EU_SOV["EUR"] + EU_SOV["OTHER"]
+
+
+def get_sovereign_longrun() -> dict:
+    """Monthly 10-year government yields since 1960 (OECD) / 1990 (ECB) for ~33 countries: code -> [[YYYY-MM, %]]."""
+    def load():
+        got: dict[str, list[list]] = {}
+        src: dict[str, str] = {}
+        errs: list[str] = []
+        try:
+            r = http_get(ECB_IRS.format(areas="+".join(SOV_LR_EU)), params={"format": "csvdata", "startPeriod": "1990-01"},
+                         headers={**BROWSER_UA, "Accept": "text/csv"}, timeout=45, tries=2)
+            for a, sr in _sdmx_csv(r.text).items():
+                if a in SOV_LR_EU and sr:
+                    got[a], src[a] = sr, "ECB"
+        except Exception as exc:
+            errs.append(f"ECB: {str(exc)[:120] if isinstance(exc, SourceError) else type(exc).__name__}")
+        iso = {**ISO3, **SOV_LR_OECD, "BE": "BEL", "AT": "AUT", "FI": "FIN", "HU": "HUN", "CZ": "CZE", "DK": "DNK"}
+        need = [c for c in list(SOV_LR_OECD) + SOV_LR_EU if c not in got and c in iso]
+        back = {iso[c]: c for c in need}
+        for fmt in ("csvfile", "csv"):
+            try:
+                r = http_get(OECD_FINMARK.format(areas="+".join(iso[c] for c in need)), params={"startPeriod": "1960-01", "format": fmt},
+                             headers={**UA, "Accept": "text/csv"}, timeout=45, tries=1)
+                for a, sr in _sdmx_csv(r.text).items():
+                    if a in back and sr and back[a] not in got:
+                        got[back[a]], src[back[a]] = sr, "OECD"
+                break
+            except Exception as exc:
+                errs.append(f"OECD ({fmt}): {str(exc)[:120] if isinstance(exc, SourceError) else type(exc).__name__}")
+        if not got:
+            raise SourceError("Neither the ECB nor the OECD returned sovereign yields: " + "; ".join(errs))
+        series = {c: [[d[:7], round(v, 4)] for d, v in sr] for c, sr in got.items()}
+        return {"asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"), "series": series, "src": src, "errors": errs}
+    return cached("sovlr:v1", 24 * 3600, load, persist=True)
+
+
+@app.get("/api/sovereign/longrun")
+def api_sovereign_longrun():
+    """Long monthly 10-year sovereign yield history (ECB convergence yields, OECD long-term rates)."""
+    return guard(get_sovereign_longrun)
+
+
 @app.get("/api/bonds")
 def api_bonds():
     return guard(get_bond_market)

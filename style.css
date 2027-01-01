@@ -713,3 +713,11 @@ i.dn, .dn { color: var(--down); }
 .pbar { position: relative; display: inline-block; width: 68px; height: 15px; background: var(--line); border-radius: 2px; vertical-align: middle; overflow: hidden; }
 .pbar i { position: absolute; left: 0; top: 0; bottom: 0; opacity: .45; } .pbar.up i { background: var(--up); } .pbar.down i { background: var(--down); } .pbar.key i { background: var(--key); }
 .pbar em { position: relative; font: 600 10px var(--f-mono); font-style: normal; padding-left: 4px; line-height: 15px; color: var(--text); }
+/* SOVR sovereign research lab */
+.svchip { font: 500 11px var(--f-mono); padding: 3px 8px; margin: 0 4px 4px 0; border: 1px solid var(--line); border-radius: 2px; background: none; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.svchip:hover { color: var(--text); } .svchip.on { color: var(--text); border-color: var(--accent); background: var(--panel2); }
+.kvs { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 2px 16px; margin: 6px 0 8px; }
+.kvs > div { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; border-bottom: 1px dotted var(--grid); min-width: 0; }
+.kvs span { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .kvs b { font: 500 12.5px var(--f-mono); text-align: right; white-space: nowrap; }
+.callout { border-left: 2px solid var(--key); padding: 2px 0 2px 10px; margin: 8px 0; background: var(--panel2); }
+#svBody .big { font: 600 30px var(--f-mono); margin: 4px 0 8px; } #svBody .big.warn { color: var(--warn, #ffb020); }

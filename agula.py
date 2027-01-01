@@ -3062,6 +3062,52 @@ def api_world_curves():
     return guard(get_world_curves)
 
 
+# ---- SOVR: long-run monthly 10-year sovereign yields for research (crises, regimes, analogs, short backtests)
+SOV_LR_OECD = {"US": "USA", "GB": "GBR", "JP": "JPN", "CA": "CAN", "AU": "AUS", "NZ": "NZL", "CH": "CHE", "NO": "NOR", "KR": "KOR", "MX": "MEX",
+               "ZA": "ZAF", "IS": "ISL", "IL": "ISR", "CL": "CHL", "CO": "COL", "TR": "TUR"}
+SOV_LR_EU = EU_SOV["EUR"] + EU_SOV["OTHER"]
+
+
+def get_sovereign_longrun() -> dict:
+    """Monthly 10-year government yields since 1960 (OECD) / 1990 (ECB) for ~33 countries: code -> [[YYYY-MM, %]]."""
+    def load():
+        got: dict[str, list[list]] = {}
+        src: dict[str, str] = {}
+        errs: list[str] = []
+        try:
+            r = http_get(ECB_IRS.format(areas="+".join(SOV_LR_EU)), params={"format": "csvdata", "startPeriod": "1990-01"},
+                         headers={**BROWSER_UA, "Accept": "text/csv"}, timeout=45, tries=2)
+            for a, sr in _sdmx_csv(r.text).items():
+                if a in SOV_LR_EU and sr:
+                    got[a], src[a] = sr, "ECB"
+        except Exception as exc:
+            errs.append(f"ECB: {str(exc)[:120] if isinstance(exc, SourceError) else type(exc).__name__}")
+        iso = {**ISO3, **SOV_LR_OECD, "BE": "BEL", "AT": "AUT", "FI": "FIN", "HU": "HUN", "CZ": "CZE", "DK": "DNK"}
+        need = [c for c in list(SOV_LR_OECD) + SOV_LR_EU if c not in got and c in iso]
+        back = {iso[c]: c for c in need}
+        for fmt in ("csvfile", "csv"):
+            try:
+                r = http_get(OECD_FINMARK.format(areas="+".join(iso[c] for c in need)), params={"startPeriod": "1960-01", "format": fmt},
+                             headers={**UA, "Accept": "text/csv"}, timeout=45, tries=1)
+                for a, sr in _sdmx_csv(r.text).items():
+                    if a in back and sr and back[a] not in got:
+                        got[back[a]], src[back[a]] = sr, "OECD"
+                break
+            except Exception as exc:
+                errs.append(f"OECD ({fmt}): {str(exc)[:120] if isinstance(exc, SourceError) else type(exc).__name__}")
+        if not got:
+            raise SourceError("Neither the ECB nor the OECD returned sovereign yields: " + "; ".join(errs))
+        series = {c: [[d[:7], round(v, 4)] for d, v in sr] for c, sr in got.items()}
+        return {"asOf": datetime.now(timezone.utc).isoformat(timespec="seconds"), "series": series, "src": src, "errors": errs}
+    return cached("sovlr:v1", 24 * 3600, load, persist=True)
+
+
+@app.get("/api/sovereign/longrun")
+def api_sovereign_longrun():
+    """Long monthly 10-year sovereign yield history (ECB convergence yields, OECD long-term rates)."""
+    return guard(get_sovereign_longrun)
+
+
 @app.get("/api/bonds")
 def api_bonds():
     return guard(get_bond_market)
@@ -7289,6 +7335,14 @@ i.dn, .dn { color: var(--down); }
 .pbar { position: relative; display: inline-block; width: 68px; height: 15px; background: var(--line); border-radius: 2px; vertical-align: middle; overflow: hidden; }
 .pbar i { position: absolute; left: 0; top: 0; bottom: 0; opacity: .45; } .pbar.up i { background: var(--up); } .pbar.down i { background: var(--down); } .pbar.key i { background: var(--key); }
 .pbar em { position: relative; font: 600 10px var(--f-mono); font-style: normal; padding-left: 4px; line-height: 15px; color: var(--text); }
+/* SOVR sovereign research lab */
+.svchip { font: 500 11px var(--f-mono); padding: 3px 8px; margin: 0 4px 4px 0; border: 1px solid var(--line); border-radius: 2px; background: none; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.svchip:hover { color: var(--text); } .svchip.on { color: var(--text); border-color: var(--accent); background: var(--panel2); }
+.kvs { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 2px 16px; margin: 6px 0 8px; }
+.kvs > div { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; border-bottom: 1px dotted var(--grid); min-width: 0; }
+.kvs span { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .kvs b { font: 500 12.5px var(--f-mono); text-align: right; white-space: nowrap; }
+.callout { border-left: 2px solid var(--key); padding: 2px 0 2px 10px; margin: 8px 0; background: var(--panel2); }
+#svBody .big { font: 600 30px var(--f-mono); margin: 4px 0 8px; } #svBody .big.warn { color: var(--warn, #ffb020); }
 
 </style>
 </head>
@@ -8606,11 +8660,12 @@ const HUB = (() => {
   const mm = () => get('/api/mm', {}, 30 * 60e3);
   const curveHistory = (years = 6) => get('/api/curve/history', years === 6 ? {} : { years }, 60 * 60e3);
   const worldCurves = () => get('/api/curves/world', {}, 60 * 60e3);
+  const sovLongrun = () => get('/api/sovereign/longrun', {}, 6 * 3600e3);
   curve().catch(() => {});
 
   return {
     API, settings, saveSettings, resolve, why, meta: metaOf, ensureMeta, cls, RATE, NAMES,
-    track, quote, refreshQuote, history, profile, fundamentals, news, book, expirations, chain, surface, universe, macro, calendar, fxRates, sparks, search, health, curve, bonds, diagSources, fedFutures, mm, curveHistory, worldCurves, headlines, damodaran, dcfWorkbook, rf,
+    track, quote, refreshQuote, history, profile, fundamentals, news, book, expirations, chain, surface, universe, macro, calendar, fxRates, sparks, search, health, curve, bonds, diagSources, fedFutures, mm, curveHistory, worldCurves, sovLongrun, headlines, damodaran, dcfWorkbook, rf,
     perf, earnings, geo, geoCountry, geoReaction, statements, eventStudy, country, holders, dividends, futuresRoots, futuresCurve, futuresScan, futuresCot, cryptoDerivs, geoRadar, geoRadarHistory, bot,
     onTick: fn => { listeners.add(fn); return () => listeners.delete(fn); },
     status: () => ({ lastPoll, pollErr }), src: sym => /-USD$/.test(sym) ? 'YAHOO+BINANCE' : 'YAHOO', isLive: () => true,
@@ -12875,6 +12930,779 @@ const BSE = (() => {
 if (typeof module !== 'undefined' && module.exports) module.exports = BSE;
 
 /* ============================================================================
+   Agula Terminal — sovereign research engine (SOVR)
+   Pure functions on monthly series [['YYYY-MM', value]]:
+   spreads, narrow statistics (moments, tails, Hill index, autocorrelation, AR(1) half-life,
+   ADF / Engle–Granger, lead–lag cross-correlation), widening episodes, a two-state
+   Markov-switching model (Hamilton filter + Kim smoother, EM), event windows,
+   historical analog matching (nearest-neighbour paths) and sovereign short analytics
+   (carry, breakevens, scenario P&L, rule-based backtests with filtered regime probabilities).
+   ========================================================================== */
+'use strict';
+
+const SOVE = (() => {
+  const isNum = x => typeof x === 'number' && isFinite(x);
+  const mean = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : NaN;
+  const sd = a => { if (a.length < 2) return NaN; const m = mean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / (a.length - 1)); };
+  const quant = (a, p) => { const s = a.filter(isNum).slice().sort((x, y) => x - y); if (!s.length) return NaN; const k = (s.length - 1) * p, lo = Math.floor(k), hi = Math.ceil(k); return s[lo] + (s[hi] - s[lo]) * (k - lo); };
+  const corr = (x, y) => { const n = Math.min(x.length, y.length); if (n < 3) return NaN; const mx = mean(x.slice(0, n)), my = mean(y.slice(0, n)); let sxy = 0, sxx = 0, syy = 0; for (let i = 0; i < n; i++) { const a = x[i] - mx, b = y[i] - my; sxy += a * b; sxx += a * a; syy += b * b; } return sxx && syy ? sxy / Math.sqrt(sxx * syy) : NaN; };
+  const ols = (y, X) => {   // X: rows of regressors (include 1 for intercept). Returns {b, se, t, resid, s2}
+    const n = y.length, k = X[0].length, XtX = Array.from({ length: k }, () => Array(k).fill(0)), Xty = Array(k).fill(0);
+    for (let i = 0; i < n; i++) for (let a = 0; a < k; a++) { Xty[a] += X[i][a] * y[i]; for (let b = 0; b < k; b++) XtX[a][b] += X[i][a] * X[i][b]; }
+    const inv = invert(XtX); if (!inv) return null;
+    const b = inv.map(r => r.reduce((s, v, j) => s + v * Xty[j], 0));
+    const resid = y.map((v, i) => v - X[i].reduce((s, x, j) => s + x * b[j], 0)), s2 = resid.reduce((s, e) => s + e * e, 0) / Math.max(1, n - k);
+    const se = inv.map((r, i) => Math.sqrt(Math.max(0, r[i] * s2)));
+    return { b, se, t: b.map((v, i) => se[i] ? v / se[i] : NaN), resid, s2 };
+  };
+  function invert(M) {
+    const n = M.length, A = M.map((r, i) => [...r, ...Array.from({ length: n }, (_, j) => (i === j ? 1 : 0))]);
+    for (let c = 0; c < n; c++) {
+      let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+      if (Math.abs(A[p][c]) < 1e-12) return null; [A[c], A[p]] = [A[p], A[c]];
+      const d = A[c][c]; for (let j = 0; j < 2 * n; j++) A[c][j] /= d;
+      for (let r = 0; r < n; r++) if (r !== c) { const f = A[r][c]; if (f) for (let j = 0; j < 2 * n; j++) A[r][j] -= f * A[c][j]; }
+    }
+    return A.map(r => r.slice(n));
+  }
+
+  // ------------------------------------------------------------ months & series
+  const mIdx = m => { const [y, mo] = m.split('-').map(Number); return y * 12 + (mo - 1); };
+  const mStr = i => `${Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, '0')}`;
+  const mTime = m => Date.UTC(+m.slice(0, 4), +m.slice(5, 7) - 1, 1);
+  const clean = s => (s || []).filter(p => p && typeof p[0] === 'string' && isNum(p[1])).map(p => [p[0].slice(0, 7), p[1]]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const toMap = s => { const m = new Map(); clean(s).forEach(([k, v]) => m.set(k, v)); return m; };
+  const align = (a, b) => { const mb = toMap(b); return clean(a).filter(p => mb.has(p[0])).map(p => [p[0], p[1], mb.get(p[0])]); };
+  const spread = (a, b) => align(a, b).map(([m, x, y]) => [m, (x - y) * 100]);        // % yields -> bp
+  const diff = (s, k = 1) => { const c = clean(s), out = []; for (let i = k; i < c.length; i++) if (mIdx(c[i][0]) - mIdx(c[i - k][0]) === k) out.push([c[i][0], c[i][1] - c[i - k][1]]); return out; };
+  const since = (s, m) => clean(s).filter(p => p[0] >= m);
+  const valueAt = (s, m) => { const c = clean(s); let v = null; for (const p of c) { if (p[0] > m) break; v = p[1]; } return v; };
+  const rolling = (s, win, fn) => { const c = clean(s), out = []; for (let i = win - 1; i < c.length; i++) { const w = c.slice(i - win + 1, i + 1).map(p => p[1]); out.push([c[i][0], fn(w, c[i][1])]); } return out; };
+  const zscore = (s, win = 36) => rolling(s, win, (w, x) => { const v = sd(w); return v ? (x - mean(w)) / v : 0; });
+  const pctRank = (s, x) => { const v = clean(s).map(p => p[1]); if (!v.length) return NaN; return 100 * v.filter(y => y <= x).length / v.length; };
+
+  // ------------------------------------------------------------ narrow statistics
+  function stats(a) {
+    const x = a.filter(isNum), n = x.length; if (n < 3) return null;
+    const m = mean(x), s = sd(x), m3 = x.reduce((t, v) => t + (v - m) ** 3, 0) / n, m4 = x.reduce((t, v) => t + (v - m) ** 4, 0) / n, s0 = Math.sqrt(x.reduce((t, v) => t + (v - m) ** 2, 0) / n);
+    const skew = s0 ? m3 / s0 ** 3 : 0, kurt = s0 ? m4 / s0 ** 4 - 3 : 0;
+    const jb = n / 6 * (skew ** 2 + kurt ** 2 / 4);   // Jarque–Bera, chi2(2): 5.99 at 5%
+    return { n, mean: m, sd: s, skew, kurt, jb, min: Math.min(...x), max: Math.max(...x), q01: quant(x, 0.01), q05: quant(x, 0.05), q50: quant(x, 0.5), q95: quant(x, 0.95), q99: quant(x, 0.99),
+      es95: mean(x.filter(v => v >= quant(x, 0.95))), es05: mean(x.filter(v => v <= quant(x, 0.05))) };
+  }
+  // Hill estimator of the right-tail index from the k largest observations (smaller alpha = fatter tail)
+  function hill(a, k) {
+    const x = a.filter(v => isNum(v) && v > 0).sort((p, q) => q - p); k = Math.min(k || Math.max(5, Math.floor(x.length * 0.1)), x.length - 1);
+    if (k < 3) return null; const xk = x[k]; let s = 0; for (let i = 0; i < k; i++) s += Math.log(x[i] / xk);
+    return s > 0 ? { alpha: k / s, k } : null;
+  }
+  const acf = (a, lags = 12) => { const x = a.filter(isNum), m = mean(x), d = x.reduce((s, v) => s + (v - m) ** 2, 0); return Array.from({ length: lags }, (_, L) => { let s = 0; for (let i = L + 1; i < x.length; i++) s += (x[i] - m) * (x[i - L - 1] - m); return d ? s / d : 0; }); };
+  // Ljung–Box Q on the first h autocorrelations (chi2(h); 12 lags: 21.0 at 5%)
+  const ljungBox = (a, h = 12) => { const n = a.filter(isNum).length, r = acf(a, h); return n * (n + 2) * r.reduce((s, v, i) => s + v * v / (n - i - 1), 0); };
+  // AR(1) on levels: x_t = c + phi x_{t-1} + e ; half-life of a deviation in months
+  function ar1(a) {
+    const x = a.filter(isNum); if (x.length < 12) return null;
+    const r = ols(x.slice(1), x.slice(0, -1).map(v => [1, v])); if (!r) return null;
+    const phi = r.b[1], hl = phi > 0 && phi < 1 ? -Math.log(2) / Math.log(phi) : phi >= 1 ? Infinity : null;
+    return { c: r.b[0], phi, halfLife: hl, longRun: phi < 1 ? r.b[0] / (1 - phi) : null, sigma: Math.sqrt(r.s2) };
+  }
+  // Augmented Dickey–Fuller with intercept and p lags: Δx_t = a + γ x_{t-1} + Σ φ_i Δx_{t-i}. t(γ) vs −2.86 (5%) / −3.43 (1%)
+  function adf(a, p = 1) {
+    const x = a.filter(isNum); if (x.length < 20 + p) return null;
+    const dx = x.slice(1).map((v, i) => v - x[i]), y = [], X = [];
+    for (let t = p; t < dx.length; t++) { y.push(dx[t]); X.push([1, x[t], ...Array.from({ length: p }, (_, i) => dx[t - i - 1])]); }
+    const r = ols(y, X); if (!r) return null;
+    return { gamma: r.b[1], t: r.t[1], crit5: -2.86, crit1: -3.43, stationary: r.t[1] < -2.86 };
+  }
+  // Engle–Granger: regress a on b, ADF on residuals (no intercept needed; 2-variable 5% critical value ≈ −3.34)
+  function engleGranger(a, b) {
+    const n = Math.min(a.length, b.length); if (n < 30) return null;
+    const r = ols(a.slice(0, n), b.slice(0, n).map(v => [1, v])); if (!r) return null;
+    const d = adf(r.resid, 1); if (!d) return null;
+    return { alpha: r.b[0], beta: r.b[1], t: d.t, crit5: -3.34, cointegrated: d.t < -3.34, halfLife: (ar1(r.resid) || {}).halfLife };
+  }
+  // corr(x_t, y_{t+k}) for k = −L..L. A peak at k > 0 means x leads y by k months.
+  const crossCorr = (x, y, L = 6) => { const out = []; for (let k = -L; k <= L; k++) { const a = [], b = []; for (let t = 0; t < x.length; t++) { const j = t + k; if (j >= 0 && j < y.length && isNum(x[t]) && isNum(y[j])) { a.push(x[t]); b.push(y[j]); } } out.push([k, corr(a, b)]); } return out; };
+  const rollingCorr = (a, b, win = 24) => { const al = align(a, b), out = []; for (let i = win - 1; i < al.length; i++) { const w = al.slice(i - win + 1, i + 1); out.push([al[i][0], corr(w.map(p => p[1]), w.map(p => p[2]))]); } return out; };
+  const rollingBeta = (a, b, win = 36) => { const al = align(a, b), out = []; for (let i = win - 1; i < al.length; i++) { const w = al.slice(i - win + 1, i + 1), x = w.map(p => p[2]), y = w.map(p => p[1]), mx = mean(x), my = mean(y); let c = 0, v = 0; x.forEach((xi, j) => { c += (xi - mx) * (y[j] - my); v += (xi - mx) ** 2; }); out.push([al[i][0], v ? c / v : NaN]); } return out; };
+
+  // ------------------------------------------------------------ widening episodes (run-ups from a trough)
+  // An episode starts at a running trough, peaks when the series has fallen back `rev` from its high (or data ends), and is kept when the rise ≥ thr.
+  function episodes(s, thr = 100, rev = 0.5) {
+    const c = clean(s), out = []; if (c.length < 3) return out;
+    let lo = 0, hi = 0;
+    const close = end => { const rise = c[hi][1] - c[lo][1]; if (rise >= thr) { const half = c[hi][1] - rise / 2; let back = null; for (let k = hi + 1; k < c.length; k++) if (c[k][1] <= half) { back = k; break; } out.push({ start: c[lo][0], peak: c[hi][0], from: c[lo][1], to: c[hi][1], rise, months: mIdx(c[hi][0]) - mIdx(c[lo][0]), halfBack: back == null ? null : mIdx(c[back][0]) - mIdx(c[hi][0]), open: end }); } };
+    for (let i = 1; i < c.length; i++) {
+      if (c[i][1] > c[hi][1]) hi = i;
+      else if (hi === lo && c[i][1] === c[lo][1]) { lo = i; hi = i; continue; }
+      const rise = c[hi][1] - c[lo][1];
+      if (hi > lo && rise > 0 && c[hi][1] - c[i][1] >= Math.max(rev * rise, thr * 0.5)) { close(false); lo = i; hi = i; }
+      else if (c[i][1] <= c[lo][1] && hi === lo) { lo = i; hi = i; }
+      else if (c[i][1] < c[lo][1] && hi > lo && c[hi][1] - c[lo][1] < thr) { lo = i; hi = i; }
+    }
+    if (hi > lo) close(true);
+    return out;
+  }
+  const maxDrawdown = eq => { let pk = -Infinity, dd = 0; eq.forEach(v => { pk = Math.max(pk, v); dd = Math.min(dd, v - pk); }); return dd; };
+
+  // ------------------------------------------------------------ two-state Markov switching (Hamilton 1989), EM with Kim smoother
+  // y_t | S_t=j ~ N(mu_j, sigma_j^2), P[i][j] = Pr(S_t=j | S_{t-1}=i). State 1 is the high-volatility ("stress") state.
+  function markov2(y, opt = {}) {
+    const x = y.filter(isNum), n = x.length; if (n < 24) return null;
+    const iters = opt.iters || 200, sorted = x.slice().sort((a, b) => a - b);
+    let mu = [mean(x), mean(x)], sg = [Math.max(1e-6, sd(sorted.slice(0, Math.floor(n * 0.8)))), Math.max(1e-6, sd(x) * 2)], P = [[0.95, 0.05], [0.1, 0.9]], p0 = [0.8, 0.2], ll = -Infinity;
+    const dens = (v, m, s) => Math.exp(-0.5 * ((v - m) / s) ** 2) / (s * Math.sqrt(2 * Math.PI));
+    let filt, pred, smooth;
+    for (let it = 0; it < iters; it++) {
+      filt = []; pred = []; let L = 0, prev = p0;
+      for (let t = 0; t < n; t++) {
+        const pr = t === 0 ? p0 : [prev[0] * P[0][0] + prev[1] * P[1][0], prev[0] * P[0][1] + prev[1] * P[1][1]];
+        const f = [pr[0] * dens(x[t], mu[0], sg[0]), pr[1] * dens(x[t], mu[1], sg[1])], tot = f[0] + f[1] || 1e-300;
+        L += Math.log(tot); pred.push(pr); prev = [f[0] / tot, f[1] / tot]; filt.push(prev);
+      }
+      smooth = Array(n); smooth[n - 1] = filt[n - 1];
+      const xi = [[0, 0], [0, 0]];
+      for (let t = n - 2; t >= 0; t--) {
+        const s = [0, 0];
+        for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) { const v = filt[t][i] * P[i][j] * smooth[t + 1][j] / (pred[t + 1][j] || 1e-300); s[i] += v; xi[i][j] += v; }
+        smooth[t] = s;
+      }
+      for (let j = 0; j < 2; j++) {
+        const w = smooth.map(s => s[j]), sw = w.reduce((a, b) => a + b, 0) || 1e-12;
+        mu[j] = w.reduce((a, wi, t) => a + wi * x[t], 0) / sw;
+        sg[j] = Math.max(1e-6 * (sd(x) || 1), Math.sqrt(w.reduce((a, wi, t) => a + wi * (x[t] - mu[j]) ** 2, 0) / sw));
+      }
+      for (let i = 0; i < 2; i++) { const r = xi[i][0] + xi[i][1] || 1e-12; P[i] = [Math.min(0.999, Math.max(0.001, xi[i][0] / r)), 0]; P[i][1] = 1 - P[i][0]; }
+      p0 = smooth[0];
+      if (Math.abs(L - ll) < 1e-8 * Math.abs(L)) { ll = L; break; }
+      ll = L;
+    }
+    if (sg[0] > sg[1]) {   // relabel so state 1 = high volatility
+      mu = [mu[1], mu[0]]; sg = [sg[1], sg[0]]; P = [[P[1][1], P[1][0]], [P[0][1], P[0][0]]];
+      filt = filt.map(f => [f[1], f[0]]); smooth = smooth.map(f => [f[1], f[0]]);
+    }
+    return { mu, sigma: sg, P, loglik: ll, dur: [1 / (1 - P[0][0]), 1 / (1 - P[1][1])], ergodic: (1 - P[0][0]) / (2 - P[0][0] - P[1][1]),
+      filtered: filt.map(f => f[1]), smoothed: smooth.map(f => f[1]) };
+  }
+  // Markov switching on a monthly series' changes; returns probabilities keyed by month
+  function regimes(s, opt) {
+    const d = diff(s); const m = markov2(d.map(p => p[1]), opt); if (!m) return null;
+    return { ...m, months: d.map(p => p[0]), filt: d.map((p, i) => [p[0], m.filtered[i]]), smooth: d.map((p, i) => [p[0], m.smoothed[i]]) };
+  }
+  // Cross-market switching: classify each month by the sign of the core and periphery moves
+  function quadrants(core, peri, thr = 0) {
+    const a = align(diff(peri), diff(core)), lab = { ff: 'Flight to quality', ru: 'Joint sell-off', rr: 'Joint rally', cv: 'Convergence' };
+    return a.map(([m, dp, dc]) => { const k = dp > thr && dc <= 0 ? 'ff' : dp > thr && dc > 0 ? 'ru' : dp <= thr && dc <= 0 ? 'rr' : 'cv'; return { m, k, label: lab[k], dp, dc }; });
+  }
+
+  // ------------------------------------------------------------ event windows & analogs
+  // path of a series around an event month: k = −pre..post, value minus the value at k = −1 (the last month before the event)
+  function window(s, month, pre = 6, post = 24) {
+    const mp = toMap(s), e = mIdx(month), base = mp.get(mStr(e - 1)); if (!isNum(base)) return null;
+    const out = []; for (let k = -pre; k <= post; k++) { const v = mp.get(mStr(e + k)); if (isNum(v)) out.push([k, v - base]); }
+    return { base, path: out, peak: out.filter(p => p[0] >= 0).reduce((b, p) => (p[1] > b[1] ? p : b), [0, -Infinity]), trough: out.filter(p => p[0] >= 0).reduce((b, p) => (p[1] < b[1] ? p : b), [0, Infinity]) };
+  }
+  // the last L monthly values of s, as changes from the first of them
+  const tail = (s, L) => { const c = clean(s); if (c.length < L) return null; const w = c.slice(-L); return { end: w[w.length - 1][0], path: w.map(p => p[1] - w[0][1]), level: w[w.length - 1][1] }; };
+  function dist(a, b) { const n = Math.min(a.length, b.length); let s = 0; for (let i = 0; i < n; i++) s += (a[i] - b[i]) ** 2; return Math.sqrt(s / n); }
+  // nearest-neighbour analogs: for each library series, every window of length L (ending at least `gap` months before the target's end
+  // when it is the same series) is compared by RMSE on change paths; returns the best k non-overlapping matches and what followed (H months).
+  function analogs(target, library, opt = {}) {
+    const L = target.length, H = opt.horizon || 12, k = opt.k || 8, gap = opt.gap || 24, out = [];
+    Object.entries(library).forEach(([key, s]) => {
+      const c = clean(s); if (c.length < L + H) return; const v = c.map(p => p[1]);
+      let best = [];
+      for (let e = L - 1; e + H < c.length; e++) {
+        if (opt.selfKey === key && opt.endMonth && mIdx(c[e][0]) > mIdx(opt.endMonth) - gap) continue;
+        if (mIdx(c[e][0]) - mIdx(c[e - L + 1][0]) !== L - 1) continue;
+        const path = v.slice(e - L + 1, e + 1).map(x => x - v[e - L + 1]), d = dist(path, target), r = corr(path, target);
+        best.push({ key, end: c[e][0], d, r, path, next: v.slice(e + 1, e + 1 + H).map(x => x - v[e]), level: v[e] });
+      }
+      best.sort((a, b) => a.d - b.d);
+      const kept = []; best.forEach(b => { if (kept.length < 3 && kept.every(q => Math.abs(mIdx(q.end) - mIdx(b.end)) >= L)) kept.push(b); });
+      out.push(...kept);
+    });
+    out.sort((a, b) => a.d - b.d);
+    const top = out.slice(0, k);
+    const fan = Array.from({ length: H }, (_, h) => { const vals = top.map(t => t.next[h]).filter(isNum); return vals.length ? { h: h + 1, q10: quant(vals, 0.1), q50: quant(vals, 0.5), q90: quant(vals, 0.9), mean: mean(vals) } : null; }).filter(Boolean);
+    return { top, fan };
+  }
+
+  // ------------------------------------------------------------ short-selling analytics
+  // modified duration and convexity of a T-year par bond paying semiannual coupons, at yield y (%)
+  function parRisk(yPct, T = 10) {
+    const y = Math.max(yPct, 0.01) / 100, h = y / 2, n = Math.round(T * 2); let pv = 0, dur = 0, cx = 0;
+    for (let i = 1; i <= n; i++) { const cf = (i === n ? 100 : 0) + 100 * h, df = Math.pow(1 + h, -i), t = i / 2; pv += cf * df; dur += t * cf * df; cx += t * (t + 0.5) * cf * df; }
+    return { modDur: dur / pv / (1 + h), conv: cx / pv / (1 + h) ** 2 };
+  }
+  // carry of a short cash position per year in % of notional: receive repo on the cash, pay the bond's yield; roll-down costs dur × roll
+  function shortCarry({ y, repo, T = 10, rollBp = 0 }) {
+    const { modDur, conv } = parRisk(y, T), carry = repo - y, roll = -modDur * rollBp / 100, total = carry + roll;
+    return { modDur, conv, carry, roll, total, breakevenBp: modDur ? -total * 100 / modDur : null };
+  }
+  // spread short: short country X, long the benchmark with matching DV01; carry ≈ −spread + (repo_x − repo_b)
+  function spreadCarry({ yX, yB, repoSpecialBp = 0, T = 10 }) {
+    const dX = parRisk(yX, T).modDur, dB = parRisk(yB, T).modDur, hedge = dX / dB, carry = -(yX - yB) + (-repoSpecialBp) / 100;
+    return { dX, dB, hedge, carry, breakevenBp: dX ? -carry * 100 / dX : null };
+  }
+  // P&L of the short (% of notional) for a yield move dyBp after h years, including convexity (which hurts the short)
+  const shortPnl = (modDur, conv, dyBp, carryPct, h) => { const dy = dyBp / 1e4; return (modDur * dy - 0.5 * conv * dy * dy) * 100 + carryPct * h; };
+  // rule-based monthly backtest; signal observed at month t, position held over month t+1. Returns monthly P&L in % of notional.
+  // mode 'spread': short X vs long benchmark (DV01-neutral); 'outright': short X funded at (yield − termSpread).
+  function backtest(x, bench, opt = {}) {
+    const mode = opt.mode || 'spread', rule = opt.rule || 'z', thr = opt.thr != null ? opt.thr : 1, zwin = opt.zwin || 36, mom = opt.mom || 3, term = opt.term != null ? opt.term : 1, tc = (opt.costBp || 2) / 100;
+    const al = mode === 'spread' ? align(x, bench) : clean(x).map(p => [p[0], p[1], 0]);
+    if (al.length < zwin + 6) return null;
+    const spr = al.map(p => (mode === 'spread' ? (p[1] - p[2]) * 100 : p[1] * 100));
+    const rg = rule === 'regime' || rule === 'combo' ? markov2(spr.slice(1).map((v, i) => v - spr[i])) : null;
+    const prob = rg ? [null, ...rg.filtered] : null;
+    const months = [], pnl = [], pos = [], trades = []; let cur = 0, open = null;
+    for (let t = zwin; t < al.length - 1; t++) {
+      const w = spr.slice(t - zwin + 1, t + 1), z = (spr[t] - mean(w)) / (sd(w) || 1), m = spr[t] - spr[t - mom];
+      const sig = rule === 'z' ? z > thr : rule === 'mom' ? m > thr * 25 : rule === 'regime' ? prob[t] > 0.5 : rule === 'combo' ? prob[t] > 0.5 && m > 0 : rule === 'always' ? true : false;
+      const next = sig ? -1 : 0, cost = Math.abs(next - cur) * tc;
+      if (next !== cur) { if (next === -1) open = { start: al[t + 1][0], pnl: 0 }; else if (open) { open.end = al[t][0]; trades.push(open); open = null; } }
+      cur = next;
+      const [, yx0, yb0] = al[t], [, yx1, yb1] = al[t + 1];
+      let r;
+      if (mode === 'spread') { const dX = parRisk(yx0).modDur; r = -(((yx0 - yb0) / 12) - dX * ((yx1 - yx0) - (yb1 - yb0))); }
+      else { const dX = parRisk(yx0).modDur; r = -((yx0 / 12 - dX * (yx1 - yx0)) - (yx0 - term) / 12); }
+      const p = cur * -1 * r - cost;   // cur = −1 → short earns r
+      months.push(al[t + 1][0]); pnl.push(p); pos.push(cur); if (open) open.pnl += p;
+    }
+    if (open) { open.end = months[months.length - 1]; open.open = true; trades.push(open); }
+    const eq = []; pnl.reduce((s, v, i) => (eq[i] = s + v), 0);
+    const inMkt = pnl.filter((_, i) => pos[i] !== 0), ann = mean(pnl) * 12, vol = sd(pnl) * Math.sqrt(12);
+    return { months, pnl, pos, eq: months.map((m, i) => [m, eq[i]]), trades,
+      stats: { total: eq.length ? eq[eq.length - 1] : 0, ann, vol, sharpe: vol ? ann / vol : NaN, maxDD: maxDrawdown(eq), hit: inMkt.length ? inMkt.filter(v => v > 0).length / inMkt.length : NaN, exposure: pnl.length ? inMkt.length / pnl.length : 0, worst: Math.min(...pnl), best: Math.max(...pnl), nTrades: trades.length } };
+  }
+  // vulnerability score 0–100 from macro figures (World Bank) and structural flags; higher = more exposed to a buyers' strike
+  function vulnerability(m = {}, flags = {}) {
+    const parts = [];
+    const add = (name, v, lo, hi, w, fmt, inv) => { if (!isNum(v)) return; let s = (v - lo) / (hi - lo); if (inv) s = 1 - s; s = Math.max(0, Math.min(1, s)); parts.push({ name, v, score: s, w, fmt }); };
+    add('Government debt, % of GDP', m.debt, 40, 150, 2, '%');
+    add('Budget balance, % of GDP', m.deficit, -8, 1, 2, '%', true);
+    add('Current account, % of GDP', m.ca, -6, 3, 1.5, '%', true);
+    add('External debt, % of GNI', m.extDebt, 20, 120, 1, '%');
+    add('Inflation', m.cpi, 2, 12, 1, '%');
+    add('10-year yield', m.y10, 2, 10, 1, '%');
+    add('Spread to benchmark (bp)', m.spread, 0, 400, 1.5, 'bp');
+    if (flags.ccy) parts.push({ name: 'Currency', v: flags.ccy, score: flags.ccy === 'euro' ? 0.6 : flags.ccy === 'peg' ? 0.8 : flags.ccy === 'reserve' ? 0 : 0.35, w: 1.5, fmt: 'txt' });
+    if (flags.backstop) parts.push({ name: 'Central-bank backstop', v: flags.backstop, score: flags.backstop === 'own CB' ? 0.1 : flags.backstop === 'ECB TPI' ? 0.4 : 0.8, w: 1.5, fmt: 'txt' });
+    const W = parts.reduce((s, p) => s + p.w, 0);
+    return { score: W ? 100 * parts.reduce((s, p) => s + p.w * p.score, 0) / W : null, parts };
+  }
+
+  return { isNum, mean, sd, quant, corr, ols, mIdx, mStr, mTime, clean, toMap, align, spread, diff, since, valueAt, rolling, zscore, pctRank,
+    stats, hill, acf, ljungBox, ar1, adf, engleGranger, crossCorr, rollingCorr, rollingBeta, episodes, maxDrawdown, markov2, regimes, quadrants,
+    window, tail, analogs, parRisk, shortCarry, spreadCarry, shortPnl, backtest, vulnerability };
+})();
+if (typeof module !== 'undefined' && module.exports) module.exports = SOVE;
+
+/* ============================================================================
+   Agula Terminal — SOVDATA: history of sovereign-bond shocks (1979–2026) and country dossiers.
+   Each episode: the country's situation before, causes, geopolitical setting, trigger, how it unfolded,
+   the market reaction, the policy response, the aftermath, the practical lesson, the short-seller's angle,
+   and open research questions. `countries` are the 10-year yield series (SOVR long-run data) the screen
+   measures; `bench` is the benchmark for spreads. Figures in the text are widely reported approximate levels
+   for orientation; the charts measure the reaction from monthly data. Episodes from 2026 rely on press
+   reports published at the time and should be re-checked as official data are revised.
+   ========================================================================== */
+'use strict';
+
+const SOVDATA = (() => {
+  const TYPES = { 'Debt crisis': '#ff5a5a', 'Default': '#c0392b', 'Currency crisis': '#ff9f43', 'Rates shock': '#4aa3ff', 'Political': '#b57cff', 'Banking': '#ffd24a', 'Geopolitical': '#2ecc71', 'Policy regime': '#8fa3b8' };
+  const events = [
+    { id: 'volcker79', date: '1979-10-08', end: '1982-08', title: 'Volcker shock', countries: ['US', 'GB', 'CA', 'JP'], bench: null, type: 'Rates shock', region: 'United States', sev: 5,
+      situation: 'US inflation was running above 11% after two oil shocks; the dollar was weak and long bonds had lost money in real terms for a decade.',
+      causes: ['Entrenched inflation expectations', 'Second oil shock after the Iranian revolution', 'Fed credibility lost under previous chairs'],
+      geo: 'Iranian revolution and hostage crisis; Soviet invasion of Afghanistan (Dec 1979); OPEC pricing power.',
+      trigger: 'On Saturday 6 October 1979 the Fed switched to targeting bank reserves and let the federal funds rate go wherever the market took it.',
+      narrative: 'Short rates jumped towards 20% by 1980–81. A brief credit-control recession in 1980 was followed by a second, deeper recession in 1981–82. Long yields kept rising long after the policy change because investors doubted it would last.',
+      reaction: 'The US 10-year yield climbed from about 9% to a peak near 15.8% in September 1981; the curve inverted deeply; the dollar began a long rally.',
+      policy: 'The Fed held real rates very high until inflation broke; it eased in mid-1982 when the Mexican crisis threatened US banks.',
+      aftermath: 'Inflation fell below 4% by 1983 and a 40-year bond bull market began.',
+      lesson: 'Credibility, not the first hike, is what turns long yields. Long bonds can keep falling for two years after the central bank changes course.',
+      short: 'Short long bonds paid until late 1981; the same trade then lost for a generation. Timing the end of a credibility shock is the hard part.',
+      questions: ['How long after a regime change do term premia peak?', 'Compare 1979–81 with 2022: same speed of hikes, very different starting debt levels.'] },
+    { id: 'latam82', date: '1982-08-12', end: '1989-03', title: 'Mexico moratorium and the Latin American debt crisis', countries: ['US'], bench: null, type: 'Default', region: 'Latin America', sev: 5,
+      situation: 'Latin American governments had borrowed heavily in dollars from US banks at floating rates during the 1970s petrodollar recycling.',
+      causes: ['Floating-rate dollar debt hit by Volcker rates', 'Falling oil and commodity prices', 'Strong dollar'],
+      geo: 'Petrodollar recycling through money-centre banks; US monetary tightening exported to debtors.',
+      trigger: 'Mexico told its creditors in August 1982 that it could not meet principal payments.',
+      narrative: 'Brazil, Argentina and others followed; most of the region rescheduled. Banks were allowed to carry loans at face value for years while growth stalled (the "lost decade").',
+      reaction: 'Large US bank shares fell sharply; the Fed eased; Treasuries rallied as the Volcker squeeze ended.',
+      policy: 'IMF programmes, bank reschedulings, the Baker plan (1985) and finally the Brady plan (1989), which swapped loans for tradable bonds with partial US Treasury collateral.',
+      aftermath: 'Brady bonds created the modern emerging-market bond market.',
+      lesson: 'Dollar debt plus US tightening is the classic emerging-market crisis mix. Debt that cannot be paid is eventually reduced; delaying that is costly.',
+      short: 'There was no liquid market to short; the trade was to avoid or sell bank equity. The later opportunity was buying Brady bonds cheaply.',
+      questions: ['Compare dollar-debt shares and Fed cycles in 1982, 1994, 2013 and 2022.', 'Why did debt relief take seven years?'] },
+    { id: 'erm92', date: '1992-09-16', end: '1993-08', title: 'ERM crisis: Black Wednesday', countries: ['GB', 'IT', 'SE', 'ES', 'FR', 'DE'], bench: 'DE', type: 'Currency crisis', region: 'Europe', sev: 4, fx: 'GBPUSD=X',
+      situation: 'European currencies were pegged to the Deutschmark in the Exchange Rate Mechanism. German reunification had pushed the Bundesbank to keep rates high, which was too tight for the UK, Italy and others in recession.',
+      causes: ['Bundesbank tightening after reunification', 'Overvalued pegs (sterling joined at DM 2.95)', 'Danish "no" to Maastricht in June 1992 and the French referendum risk'],
+      geo: 'German reunification and the Maastricht treaty ratification fights.',
+      trigger: 'On 16 September 1992 the UK raised rates from 10% to 12% and announced 15%, then suspended ERM membership that evening; the lira left the next day.',
+      narrative: 'Speculators sold currencies whose pegs were not credible. Sweden briefly set its marginal rate at 500% before floating in November. The bands were widened to ±15% in August 1993.',
+      reaction: 'Sterling fell about 15% against the DM within weeks. Gilt yields fell once the UK could cut rates freely; Italian and Spanish spreads to Bunds widened.',
+      policy: 'The UK adopted inflation targeting in October 1992 and cut rates; Italy and Spain devalued.',
+      aftermath: 'Leaving the peg helped UK growth. The episode shaped the design of the euro: fixed pegs invite attacks, a single currency does not.',
+      lesson: 'A peg that forces the wrong interest rate on a country will break. Devaluation can be bullish for the country\'s bonds when it frees monetary policy.',
+      short: 'George Soros\'s Quantum Fund sold about $10bn of sterling and made roughly $1bn. The shorts were in the currency, not the gilts, which rallied.',
+      questions: ['Did bond spreads warn before the currency broke?', 'Compare with the euro area in 2011, where exit was not an option.'] },
+    { id: 'bond94', date: '1994-02-04', end: '1994-11', title: 'The great bond massacre of 1994', countries: ['US', 'DE', 'GB', 'FR', 'IT', 'ES', 'JP', 'CA', 'AU'], bench: null, type: 'Rates shock', region: 'Global', sev: 4,
+      situation: 'After years of easing, the Fed funds rate was 3%; leverage in bond funds, hedge funds and mortgage hedgers was high.',
+      causes: ['Fed tightening cycle began unexpectedly early', 'Leveraged carry trades', 'Mortgage convexity hedging amplified the move'],
+      geo: 'Post-Cold War optimism; capital flowing into emerging markets, especially Mexico.',
+      trigger: 'The Fed raised rates by 25bp on 4 February 1994, its first hike in five years, and kept going to 6% by February 1995.',
+      narrative: 'Yields rose worldwide as leveraged holders sold. Orange County went bankrupt in December after losses on leveraged bond bets.',
+      reaction: 'The US 10-year rose from about 5.2% in late 1993 to about 8% in November 1994; European yields rose as much or more despite different policy cycles.',
+      policy: 'The Fed continued until early 1995, then cut; inflation stayed low, which made it a textbook "soft landing".',
+      aftermath: 'It led the Fed to communicate its decisions immediately after meetings, the start of modern forward guidance.',
+      lesson: 'Global yields move together when leverage unwinds, even where local fundamentals differ. Surprise is what hurts, not the level of rates.',
+      short: 'Short duration was the trade of 1994, but 1995 gave most of it back quickly.',
+      questions: ['Measure the correlation of 10-year changes across countries in 1994 vs 2022.', 'How much did European yields overshoot relative to US policy?'] },
+    { id: 'tequila94', date: '1994-12-20', end: '1995-06', title: 'Tequila crisis', countries: ['MX', 'US'], bench: 'US', type: 'Currency crisis', region: 'Latin America', sev: 4, fx: 'MXN=X',
+      situation: 'Mexico ran a current-account deficit near 7% of GDP and financed it with short-term tesobonos indexed to the dollar; reserves fell through 1994.',
+      causes: ['Rising US rates', 'Political shocks: Zapatista uprising, assassination of candidate Colosio', 'Dollar-linked short-term debt'],
+      geo: 'NAFTA had just come into force; a US election-year dynamic shaped the rescue.',
+      trigger: 'The peso band was widened on 20 December 1994 and the peso floated two days later.',
+      narrative: 'The peso lost about half its value; tesobono holders feared default because their claims were in dollars while reserves had run out.',
+      reaction: 'Mexican rates spiked above 50%; contagion hit Argentina and Brazil (the "tequila effect").',
+      policy: 'The US Treasury (Exchange Stabilization Fund) and IMF put together about $50bn of support in early 1995.',
+      aftermath: 'Mexico repaid the US early; the crisis pushed EM issuers towards longer maturities and floating currencies.',
+      lesson: 'Short-term foreign-currency debt turns a devaluation into a solvency crisis. Watch reserves against short-term external debt.',
+      short: 'Shorting the peso paid; the rescue made shorting Mexican dollar debt after January 1995 a losing trade.',
+      questions: ['What ratio of reserves to short-term debt marked the danger zone in 1994, 1997 and 2018?'] },
+    { id: 'asia97', date: '1997-07-02', end: '1998-06', title: 'Asian financial crisis', countries: ['KR', 'US', 'JP', 'AU'], bench: 'US', type: 'Currency crisis', region: 'Asia', sev: 5, fx: 'KRW=X',
+      situation: 'Thailand, Indonesia, Malaysia and South Korea had pegged or managed currencies, large short-term dollar borrowing by banks and firms, and property and investment booms.',
+      causes: ['Currency pegs with open capital accounts', 'Banks borrowing short in dollars to lend long locally', 'Stronger dollar and yen weakness'],
+      geo: 'China\'s 1994 devaluation and Japan\'s banking crisis reduced regional demand.',
+      trigger: 'Thailand floated the baht on 2 July 1997 after exhausting its reserves defending it.',
+      narrative: 'Contagion spread to the Philippines, Indonesia, Malaysia and, in November, Korea. Indonesia\'s crisis turned into political upheaval and the fall of Suharto in May 1998.',
+      reaction: 'Currencies fell 35–80%; local rates spiked; Korean yields jumped while US Treasuries rallied on flight to quality.',
+      policy: 'IMF programmes (Korea about $57bn in December 1997) with tight fiscal and monetary conditions; creditor banks rolled over Korean loans in early 1998.',
+      aftermath: 'Asian economies built huge reserves afterwards, a savings flow into Treasuries that helped hold US yields down in the 2000s.',
+      lesson: 'Currency mismatch in the private sector becomes a sovereign problem. After the crisis, reserve building changed global bond markets.',
+      short: 'Currency shorts worked (and Malaysia blamed speculators and imposed capital controls). Long US Treasuries was the hedge.',
+      questions: ['Did Korean 10-year yields lead or lag the won?', 'Trace the reserve accumulation and the 2005 "conundrum" in US yields.'] },
+    { id: 'russia98', date: '1998-08-17', end: '1998-11', title: 'Russian default and LTCM', countries: ['US', 'DE', 'IT', 'ES', 'GB'], bench: 'DE', type: 'Default', region: 'Russia / global', sev: 5,
+      situation: 'Russia ran deficits financed by high-yield short-term GKO bills with a managed ruble; oil had fallen towards $11.',
+      causes: ['Low oil prices', 'Weak tax collection', 'Short-term ruble debt held by foreigners who hedged with local banks'],
+      geo: 'Post-Soviet transition; IMF support approved in July 1998 could not stop the run.',
+      trigger: 'On 17 August 1998 Russia devalued the ruble, defaulted on GKOs and imposed a moratorium on foreign debt payments by banks.',
+      narrative: 'Investors fled anything illiquid or risky. Long-Term Capital Management, a hedge fund with very high leverage in convergence trades, lost most of its capital and was recapitalised by 14 banks in a Fed-brokered deal in September.',
+      reaction: 'US 10-year yields fell below 4.2%; swap spreads and off-the-run/on-the-run spreads blew out; Italian and Spanish spreads to Bunds widened despite euro entry being fixed.',
+      policy: 'The Fed cut rates three times in autumn 1998.',
+      aftermath: 'Russia recovered fast with oil; the episode became the reference case for liquidity risk and "crowded trades".',
+      lesson: 'In a crisis, correlations go to one and liquidity disappears: trades that are cheap can get much cheaper before they converge.',
+      short: 'LTCM was long the cheap bonds and short the expensive ones. The right positions, with too much leverage, were forced to close at the worst time.',
+      questions: ['How did spreads of countries with no link to Russia react?', 'Measure liquidity premia (on-the-run) through 1998, 2008 and March 2020.'] },
+    { id: 'jgbtfb98', date: '1998-12-01', end: '1999-03', title: 'JGB "Trust Fund Bureau shock" and the widowmaker', countries: ['JP'], bench: null, type: 'Rates shock', region: 'Japan', sev: 3,
+      situation: 'Japan was in deflation after the bubble burst; the 10-year JGB yield hit a record low near 0.8% in October 1998.',
+      causes: ['The Ministry of Finance\'s Trust Fund Bureau said it would stop buying JGBs', 'Large fiscal stimulus and debt issuance'],
+      geo: 'Japanese banking crisis (Long-Term Credit Bank and Nippon Credit Bank nationalised in 1998).',
+      trigger: 'December 1998: news that the Trust Fund Bureau would cut purchases.',
+      narrative: 'The 10-year yield roughly tripled to about 2.4% in a few weeks, then reversed when the Bank of Japan moved to zero rates in February 1999.',
+      reaction: 'Yields rose about 150bp within three months, then fell back below 1.5%.',
+      policy: 'The Bank of Japan introduced a zero interest rate policy (February 1999) and later quantitative easing (2001).',
+      aftermath: 'The pattern repeated in 2003 (the "VaR shock"): short JGB positions kept failing for two decades, earning the name "widowmaker".',
+      lesson: 'A domestic-savings country with its own central bank can carry very high debt for a long time. Shorting on debt levels alone ignores who holds the debt.',
+      short: 'The classic losing short: correct on debt arithmetic, wrong on timing for 25 years, until inflation returned after 2022.',
+      questions: ['What finally changed in 2022–26: inflation, the BoJ, or foreign ownership?', 'Compare JGB selloffs in 1998, 2003, 2013, 2022 and 2025–26.'] },
+    { id: 'argentina01', date: '2001-12-23', end: '2005-06', title: 'Argentina default', countries: ['US'], bench: null, type: 'Default', region: 'Latin America', sev: 4, fx: null,
+      situation: 'Argentina had pegged the peso one-to-one to the dollar since 1991 (convertibility). After Brazil devalued in 1999 it fell into a long recession with rising dollar debt.',
+      causes: ['Hard peg with an overvalued currency', 'Dollar-denominated public debt', 'Provincial deficits and weak tax base'],
+      geo: 'Brazil\'s 1999 devaluation; IMF declined further support in December 2001.',
+      trigger: 'After a bank run and deposit freeze (the "corralito"), riots brought down the government; the interim president announced a default on about $95bn of debt on 23 December 2001.',
+      narrative: 'Convertibility ended in January 2002 and the peso lost about 70%. The 2005 exchange gave creditors about 30 cents on the dollar in value; holdouts sued in New York.',
+      reaction: 'Argentine bond prices fell to around 20–30 cents; EM contagion was limited because the crisis was widely expected.',
+      policy: 'Pesification of deposits and contracts; a 2005 and 2010 debt exchange.',
+      aftermath: 'Holdouts led by Elliott won a pari passu ruling and were paid in 2016. Argentina defaulted again in 2014 (technical) and 2020.',
+      lesson: 'Well-telegraphed defaults cause little contagion. Legal terms (collective action clauses, pari passu) decide who gets paid.',
+      short: 'Buying credit protection worked before 2001; afterwards the winning trade was buying defaulted bonds and litigating.',
+      questions: ['How did recovery values compare across Argentina 2005, Greece 2012, Ukraine 2024?'] },
+    { id: 'brazil02', date: '2002-06-03', end: '2003-03', title: 'Brazil election scare ("Lula risk")', countries: ['US'], bench: null, type: 'Political', region: 'Latin America', sev: 3, fx: 'BRL=X',
+      situation: 'Brazil had floated the real in 1999; public debt was heavily linked to the overnight rate and the dollar.',
+      causes: ['Fears a left-wing government would default or restructure', 'Dollar-linked debt', 'Global risk-off after Enron and the dot-com bust'],
+      geo: 'Argentina\'s default next door raised the salience of default risk.',
+      trigger: 'Polls in May–June 2002 showed Lula da Silva leading.',
+      narrative: 'The EMBI spread on Brazil rose above 2,000bp and the real fell towards 4 per dollar. Lula\'s "Letter to the Brazilian People" promised to honour contracts; the IMF lent $30bn in August.',
+      reaction: 'Spreads peaked near 2,400bp in autumn 2002 and then fell below 1,000bp within a year as the new government ran primary surpluses.',
+      policy: 'IMF programme; high real rates; a primary surplus target.',
+      aftermath: 'Brazil became investment grade in 2008.',
+      lesson: 'Markets price the worst case of an election; policy credibility after the vote can reverse it fast. This is a standard "buy the fear" case.',
+      short: 'Shorts that stayed after the election lost heavily as spreads compressed by more than half.',
+      questions: ['Compare with Italy 2018 and France 2024: how much did markets overprice political risk?'] },
+    { id: 'gfc08', date: '2008-09-15', end: '2009-03', title: 'Lehman and the global financial crisis', countries: ['US', 'DE', 'GB', 'IT', 'ES', 'GR', 'IE', 'PT', 'HU', 'PL'], bench: 'DE', type: 'Banking', region: 'Global', sev: 5,
+      situation: 'Banks and shadow banks had funded large US mortgage exposures short term; housing prices had been falling since 2006.',
+      causes: ['Subprime mortgage losses', 'Leverage and short-term wholesale funding', 'Opacity of structured credit'],
+      geo: 'Global imbalances: savings from Asia and oil exporters flowing into US assets.',
+      trigger: 'Lehman Brothers filed for bankruptcy on 15 September 2008; AIG was rescued the next day.',
+      narrative: 'Money markets froze worldwide. Governments guaranteed banks (Ireland guaranteed all liabilities on 30 September), which began to move bank risk onto sovereign balance sheets.',
+      reaction: 'Treasuries and Bunds rallied (US 10-year to about 2.1% in December); euro-area spreads widened for the first time since the euro started; Hungary needed an IMF loan.',
+      policy: 'Rates cut to near zero, QE1, TARP, bank guarantees and recapitalisations; G20 fiscal stimulus.',
+      aftermath: 'Bank rescues raised sovereign debt and created the bank–sovereign "doom loop" that exploded in Europe in 2010–12.',
+      lesson: 'A banking crisis becomes a sovereign crisis when the state guarantees banks it cannot afford. Safe-haven bonds rally first.',
+      short: 'Shorting Treasuries or Bunds in 2008 lost badly; the profitable sovereign shorts came a year later in the periphery.',
+      questions: ['Measure how the correlation between periphery and Bund yields flipped after 2008.', 'Which countries\' spreads moved with their bank CDS?'] },
+    { id: 'iceland08', date: '2008-10-06', end: '2011-08', title: 'Iceland banking collapse', countries: ['IS'], bench: null, type: 'Banking', region: 'Europe', sev: 3,
+      situation: 'Iceland\'s three big banks had grown to about ten times GDP, funded in foreign currency; carry traders held high-yield krona assets.',
+      causes: ['Banking system far larger than the state', 'Foreign-currency funding', 'Carry-trade inflows reversing'],
+      geo: 'The UK used anti-terrorism law to freeze Landsbanki assets, a diplomatic fight over Icesave deposits.',
+      trigger: 'The government took over the banks under emergency legislation in October 2008.',
+      narrative: 'The krona collapsed; capital controls trapped foreign investors. Iceland let bank creditors take losses instead of guaranteeing them.',
+      reaction: 'The krona lost about half its value; inflation rose above 18%; the policy rate was raised to 18%.',
+      policy: 'IMF programme; capital controls (lifted in 2017).',
+      aftermath: 'Because the state did not take on bank debt, sovereign debt stayed manageable and growth returned by 2011.',
+      lesson: 'Letting banks fail (and using capital controls) protected the sovereign: the opposite of Ireland\'s choice.',
+      short: 'The krona short and bank CDS paid; the sovereign itself avoided default.',
+      questions: ['Compare Iceland and Ireland: same bank crisis, opposite sovereign outcome.'] },
+    { id: 'greece10', date: '2010-04-23', end: '2012-03', title: 'Greek debt crisis and first bailout', countries: ['GR', 'PT', 'IE', 'ES', 'IT', 'DE'], bench: 'DE', type: 'Debt crisis', region: 'Euro area', sev: 5, fx: 'EURUSD=X',
+      situation: 'Greece had public debt near 130% of GDP, a large current-account deficit, and had misreported its fiscal data.',
+      causes: ['Deficit revised from about 6% to over 12% (later 15%) of GDP in October 2009', 'Loss of competitiveness inside the euro', 'No euro-area rescue mechanism'],
+      geo: 'Germany and other creditors were reluctant to bail out; the "no bail-out" clause of the EU treaty was tested.',
+      trigger: 'Rating downgrades and a spread explosion; Greece asked for help on 23 April 2010; a €110bn EU–IMF loan followed on 2 May.',
+      narrative: 'Austerity deepened the recession and debt kept rising. Contagion forced rescues of Ireland (November 2010) and Portugal (May 2011). Greek 10-year yields rose to about 30% by early 2012.',
+      reaction: 'The Greek 10-year spread to Bunds widened from about 250bp in early 2010 to over 2,500bp by early 2012; the euro fell.',
+      policy: 'EU–IMF programmes; the EFSF; the ECB\'s Securities Markets Programme bought bonds from May 2010.',
+      aftermath: 'It ended in the largest sovereign restructuring in history in March 2012 (PSI).',
+      lesson: 'In a currency union, a country cannot inflate or devalue; a solvency doubt turns into a run. The rescue design (seniority of official lenders) matters for private holders.',
+      short: 'Shorting Greek bonds or buying CDS paid hugely. Germany banned naked short sales of euro government bonds and CDS in May 2010, and the EU banned uncovered sovereign CDS from November 2012: regulation is a risk for sovereign shorts.',
+      questions: ['How early did spreads react to the October 2009 revelation?', 'Build the contagion chain: Greece → Ireland → Portugal → Spain → Italy.'] },
+    { id: 'ireland10', date: '2010-11-21', end: '2013-12', title: 'Ireland bailout', countries: ['IE', 'PT', 'ES', 'DE'], bench: 'DE', type: 'Banking', region: 'Euro area', sev: 4,
+      situation: 'Ireland had low public debt before 2008 but its 2008 bank guarantee and property collapse blew up the deficit (about 32% of GDP in 2010, including bank costs).',
+      causes: ['Blanket bank guarantee', 'Property bust', 'Deauville agreement (October 2010) signalling private-sector losses in future rescues'],
+      geo: 'Franco-German Deauville deal raised fears that bondholders would be "bailed in".',
+      trigger: 'Ireland accepted an €85bn EU–IMF programme on 21 November 2010.',
+      narrative: 'Irish spreads rose to above 1,000bp in mid-2011. Ireland met its programme targets and returned to markets in 2012–13.',
+      reaction: 'Irish 10-year yields peaked near 14% in July 2011, then fell fast.',
+      policy: 'EU–IMF programme, bank recapitalisation, fiscal consolidation.',
+      aftermath: 'First country to exit its programme (December 2013); yields below UK gilts by 2015.',
+      lesson: 'Spreads can overshoot far beyond fundamentals in a panic; programme compliance plus ECB support produced one of the best bond rallies of the decade.',
+      short: 'Shorts that held into 2012 lost as Ireland became the "poster child" of the rescue.',
+      questions: ['How did Irish spreads decouple from Portugal after mid-2011?'] },
+    { id: 'italy11', date: '2011-07-08', end: '2012-09', title: 'Italy and Spain contagion', countries: ['IT', 'ES', 'FR', 'BE', 'DE'], bench: 'DE', type: 'Debt crisis', region: 'Euro area', sev: 5, fx: 'EURUSD=X',
+      situation: 'Italy had debt near 120% of GDP but a small deficit; Spain had low debt but a housing bust and weak banks.',
+      causes: ['Contagion from Greece and the prospect of private losses', 'Political instability in Rome', 'Spanish bank losses'],
+      geo: 'Tension between euro-area creditors and debtors; Berlusconi\'s weak credibility; G20 pressure at Cannes.',
+      trigger: 'In July 2011 Italian spreads jumped as the second Greek rescue implied private losses; on 5 August the ECB wrote to Italy and began buying its bonds.',
+      narrative: 'The BTP–Bund spread reached about 575bp in November 2011 and the 10-year passed 7%; Berlusconi resigned on 12 November and Monti\'s technocratic government took over. Spain\'s 10-year passed 7.5% in July 2012 as its banks needed €100bn of EU money.',
+      reaction: 'The euro area\'s third and fourth largest sovereigns were priced as if they might default or leave the euro; Bund yields fell towards 1.2%.',
+      policy: 'ECB three-year LTROs (about €1tn, Dec 2011 and Feb 2012), the ESM, and finally "whatever it takes" (July 2012).',
+      aftermath: 'Spreads halved within a year of Draghi\'s speech.',
+      lesson: 'Self-fulfilling runs are possible when a country cannot print its own currency; a credible lender of last resort ends them.',
+      short: 'The BTP/Bund spread short was profitable in 2011; after July 2012 it became one of the biggest losing trades in Europe.',
+      questions: ['Was there a redenomination premium? Compare spreads with quanto CDS.', 'How much did LTROs (domestic banks buying their own sovereign) deepen the doom loop?'] },
+    { id: 'usdown11', date: '2011-08-08', end: '2011-10', title: 'S&P downgrades the United States', countries: ['US', 'DE'], bench: null, type: 'Political', region: 'United States', sev: 3,
+      situation: 'A debt-ceiling standoff in Congress ended only on 2 August 2011.',
+      causes: ['Debt-ceiling brinkmanship', 'Rising debt after the crisis'],
+      geo: 'Euro crisis at the same time pushed investors towards Treasuries.',
+      trigger: 'S&P cut the US from AAA to AA+ on Friday 5 August 2011.',
+      narrative: 'Equities fell about 6.7% on the first trading day after; investors bought the very Treasuries that had been downgraded.',
+      reaction: 'The 10-year fell from about 2.6% to below 2% by September.',
+      policy: 'The Fed announced it would keep rates near zero until mid-2013 and later Operation Twist.',
+      aftermath: 'Fitch (2023) and Moody\'s (2025) followed with their own downgrades.',
+      lesson: 'For the issuer of the reserve currency, a downgrade can cause a rally: the flight to safety goes into the downgraded asset.',
+      short: 'Shorting Treasuries on the downgrade was a classic losing trade.',
+      questions: ['Compare 2011, 2023 (Fitch) and 2025 (Moody\'s): why did the reaction change?'] },
+    { id: 'greecepsi12', date: '2012-03-09', end: '2012-12', title: 'Greek restructuring (PSI)', countries: ['GR', 'PT', 'DE'], bench: 'DE', type: 'Default', region: 'Euro area', sev: 4,
+      situation: 'Greek debt was about 170% of GDP after two years of recession.',
+      causes: ['Unsustainable debt', 'Creditors\' decision that private investors must share losses'],
+      geo: 'Euro-area politics: German insistence on private-sector involvement; fear of contagion to Portugal.',
+      trigger: 'Greece retroactively added collective action clauses to its domestic-law bonds and exchanged about €200bn of privately held debt in March 2012.',
+      narrative: 'Investors lost about 53.5% of face value (more in present value). The ISDA committee declared a credit event, so CDS paid out.',
+      reaction: 'New Greek bonds traded at very high yields, then rallied sharply after a December 2012 buyback.',
+      policy: 'Second programme (about €130bn); a further buyback in December 2012.',
+      aftermath: 'The official sector held most Greek debt afterwards, on long maturities and low rates.',
+      lesson: 'Local-law debt can be changed by the issuer; that is why foreign-law bonds and CACs matter in valuing sovereign risk.',
+      short: 'CDS holders were paid, settling the debate over whether sovereign CDS works in a euro restructuring.',
+      questions: ['What did local-law vs English-law Greek bonds recover?'] },
+    { id: 'draghi12', date: '2012-07-26', end: '2013-05', title: '"Whatever it takes"', countries: ['IT', 'ES', 'PT', 'IE', 'GR', 'FR', 'DE'], bench: 'DE', type: 'Policy regime', region: 'Euro area', sev: 4,
+      situation: 'Spanish and Italian 10-year yields were above 6–7%; markets priced a break-up of the euro.',
+      causes: ['Redenomination risk', 'Bank–sovereign doom loop'],
+      geo: 'A political deal on banking union in June 2012 gave the ECB cover.',
+      trigger: 'Mario Draghi said in London on 26 July 2012 that the ECB would do "whatever it takes to preserve the euro. And believe me, it will be enough."',
+      narrative: 'The Outright Monetary Transactions (OMT) programme, announced on 6 September 2012, was never used, but spreads collapsed.',
+      reaction: 'Spanish 10-year yields fell from about 7.5% to about 5.5% within months.',
+      policy: 'OMT; later QE (2015), PEPP (2020) and TPI (2022) continued the same principle.',
+      aftermath: 'The German Constitutional Court and the European Court of Justice litigated OMT for years; the ECJ upheld it in 2015.',
+      lesson: 'A credible backstop can end a run without spending money. For shorts, "don\'t fight the central bank" is a literal risk factor.',
+      short: 'The single most painful moment for euro-periphery shorts.',
+      questions: ['Measure the spread compression in the month after 26 July 2012 versus the size of the ECB buying.'] },
+    { id: 'cyprus13', date: '2013-03-18', end: '2013-09', title: 'Cyprus bail-in', countries: ['GR', 'IT', 'DE'], bench: 'DE', type: 'Banking', region: 'Euro area', sev: 2,
+      situation: 'Cypriot banks, about seven times GDP, had large losses on Greek bonds after the PSI.',
+      causes: ['Losses from Greek restructuring', 'Oversized banking sector with large non-resident deposits'],
+      geo: 'Russian deposits in Cypriot banks made a bailout politically difficult in creditor countries.',
+      trigger: 'The first rescue plan proposed a levy on all bank deposits (March 2013).',
+      narrative: 'After protests the plan hit only large uninsured deposits; banks closed for two weeks and capital controls were imposed inside the euro area for the first time.',
+      reaction: 'Limited contagion: spreads elsewhere barely moved, which showed the OMT backstop working.',
+      policy: '€10bn programme; bail-in of senior bondholders and uninsured deposits.',
+      aftermath: 'The bail-in principle was written into the EU bank recovery directive (BRRD).',
+      lesson: 'Small-country crises stopped spreading once the ECB backstop existed.',
+      short: 'Shorts on contagion failed.',
+      questions: ['Why did Cyprus not spread to Italy or Spain as Greece had?'] },
+    { id: 'taper13', date: '2013-05-22', end: '2013-09', title: 'Taper tantrum', countries: ['US', 'DE', 'GB', 'AU', 'CA', 'MX', 'ZA', 'TR', 'KR'], bench: 'US', type: 'Rates shock', region: 'Global', sev: 3,
+      situation: 'The Fed was buying $85bn a month of bonds; investors had piled into EM local debt for yield.',
+      causes: ['Signal that Fed asset purchases would slow', 'Crowded duration and EM carry positions'],
+      geo: 'EM current-account deficits ("fragile five": Brazil, India, Indonesia, Turkey, South Africa).',
+      trigger: 'Ben Bernanke told Congress on 22 May 2013 that purchases could slow "in the next few meetings".',
+      narrative: 'Term premia jumped globally; EM currencies and bonds sold off hardest where external deficits were largest.',
+      reaction: 'US 10-year rose from about 1.6% to about 3% by September; South African and Turkish yields rose more.',
+      policy: 'The Fed delayed tapering in September 2013, then tapered from January 2014 with little reaction.',
+      aftermath: 'Central banks learned to pre-announce balance-sheet changes slowly.',
+      lesson: 'Term premium, not rate expectations, drives the biggest moves when the buyer of last resort steps back.',
+      short: 'Short EM local bonds and short US duration both paid in 2013.',
+      questions: ['Use CRVM/BMKT term-premium data to split the 2013 move into expectations and term premium.'] },
+    { id: 'russia14', date: '2014-12-16', end: '2015-03', title: 'Ruble crisis', countries: ['US'], bench: null, type: 'Currency crisis', region: 'Russia', sev: 3, fx: 'RUB=X',
+      situation: 'Russia had annexed Crimea in March 2014; Western sanctions limited its access to finance; oil prices halved in late 2014.',
+      causes: ['Oil price collapse', 'Sanctions', 'Capital flight'],
+      geo: 'Conflict in eastern Ukraine; first round of Western financial sanctions.',
+      trigger: 'The central bank raised its key rate from 10.5% to 17% overnight on 16 December 2014.',
+      narrative: 'The ruble lost about half its value against the dollar during 2014; Russia was downgraded to junk by S&P in January 2015.',
+      reaction: 'Local yields spiked above 14%; Russian Eurobond spreads widened sharply.',
+      policy: 'Emergency hike; bank recapitalisation; fiscal rule and reserve rebuilding afterwards.',
+      aftermath: 'Russia built a "fortress" balance sheet with large reserves, which was partly frozen by sanctions in 2022.',
+      lesson: 'Sanctions plus commodity shocks hit sovereigns through the currency and funding access, not through debt levels.',
+      short: 'Short ruble paid; short Russian sovereign credit was crowded and squeezed in 2015.',
+      questions: ['Compare the 2014 and 2022 sanctions shocks on Russian yields and the ruble.'] },
+    { id: 'bund15', date: '2015-04-21', end: '2015-06', title: 'Bund tantrum', countries: ['DE', 'FR', 'IT', 'ES', 'US', 'GB'], bench: null, type: 'Rates shock', region: 'Euro area', sev: 2,
+      situation: 'ECB QE began in March 2015; the 10-year Bund yield fell to about 0.05% on 20 April.',
+      causes: ['Extreme positioning and valuations', 'Rising oil and inflation expectations', 'Thin liquidity'],
+      geo: 'Greek negotiations with creditors were going badly at the same time.',
+      trigger: 'Bill Gross called Bunds "the short of a lifetime" on 21 April 2015.',
+      narrative: 'Yields rose to about 1% by early June in an illiquid market; volatility in Bunds exceeded that of equities for days.',
+      reaction: 'Bund 10-year yields rose about 95bp in seven weeks.',
+      policy: 'The ECB continued QE; yields drifted back below 0.5% within months.',
+      aftermath: 'The Bund went negative in 2016 and reached about −0.9% in 2019.',
+      lesson: 'Shorting the most expensive bond in the world can work for weeks, but a central bank buyer caps how far it goes.',
+      short: 'A famous short call that worked briefly and then failed; the durable Bund short came in 2021–22.',
+      questions: ['Did liquidity (bid–ask, market depth) explain the size of the move better than fundamentals?'] },
+    { id: 'greece15', date: '2015-06-29', end: '2015-08', title: 'Greek referendum and capital controls', countries: ['GR', 'PT', 'IT', 'ES', 'DE'], bench: 'DE', type: 'Political', region: 'Euro area', sev: 3, fx: 'EURUSD=X',
+      situation: 'Syriza won the January 2015 election promising to end austerity; negotiations with creditors broke down.',
+      causes: ['Political clash with creditors', 'Deposit flight'],
+      geo: 'Open discussion of "Grexit"; German finance minister proposed a temporary exit.',
+      trigger: 'Greece called a referendum and closed its banks with capital controls on 29 June 2015.',
+      narrative: 'Voters rejected the creditors\' terms on 5 July, but the government accepted a third programme (€86bn) a week later.',
+      reaction: 'Greek yields jumped above 15%; contagion to Italy and Spain was small thanks to QE and OMT.',
+      policy: 'Third ESM programme; capital controls (lifted fully in 2019).',
+      aftermath: 'Greece exited its programme in 2018 and regained investment grade in 2023.',
+      lesson: 'With a strong backstop, a crisis in one small country stays contained; even a vote against the creditors did not lead to exit.',
+      short: 'Contagion shorts lost; Greek shorts were hard to hold because of illiquidity.',
+      questions: ['Compare contagion from Greece in 2010, 2012 and 2015.'] },
+    { id: 'brexit16', date: '2016-06-24', end: '2016-10', title: 'Brexit vote', countries: ['GB', 'DE', 'US', 'IE'], bench: 'DE', type: 'Political', region: 'United Kingdom', sev: 3, fx: 'GBPUSD=X',
+      situation: 'Polls before the 23 June 2016 referendum were close; markets had priced a Remain win.',
+      causes: ['Referendum on EU membership'],
+      geo: 'Migration politics, sovereignty debate; risk to the EU single market and the Irish border.',
+      trigger: 'The result (52% Leave) came in overnight on 23–24 June 2016.',
+      narrative: 'Sterling fell the most in a single day in the floating era; investors bought gilts expecting BoE easing.',
+      reaction: 'GBP/USD fell from about 1.50 to about 1.32 on the day; 10-year gilt yields fell below 1% and then to about 0.5% by August.',
+      policy: 'The BoE cut to 0.25% and restarted QE in August 2016.',
+      aftermath: 'Sterling stayed weaker for years; the gilt market\'s credibility was tested again in 2022.',
+      lesson: 'A political shock in a country with its own currency shows up in the currency; its bonds can rally.',
+      short: 'Short sterling paid; short gilts lost.',
+      questions: ['Compare the gilt reaction in 2016 (rally) and 2022 (sell-off): what differed?'] },
+    { id: 'italy18', date: '2018-05-29', end: '2019-09', title: 'Italian populist budget clash', countries: ['IT', 'ES', 'PT', 'DE'], bench: 'DE', type: 'Political', region: 'Euro area', sev: 3, fx: 'EURUSD=X',
+      situation: 'The Five Star Movement and the League formed a government; an early draft programme mentioned asking the ECB to cancel debt.',
+      causes: ['Euro-exit fears', 'Budget deficit target of 2.4% rejected by the Commission'],
+      geo: 'Rising euroscepticism; ECB winding down QE at end-2018.',
+      trigger: 'On 29 May 2018 the 2-year BTP yield rose by about 150–180bp intraday, the largest move since the early 1990s.',
+      narrative: 'Spreads stayed above 250–300bp during the autumn budget fight with Brussels, then tightened after a compromise and a change of government in 2019.',
+      reaction: 'The BTP–Bund spread rose from about 130bp to over 300bp in October 2018.',
+      policy: 'Budget compromise in December 2018; ECB reinvestments.',
+      aftermath: 'Spreads fell below 150bp in late 2019 after a new coalition.',
+      lesson: 'Two-year yields reacted more than ten-year ones: redenomination risk hits the front end.',
+      short: 'Short BTP front end paid in May; spreads then range-traded, making it a trading rather than a trend short.',
+      questions: ['Use SOVR regime switching on the Italian spread: did 2018 register as a stress regime?'] },
+    { id: 'turkey18', date: '2018-08-10', end: '2018-12', title: 'Turkish lira crisis', countries: ['TR', 'US'], bench: 'US', type: 'Currency crisis', region: 'Turkey', sev: 3, fx: 'TRY=X',
+      situation: 'Turkey had large dollar borrowing by companies, high inflation and a central bank under political pressure.',
+      causes: ['Pressure on the central bank not to raise rates', 'Current-account deficit', 'US sanctions and tariffs over the detention of a US pastor'],
+      geo: 'Diplomatic fight with the US; President Trump doubled tariffs on Turkish steel and aluminium on 10 August 2018.',
+      trigger: 'The lira fell about 14% on 10 August 2018.',
+      narrative: 'The lira lost about 40% in 2018 at its worst; the central bank finally raised its rate to 24% on 13 September.',
+      reaction: 'Turkish local yields rose above 20%; EM contagion hit Argentina and South Africa.',
+      policy: 'Large rate hike in September 2018.',
+      aftermath: 'Repeated crises in 2021 and 2023 under unorthodox rate cuts; orthodox policy returned in mid-2023.',
+      lesson: 'Central-bank independence is a key input to any short thesis in EM.',
+      short: 'Short lira paid; short Turkish local bonds paid until the September hike.',
+      questions: ['Compare the reaction to rate cuts in 2021 with the 2018 episode.'] },
+    { id: 'negyield19', date: '2019-08-01', end: '2020-02', title: 'Peak negative yields', countries: ['DE', 'CH', 'JP', 'FR', 'NL', 'US'], bench: null, type: 'Policy regime', region: 'Global', sev: 2,
+      situation: 'About $17tn of bonds worldwide had negative yields in August 2019; the 10-year Bund hit about −0.7%.',
+      causes: ['Negative policy rates and QE', 'Trade-war slowdown fears', 'Low inflation'],
+      geo: 'US–China trade war escalation in August 2019.',
+      trigger: 'US tariff escalation in early August 2019; the US curve inverted.',
+      narrative: 'Investors paid governments to hold their money. The Fed cut three times in 2019.',
+      reaction: 'Bund yields reached record lows; the US 10-year fell to about 1.5%.',
+      policy: 'ECB cut its deposit rate to −0.5% and restarted QE in September 2019.',
+      aftermath: 'It set the stage for the 2022 bond crash, when yields rose from the lowest base in history.',
+      lesson: 'When yields are near zero, the asymmetric payoff favours the short, but only once inflation returns.',
+      short: 'Negative carry made shorts expensive in 2019–20; in 2021–22 short Bunds became one of the best trades in history.',
+      questions: ['How long does a short have to wait after yields reach a floor? Check 2016, 2019 and 2020 lows.'] },
+    { id: 'covid20', date: '2020-03-09', end: '2020-05', title: 'Covid dash for cash', countries: ['US', 'IT', 'GR', 'ES', 'GB', 'DE', 'MX', 'ZA', 'CO'], bench: 'DE', type: 'Banking', region: 'Global', sev: 5,
+      situation: 'Global lockdowns began; leveraged investors (Treasury basis trades, risk parity) held large bond positions.',
+      causes: ['Pandemic shock', 'Need for dollar cash', 'Dealer balance-sheet limits'],
+      geo: 'Oil price war between Saudi Arabia and Russia started the same weekend (March 2020).',
+      trigger: 'After a first rally (US 10-year about 0.5% on 9 March), even Treasuries were sold for cash.',
+      narrative: 'On 12 March ECB President Lagarde said the ECB was "not here to close spreads"; Italian spreads jumped. The US 10-year rose to about 1.2% by 18 March as liquidity failed.',
+      reaction: 'Italian 10-year spreads rose above 250bp; EM local bonds fell; the dollar spiked.',
+      policy: 'Fed: unlimited QE (23 March) and dollar swap lines; ECB: €750bn PEPP (18 March); huge fiscal packages.',
+      aftermath: 'Record debt issuance absorbed by central banks; the EU launched joint borrowing (NextGenerationEU).',
+      lesson: 'Even "safe" bonds can fail as a hedge when everyone needs cash. Central-bank words can widen spreads as fast as actions narrow them.',
+      short: 'Short BTPs paid for a week; the PEPP reversed it.',
+      questions: ['Compare the March 2020 liquidity failure in Treasuries with 1998 and 2025.'] },
+    { id: 'russia22', date: '2022-02-24', end: '2022-07', title: 'Russia invades Ukraine; Russian default', countries: ['DE', 'IT', 'PL', 'HU', 'CZ', 'US', 'GB'], bench: 'DE', type: 'Geopolitical', region: 'Europe', sev: 5, fx: 'EURUSD=X',
+      situation: 'Inflation was already high after the pandemic; Europe relied on Russian gas.',
+      causes: ['War', 'Energy price shock', 'Sanctions freezing about $300bn of Russian central-bank reserves'],
+      geo: 'Largest war in Europe since 1945; Western sanctions; energy weaponisation.',
+      trigger: 'Russia invaded Ukraine on 24 February 2022.',
+      narrative: 'Bonds first rallied on safety, then sold off as energy-driven inflation pushed central banks to hike hard. Russia\'s foreign-currency bonds went into default in June 2022 because sanctions blocked payments, its first such default since 1918.',
+      reaction: 'Central European yields (Poland, Hungary) jumped; German gas prices spiked; the euro fell below parity.',
+      policy: 'ECB ended QE and began hiking in July 2022 with a new TPI to cap spreads; EU energy support packages.',
+      aftermath: 'Ukraine restructured its Eurobonds in 2024; frozen Russian reserves became a financing source for Ukraine.',
+      lesson: 'Geopolitics hits bonds mainly through inflation and energy. Sanctions can create "defaults" unrelated to ability to pay.',
+      short: 'Short duration in Europe and CEE paid through 2022.',
+      questions: ['Did CEE yields react more to the war or to energy inflation? Split with regressions on gas prices.'] },
+    { id: 'rates22', date: '2022-05-04', end: '2022-10', title: '2022 global bond crash', countries: ['US', 'DE', 'GB', 'IT', 'FR', 'JP', 'CA', 'AU', 'NZ', 'KR'], bench: null, type: 'Rates shock', region: 'Global', sev: 5,
+      situation: 'Inflation at 40-year highs; policy rates near zero at the start of the year.',
+      causes: ['Pandemic stimulus and supply shocks', 'Energy shock', 'Fastest hiking cycle since 1980'],
+      geo: 'War in Ukraine; China lockdowns.',
+      trigger: 'A sequence of larger hikes: 50bp in May, 75bp in June 2022 in the US.',
+      narrative: 'Long bonds suffered their worst year in modern history; the US aggregate bond index lost about 13%.',
+      reaction: 'US 10-year rose from about 1.5% to above 4% by October; Bunds from about −0.2% to above 2%.',
+      policy: 'Fed to 5.25–5.5% by July 2023; ECB deposit rate to 4%.',
+      aftermath: 'Unrealised bond losses contributed to the 2023 regional bank failures.',
+      lesson: 'The starting yield matters: low coupons meant high duration, so small yield rises caused large price falls.',
+      short: 'The best duration short since the 1970s.',
+      questions: ['Compare 2022 with 1979–81 and 1994 on speed, size and cross-country correlation.'] },
+    { id: 'gilt22', date: '2022-09-23', end: '2022-11', title: 'UK mini-budget and the LDI crisis', countries: ['GB', 'DE', 'US'], bench: 'DE', type: 'Political', region: 'United Kingdom', sev: 4, fx: 'GBPUSD=X',
+      situation: 'UK inflation about 10%; the BoE was starting to sell gilts (quantitative tightening); pension funds held leveraged liability-driven investment (LDI) positions.',
+      causes: ['About £45bn of unfunded tax cuts without an independent forecast', 'Leverage in LDI funds', 'Loss of fiscal credibility'],
+      geo: 'Energy crisis; new prime minister Liz Truss.',
+      trigger: 'The chancellor\'s "mini-budget" on 23 September 2022.',
+      narrative: 'Long gilt yields rose so fast that LDI funds faced collateral calls and had to sell gilts, a self-reinforcing spiral. The BoE intervened on 28 September; the chancellor was sacked and Truss resigned on 20 October.',
+      reaction: '30-year gilt yields jumped from about 3.7% to above 5% in days; sterling fell to a record low near 1.04 to the dollar; 30-year yields then fell about 100bp on the day the BoE stepped in.',
+      policy: 'Temporary BoE long-gilt purchases; reversal of the tax cuts.',
+      aftermath: 'LDI leverage was regulated; the episode became the template for "fiscal credibility" shocks in developed markets.',
+      lesson: 'Even a reserve-ish currency country can suffer an emerging-market style shock when fiscal policy loses credibility and leverage amplifies selling.',
+      short: 'Short gilts paid, but the BoE intervention caused one of the sharpest short squeezes in gilt history.',
+      questions: ['How did the UK term premium compare with other countries during the episode?', 'Compare with France 2024–25.'] },
+    { id: 'svb23', date: '2023-03-10', end: '2023-05', title: 'SVB and the regional bank run', countries: ['US', 'DE', 'GB'], bench: null, type: 'Banking', region: 'United States', sev: 3,
+      situation: 'US banks held large unrealised losses on bonds bought at low yields; uninsured deposits were high at some banks.',
+      causes: ['Duration losses after 2022', 'Concentrated uninsured deposits', 'Social-media-fast bank runs'],
+      geo: 'Credit Suisse was taken over by UBS a week later, with AT1 bonds written off.',
+      trigger: 'Silicon Valley Bank failed on 10 March 2023.',
+      narrative: 'Markets went from pricing more hikes to pricing cuts within days.',
+      reaction: 'The US 2-year yield fell about 100bp in three days, the largest fall since 1987.',
+      policy: 'Deposit guarantees and the Fed\'s Bank Term Funding Programme.',
+      aftermath: 'The Fed kept hiking once more; rates stayed high.',
+      lesson: 'Front-end yields can collapse when banking stress changes the policy path; the short end is not safe for shorts in a banking crisis.',
+      short: 'A brutal squeeze on short front-end positions.',
+      questions: ['How did the 2-year move compare with 2008 and 1987?'] },
+    { id: 'tp23', date: '2023-08-01', end: '2023-11', title: 'Fitch downgrade and the term-premium sell-off', countries: ['US', 'DE', 'GB', 'CA', 'AU'], bench: null, type: 'Rates shock', region: 'United States', sev: 3,
+      situation: 'Large US deficits (about 6% of GDP) at full employment; the Treasury increased long-term issuance.',
+      causes: ['Fiscal deficits and supply', 'Bank of Japan loosening yield-curve control', 'Return of term premium'],
+      geo: 'Hamas attack on Israel (October 2023) added geopolitical risk.',
+      trigger: 'Fitch downgraded the US to AA+ on 1 August 2023; the Treasury raised auction sizes the same week.',
+      narrative: 'A bear steepening took the 10-year to 5% on 19 October 2023, then the Treasury shifted issuance to bills and yields fell.',
+      reaction: 'US 10-year rose about 100bp from August to October.',
+      policy: 'Treasury reduced the pace of coupon increases (1 November 2023); the Fed signalled a pause.',
+      aftermath: 'Yields fell about 100bp by December 2023.',
+      lesson: 'Debt-management decisions (how much long-term debt is issued) move term premium as much as monetary policy.',
+      short: 'A successful supply-driven short that reversed the day the Treasury changed its plan.',
+      questions: ['Split the move into expectations and term premium with BMKT / CRVM data.'] },
+    { id: 'france24', date: '2024-06-10', end: '2025-10', title: 'French political and budget crisis', countries: ['FR', 'IT', 'ES', 'BE', 'DE'], bench: 'DE', type: 'Political', region: 'Euro area', sev: 3, fx: 'EURUSD=X',
+      situation: 'France\'s deficit was about 5.5–6% of GDP and debt over 110%; no stable majority in parliament.',
+      causes: ['Snap election and hung parliament', 'Failure to pass budgets', 'Rating downgrades'],
+      geo: 'Rise of the far right and far left; EU fiscal rules reinstated in 2024.',
+      trigger: 'President Macron dissolved the National Assembly on 9 June 2024 after the European elections.',
+      narrative: 'The Barnier government fell in a no-confidence vote in December 2024; the Bayrou government lost a confidence vote on 8 September 2025; Fitch cut France to A+ days later. French spreads moved close to Italy\'s.',
+      reaction: 'The OAT–Bund spread widened from about 50bp to about 80bp; at times French 10-year yields traded above Spain\'s and near Italy\'s.',
+      policy: 'No ECB intervention: the TPI is meant for disorderly moves, not for fiscal policy choices.',
+      aftermath: 'France now trades like a "semi-core" issuer; the episode is still developing.',
+      lesson: 'A slow-burning fiscal and political problem widens spreads gradually, not in a crash, when the central bank backstop exists but is conditional.',
+      short: 'Short OAT vs Bund (or vs BTP) was a steady, low-volatility winner: a spread trade that earned rather than a crisis bet.',
+      questions: ['Has France\'s beta to Italy risen? Use SOVR rolling beta.', 'At what spread would the ECB consider the TPI?'] },
+    { id: 'tariff25', date: '2025-04-03', end: '2025-06', title: '"Liberation Day" tariffs and the sell-America scare', countries: ['US', 'DE', 'GB', 'JP', 'CA'], bench: null, type: 'Geopolitical', region: 'United States', sev: 4,
+      situation: 'Large US deficits; high foreign ownership of Treasuries; leveraged swap-spread and basis trades.',
+      causes: ['Sweeping US tariffs announced on 2 April 2025', 'Fears of foreign selling and capital controls', 'Unwinding of leveraged trades'],
+      geo: 'Trade war with China (tariffs above 100% at the peak) and allies.',
+      trigger: 'Tariffs announced on 2 April; Treasuries sold off from 7 April while the dollar fell.',
+      narrative: 'Unusually, Treasuries and the dollar fell together with equities, a pattern more typical of emerging markets. A 90-day pause on 9 April calmed markets. Moody\'s removed the last US AAA rating on 16 May 2025.',
+      reaction: 'The 10-year rose from about 3.9% to about 4.5% in a week; the 30-year passed 5%.',
+      policy: 'Tariff pauses and deals; Treasury buybacks.',
+      aftermath: 'The "term premium" and "safe-haven status" debate became central to bond research.',
+      lesson: 'When a reserve currency\'s bonds and currency fall together, the safe-haven assumption is under test.',
+      short: 'Short long-end Treasuries vs Bunds paid; Bunds rallied as Europe\'s alternative safe asset.',
+      questions: ['Compare the April 2025 correlation of the dollar and yields with 2011 and 2020.'] },
+    { id: 'jgb25', date: '2025-05-20', end: '2026-10', title: 'Super-long JGB sell-off and Japan\'s fiscal turn', countries: ['JP', 'US', 'GB'], bench: null, type: 'Rates shock', region: 'Japan', sev: 4, fx: 'JPY=X',
+      situation: 'The BoJ had ended negative rates (2024) and was reducing its bond purchases; inflation was above 2% for three years; life insurers had stepped back from buying super-long bonds.',
+      causes: ['BoJ retreat from bond buying', 'Weak demand at super-long auctions', 'Fiscal expansion plans (tax cuts, stimulus under PM Takaichi from October 2025)'],
+      geo: 'Upper-house election politics (2025); US tariff negotiations; yen weakness.',
+      trigger: 'A weak 20-year JGB auction on 20 May 2025 pushed 30- and 40-year yields to records.',
+      narrative: 'Super-long yields kept rising into 2026 as the BoJ raised rates and the government planned record budgets and a food consumption-tax cut. Press reports put the 10-year JGB at about 3% on 1 September 2026, its highest since 1996.',
+      reaction: 'Japan\'s long end became a source of global spillover: rising JGB yields reduce Japanese demand for foreign bonds.',
+      policy: 'The Ministry of Finance cut super-long issuance; the BoJ slowed the pace of its taper.',
+      aftermath: 'Still developing. The old "widowmaker" short finally paid after inflation returned.',
+      lesson: 'A domestic-savings backstop erodes when inflation returns and the central bank steps back; then debt levels matter again.',
+      short: 'After 25 years of failure, the JGB short worked, especially at the long end.',
+      questions: ['How much of the US and UK long-end sell-off in 2026 was spillover from Japan?', 'Compare with the 1998 and 2003 JGB shocks.'] },
+    { id: 'bonds26', date: '2026-03-02', end: '2026-10', title: '2026 energy shock and global long-end sell-off', countries: ['US', 'GB', 'JP', 'FR', 'DE', 'IT', 'CA', 'AU'], bench: null, type: 'Geopolitical', region: 'Global', sev: 4,
+      situation: 'Deficits around 5–6% of GDP in the US and large ones in the UK, France and Japan; term premium already rising; the US 10-year was just under 4% at the end of February 2026.',
+      causes: ['War involving Iran and an energy shock (record diesel prices)', 'Inflation and renewed rate hikes', 'Fiscal deficits and heavy issuance', 'Weaker foreign demand for long bonds'],
+      geo: 'Middle East war and shipping disruption; yen at multi-decade lows in mid-2026.',
+      trigger: 'The war and energy shock from late February / March 2026 (dates per press reports).',
+      narrative: 'Short rates rose first, then the long end sold off in September 2026. The Fed raised rates by 25bp on 17 September 2026. Press reports put the US 10-year above 5% (first time since 2007) and the UK 30-year gilt above 6% (first time since 1998) around 1 October 2026; French 10-year yields neared 5%.',
+      reaction: 'A global bear steepening led by the long end; mortgage rates in the US above 7%.',
+      policy: 'Fed hike in September 2026; the US Treasury doubled buyback sizes.',
+      aftermath: 'Still developing at the time of writing (early 2027). Figures are from contemporary press reports and should be checked against official data.',
+      lesson: 'Energy shocks plus large deficits hit the long end hardest: term premium, not policy rates, carries the adjustment.',
+      short: 'Short long-end sovereigns (30-year gilts, JGBs, Treasuries) against the front end was the dominant trade of 2026.',
+      questions: ['Compare the 2026 long-end sell-off with 1994 and 2022 using SOVR analogs.', 'Which countries\' spreads widened most relative to their debt levels?'] },
+  ];
+  events.forEach(e => { e.m = e.date.slice(0, 7); e.t = Date.UTC(+e.date.slice(0, 4), +e.date.slice(5, 7) - 1, +e.date.slice(8, 10)); });
+  events.sort((a, b) => a.t - b.t);
+  const byId = Object.fromEntries(events.map(e => [e.id, e]));
+
+  // country dossiers: currency regime, backstop, benchmark and a short history of the sovereign
+  const COUNTRIES = {
+    US: { name: 'United States', ccy: 'reserve', backstop: 'own CB', bench: null, region: 'Americas', story: 'Issuer of the world\'s reserve currency and the deepest bond market. Inflation shocks (1979–81, 2022) and fiscal or political shocks (2011, 2023, 2025–26) are the main risks; in most crises Treasuries rally.' },
+    DE: { name: 'Germany', ccy: 'euro', backstop: 'ECB TPI', bench: null, region: 'Euro area', story: 'The euro area\'s benchmark and safe asset. Bunds rallied in every euro crisis; their main risk is inflation and the end of QE (2015 tantrum, 2022 crash). The 2025 debt-brake reform raised issuance.' },
+    FR: { name: 'France', ccy: 'euro', backstop: 'ECB TPI', bench: 'DE', region: 'Euro area', story: 'Core issuer that drifted towards semi-core: persistent deficits, debt above 110% of GDP, and political deadlock since 2024 widened OAT spreads towards Spain and Italy.' },
+    IT: { name: 'Italy', ccy: 'euro', backstop: 'ECB TPI', bench: 'DE', region: 'Euro area', story: 'High debt (about 135–140% of GDP) but primary surpluses most years and mostly domestic holders. Spread crises in 1992 (lira), 2011–12, 2018 and 2020; ECB backstops ended each.' },
+    ES: { name: 'Spain', ccy: 'euro', backstop: 'ECB TPI', bench: 'DE', region: 'Euro area', story: 'Low debt before 2008, then a housing and bank bust took yields above 7.5% in 2012. Strong growth since 2023 has narrowed spreads below France\'s at times.' },
+    PT: { name: 'Portugal', ccy: 'euro', backstop: 'ECB TPI', bench: 'DE', region: 'Euro area', story: 'Bailout in 2011 after low growth and high private debt; now one of the fastest debt-reducers in the euro area with spreads near or below France.' },
+    GR: { name: 'Greece', ccy: 'euro', backstop: 'ECB TPI', bench: 'DE', region: 'Euro area', story: 'Largest sovereign restructuring in history (2012), three bailouts, capital controls (2015–19). Regained investment grade in 2023; most debt is held by official lenders at low rates.' },
+    IE: { name: 'Ireland', ccy: 'euro', backstop: 'ECB TPI', bench: 'DE', region: 'Euro area', story: 'A bank guarantee in 2008 turned a banking crisis into a sovereign one; bailout 2010, exit 2013. Corporate-tax windfalls now produce budget surpluses.' },
+    NL: { name: 'Netherlands', ccy: 'euro', backstop: 'ECB TPI', bench: 'DE', region: 'Euro area', story: 'AAA core issuer trading a few basis points over Bunds; pension reform (2023–28) changes demand for long bonds.' },
+    BE: { name: 'Belgium', ccy: 'euro', backstop: 'ECB TPI', bench: 'DE', region: 'Euro area', story: 'High debt (about 105% of GDP) and fragmented politics; spreads widened in 2011 and moved with France since 2024.' },
+    AT: { name: 'Austria', ccy: 'euro', backstop: 'ECB TPI', bench: 'DE', region: 'Euro area', story: 'Core-like issuer; issued a 100-year bond in 2017 that lost most of its value in 2022, a lesson in duration.' },
+    FI: { name: 'Finland', ccy: 'euro', backstop: 'ECB TPI', bench: 'DE', region: 'Euro area', story: 'Core issuer; a 1991–93 banking and currency crisis after the Soviet collapse.' },
+    PL: { name: 'Poland', ccy: 'own', backstop: 'own CB', bench: 'DE', region: 'Central Europe', story: 'Own currency (zloty); yields reflect inflation and central-bank policy more than credit. Front-line state after 2022 with fast-rising defence spending and deficits.' },
+    HU: { name: 'Hungary', ccy: 'own', backstop: 'own CB', bench: 'DE', region: 'Central Europe', story: 'IMF loan in 2008; inflation above 25% in 2023 took yields above 10%. Disputes with the EU over rule of law have held back EU funds.' },
+    CZ: { name: 'Czechia', ccy: 'own', backstop: 'own CB', bench: 'DE', region: 'Central Europe', story: 'Low debt, own currency; capped the koruna in 2013–17.' },
+    RO: { name: 'Romania', ccy: 'own', backstop: 'own CB', bench: 'DE', region: 'Central Europe', story: 'The EU\'s largest deficit (about 8–9% of GDP in 2024); ratings at the edge of investment grade; political turmoil around the 2024–25 presidential election.' },
+    SE: { name: 'Sweden', ccy: 'own', backstop: 'own CB', bench: 'DE', region: 'Nordics', story: 'A 1992 currency crisis (the 500% overnight rate) led to fiscal reform; now among the lowest-debt countries in Europe.' },
+    DK: { name: 'Denmark', ccy: 'peg', backstop: 'own CB', bench: 'DE', region: 'Nordics', story: 'Krone pegged to the euro; yields track Bunds closely. Pioneer of negative policy rates (2012).' },
+    GB: { name: 'United Kingdom', ccy: 'own', backstop: 'own CB', bench: 'DE', region: 'Europe', story: 'Long history of crises: 1976 IMF loan, 1992 ERM exit, 2016 Brexit, 2022 mini-budget. Pension funds own much of the long end; fiscal credibility is the key risk factor. 30-year gilts passed 6% in 2026.' },
+    JP: { name: 'Japan', ccy: 'own', backstop: 'own CB', bench: 'US', region: 'Asia', story: 'Debt above 230% of GDP, mostly held at home and by the Bank of Japan. Decades of zero rates and the "widowmaker" short ended as inflation returned; super-long yields hit records in 2025–26.' },
+    CA: { name: 'Canada', ccy: 'own', backstop: 'own CB', bench: 'US', region: 'Americas', story: 'A fiscal crisis in the mid-1990s (the Wall Street Journal called it an "honorary member of the Third World" in 1995) led to a decade of surpluses; yields track Treasuries.' },
+    AU: { name: 'Australia', ccy: 'own', backstop: 'own CB', bench: 'US', region: 'Asia-Pacific', story: 'Commodity exporter; yields linked to China demand and US rates. Yield-curve control at 3 years in 2020–21 was abandoned abruptly.' },
+    NZ: { name: 'New Zealand', ccy: 'own', backstop: 'own CB', bench: 'US', region: 'Asia-Pacific', story: 'First country to adopt inflation targeting (1990); small, open, high-beta bond market.' },
+    CH: { name: 'Switzerland', ccy: 'reserve', backstop: 'own CB', bench: 'DE', region: 'Europe', story: 'Safe-haven currency, very low debt; yields among the lowest in the world, negative 2015–22.' },
+    NO: { name: 'Norway', ccy: 'own', backstop: 'own CB', bench: 'DE', region: 'Nordics', story: 'Net creditor with a large sovereign wealth fund; bonds issued for market functioning, not need.' },
+    KR: { name: 'South Korea', ccy: 'own', backstop: 'own CB', bench: 'US', region: 'Asia', story: 'IMF rescue in 1997; now low public debt, large reserves and inclusion in world bond indices (2025–26).' },
+    MX: { name: 'Mexico', ccy: 'own', backstop: 'own CB', bench: 'US', region: 'Americas', story: 'Defaults in 1982 and the 1994–95 tequila crisis; since then a floating peso, inflation targeting and a deep local-currency bond market. Pemex debt is a contingent liability.' },
+    ZA: { name: 'South Africa', ccy: 'own', backstop: 'own CB', bench: 'US', region: 'Africa', story: 'Deep local bond market with high foreign ownership; fiscal risks from state companies (Eskom); one of the "fragile five" in 2013.' },
+    TR: { name: 'Turkey', ccy: 'own', backstop: 'own CB', bench: 'US', region: 'Europe / Middle East', story: 'Repeated currency crises (2001, 2018, 2021, 2023) tied to inflation and central-bank independence.' },
+    IS: { name: 'Iceland', ccy: 'own', backstop: 'own CB', bench: 'DE', region: 'Nordics', story: 'Banking collapse in 2008, capital controls until 2017; let banks fail rather than guarantee them.' },
+    IL: { name: 'Israel', ccy: 'own', backstop: 'own CB', bench: 'US', region: 'Middle East', story: 'War since October 2023 raised deficits and led to downgrades; yields carry a geopolitical risk premium.' },
+    CL: { name: 'Chile', ccy: 'own', backstop: 'own CB', bench: 'US', region: 'Americas', story: 'Low debt and a fiscal rule; copper exposure; pension withdrawals in 2020–21 disrupted the local bond market.' },
+    CO: { name: 'Colombia', ccy: 'own', backstop: 'own CB', bench: 'US', region: 'Americas', story: 'Lost investment grade in 2021; fiscal-rule suspension in 2025 widened spreads.' },
+  };
+  return { TYPES, events, byId, COUNTRIES };
+})();
+if (typeof module !== 'undefined' && module.exports) module.exports = SOVDATA;
+
+/* ============================================================================
    Agula Terminal — shell: command line, router, watchlist, tape, alerts
    ========================================================================== */
 'use strict';
@@ -12892,7 +13720,7 @@ const APP = (() => {
   const ALIAS = { GP: 'CHART', G: 'CHART', GIP: 'CHART', CN: 'DES', Q: 'DES', QUOTE: 'DES', VAL: 'DCF', VALUE: 'DCF', OPTIONS: 'OPT', OMON: 'OPT', RISK: 'PORT', PRT: 'PORT', YC: 'CURVE', FI: 'CURVE', GC: 'CURVE',
     FXC: 'FX', WCRS: 'FX', SCREEN: 'SCRN', EQS: 'SCRN', CAL: 'ECO', CALENDAR: 'ECO', MACRO: 'ECO', ECOW: 'ECO', MARKET: 'MON', TOP: 'NEWS', N: 'NEWS', HEADLINES: 'NEWS', WIRE: 'NEWS', SETTINGS: 'SET', '?': 'HELP',
     LAUNCHPAD: 'LP', BLP: 'LP', HEAT: 'IMAP', HEATMAP: 'IMAP', MOVERS: 'MOST', ACTIVE: 'MOST', ERN: 'EVTS', EARNINGS: 'EVTS', EA: 'EVTS', COMM: 'GLCO', COMMODITIES: 'GLCO', BTMM: 'CURVE',
-    CRYPTOS: 'CRYP', COINS: 'CRYP', COR: 'CORR', CORRELATION: 'CORR', MAP: 'GEO', GEOPOLITICS: 'GEO', GPR: 'GEO', ALERTS: 'ALRT', ALRTS: 'ALRT', BOND: 'YAS', BONDS: 'YAS', YA: 'YAS', DUR: 'YAS', DURATION: 'YAS', BOND_CALC: 'YAS', BMON: 'BMKT', BONDMKT: 'BMKT', BONDMARKET: 'BMKT', FIM: 'BMKT', SOV: 'BMKT', SOVEREIGN: 'BMKT', SOVEREIGNS: 'BMKT', WGB: 'BMKT', CREDIT: 'BMKT', SPREADS: 'BMKT', OAS: 'BMKT', BREAKEVEN: 'BMKT', BREAKEVENS: 'BMKT', TIPS: 'BMKT', TERMPREMIUM: 'BMKT', RATES: 'BMKT', FEDWATCH: 'WIRP', FOMC: 'WIRP', FEDODDS: 'WIRP', RATEODDS: 'WIRP', CHEAPEST: 'CTD', IMPLIEDREPO: 'CTD', TBASIS: 'CTD', RATEMODELS: 'BMOD', BSTRESS: 'BSTR', BONDSTRESS: 'BSTR', STRESSLAB: 'BSTR', BVAR: 'BSTR', BONDVAR: 'BSTR', KRD: 'BSTR', IRRBB: 'BSTR', WORLDCURVES: 'WCRV', GLOBALCURVES: 'WCRV', WCURVE: 'WCRV', JGB: 'WCRV', JGBS: 'WCRV', GILTS: 'WCRV', BUNDS: 'WCRV', EUSOV: 'WCRV', PERIPHERY: 'WCRV', HEDGED: 'WCRV', SPILLOVER: 'WCRV', PCA: 'CRVM', CURVEPCA: 'CRVM', CIR: 'CRVM', HULLWHITE: 'CRVM', HW: 'CRVM', SHORTRATE: 'CRVM', RATESIM: 'CRVM', MONEY: 'MMKT', MONEYMKT: 'MMKT', MMR: 'MMKT', SOFR: 'MMKT', ESTR: 'MMKT', SONIA: 'MMKT', TONA: 'MMKT', REPO: 'MMKT', OIS: 'MMKT', IORB: 'MMKT', RRP: 'MMKT', LIQUIDITY: 'MMKT', VASICEK: 'BMOD', RECESSION: 'BMOD', TRADE: 'DESK', BOT: 'DESK', BOTS: 'DESK', PAPER: 'DESK', EMSX: 'DESK', AGENT: 'DESK', AGENTS: 'DESK', BT: 'LAB', BACKTEST: 'LAB', STRAT: 'LAB', STRATEGY: 'LAB', STRATEGIES: 'LAB', OSA: 'DRV', OV: 'DRV', OPTSTRAT: 'DRV', STRATEGIES_OPT: 'DRV', DERIV: 'DRV', DERIVATIVES: 'DRV', FUTURES: 'FUT', CT: 'FUT', TERM: 'FUT', BASIS: 'FUT', PERP: 'FUT', PERPS: 'FUT', FUNDING: 'FUT', COT: 'FUT', CFTC: 'FUT', SEAS: 'FUT', SEASONALITY: 'FUT', CARRY: 'FUT', BETA: 'RISK', VAR: 'RISK', HRA: 'RISK', DRAWDOWN: 'RISK', CRYPTOA: 'CRX', ONCHAIN: 'CRX', HALVING: 'CRX', WORLD: 'WEI', INDICES: 'WEI', COMMITTEE: 'DESK', TA: 'CHART', TECH: 'CHART', TECHNICAL: 'CHART', TECHNICALS: 'CHART', PIVOT: 'CHART', PIVOTS: 'CHART', FIB: 'CHART', ICHIMOKU: 'CHART', PATTERNS: 'CHART', DAYTRADE: 'DAY', INTRADAY: 'DAY', ORB: 'DAY', VWAP: 'DAY', RVOL: 'DAY', GAPS: 'DAY', VERDICT: 'DESK', TRADEDESK: 'DESK',
+    CRYPTOS: 'CRYP', COINS: 'CRYP', COR: 'CORR', CORRELATION: 'CORR', MAP: 'GEO', GEOPOLITICS: 'GEO', GPR: 'GEO', ALERTS: 'ALRT', ALRTS: 'ALRT', BOND: 'YAS', BONDS: 'YAS', YA: 'YAS', DUR: 'YAS', DURATION: 'YAS', BOND_CALC: 'YAS', BMON: 'BMKT', BONDMKT: 'BMKT', BONDMARKET: 'BMKT', FIM: 'BMKT', SOV: 'BMKT', SOVEREIGN: 'BMKT', SOVEREIGNS: 'BMKT', WGB: 'BMKT', CREDIT: 'BMKT', SPREADS: 'BMKT', OAS: 'BMKT', BREAKEVEN: 'BMKT', BREAKEVENS: 'BMKT', TIPS: 'BMKT', TERMPREMIUM: 'BMKT', RATES: 'BMKT', FEDWATCH: 'WIRP', FOMC: 'WIRP', FEDODDS: 'WIRP', RATEODDS: 'WIRP', CHEAPEST: 'CTD', IMPLIEDREPO: 'CTD', TBASIS: 'CTD', RATEMODELS: 'BMOD', BSTRESS: 'BSTR', BONDSTRESS: 'BSTR', STRESSLAB: 'BSTR', BVAR: 'BSTR', BONDVAR: 'BSTR', KRD: 'BSTR', IRRBB: 'BSTR', SOVR: 'SOVR', SOVRES: 'SOVR', SOVSHORT: 'SOVR', SHORTSOV: 'SOVR', BONDSHORT: 'SOVR', SOVCRISIS: 'SOVR', DEBTCRISIS: 'SOVR', BONDHIST: 'SOVR', BONDSHOCKS: 'SOVR', CRISES: 'SOVR', REGIME: 'SOVR', REGIMES: 'SOVR', MARKOV: 'SOVR', SWITCHING: 'SOVR', ANALOG: 'SOVR', ANALOGS: 'SOVR', CONTAGION: 'SOVR', DEFAULTS: 'SOVR', WORLDCURVES: 'WCRV', GLOBALCURVES: 'WCRV', WCURVE: 'WCRV', JGB: 'WCRV', JGBS: 'WCRV', GILTS: 'WCRV', BUNDS: 'WCRV', EUSOV: 'WCRV', PERIPHERY: 'WCRV', HEDGED: 'WCRV', SPILLOVER: 'WCRV', PCA: 'CRVM', CURVEPCA: 'CRVM', CIR: 'CRVM', HULLWHITE: 'CRVM', HW: 'CRVM', SHORTRATE: 'CRVM', RATESIM: 'CRVM', MONEY: 'MMKT', MONEYMKT: 'MMKT', MMR: 'MMKT', SOFR: 'MMKT', ESTR: 'MMKT', SONIA: 'MMKT', TONA: 'MMKT', REPO: 'MMKT', OIS: 'MMKT', IORB: 'MMKT', RRP: 'MMKT', LIQUIDITY: 'MMKT', VASICEK: 'BMOD', RECESSION: 'BMOD', TRADE: 'DESK', BOT: 'DESK', BOTS: 'DESK', PAPER: 'DESK', EMSX: 'DESK', AGENT: 'DESK', AGENTS: 'DESK', BT: 'LAB', BACKTEST: 'LAB', STRAT: 'LAB', STRATEGY: 'LAB', STRATEGIES: 'LAB', OSA: 'DRV', OV: 'DRV', OPTSTRAT: 'DRV', STRATEGIES_OPT: 'DRV', DERIV: 'DRV', DERIVATIVES: 'DRV', FUTURES: 'FUT', CT: 'FUT', TERM: 'FUT', BASIS: 'FUT', PERP: 'FUT', PERPS: 'FUT', FUNDING: 'FUT', COT: 'FUT', CFTC: 'FUT', SEAS: 'FUT', SEASONALITY: 'FUT', CARRY: 'FUT', BETA: 'RISK', VAR: 'RISK', HRA: 'RISK', DRAWDOWN: 'RISK', CRYPTOA: 'CRX', ONCHAIN: 'CRX', HALVING: 'CRX', WORLD: 'WEI', INDICES: 'WEI', COMMITTEE: 'DESK', TA: 'CHART', TECH: 'CHART', TECHNICAL: 'CHART', TECHNICALS: 'CHART', PIVOT: 'CHART', PIVOTS: 'CHART', FIB: 'CHART', ICHIMOKU: 'CHART', PATTERNS: 'CHART', DAYTRADE: 'DAY', INTRADAY: 'DAY', ORB: 'DAY', VWAP: 'DAY', RVOL: 'DAY', GAPS: 'DAY', VERDICT: 'DESK', TRADEDESK: 'DESK',
     FIN: 'FA', FS: 'FA', FINANCIALS: 'FA', STATEMENTS: 'FA', RATIOS: 'RATIO', FSA: 'RATIO', ALTMAN: 'RATIO', PIOTROSKI: 'RATIO', DUPONT: 'RATIO', HOLDERS: 'HDS', OWNERS: 'HDS', OWNERSHIP: 'HDS', INSIDERS: 'HDS', DIVIDENDS: 'DVD', DIVS: 'DVD', SPLITS: 'DVD',
     SIM: 'GSIM', SCENARIO: 'GSIM', SCENARIOS: 'GSIM', SIMULATOR: 'GSIM', WHATIF: 'GSIM', WARGAME: 'GSIM', HISTORY: 'HIST', EVENTS: 'HIST', TIMELINE: 'HIST', COUNTRY: 'CTRY', COUNTRIES: 'CTRY', WB: 'CTRY', DIRECTORY: 'MENU', FUNCTIONS: 'MENU', CALCULATOR: 'CALC', CALCULATORS: 'CALC', TVM: 'CALC', LOANCALC: 'CALC' };
   // Bloomberg's yellow market-sector keys -> the monitor for that market
@@ -12903,8 +13731,8 @@ const APP = (() => {
     DES: ['CHART', 'DESK', 'FA', 'RATIO', 'RISK', 'DRV', 'DCF', 'NEWS', 'HDS'], DESK: ['CHART', 'RISK', 'DRV', 'LAB', 'NEWS', 'GSIM', 'FA', 'ALRT'], DRV: ['OPT', 'RISK', 'DESK', 'FUT', 'CHART'], FUT: ['DRV', 'CRX', 'GLCO', 'CURVE', 'RISK'], RISK: ['CHART', 'CORR', 'PORT', 'DESK', 'LAB', 'CRX'], LAB: ['DESK', 'CHART', 'RISK', 'DRV', 'DAY'], DAY: ['CHART', 'DESK', 'LAB', 'NEWS', 'ALRT', 'RISK'], CRX: ['FUT', 'RISK', 'CRYP', 'DESK', 'CHART'], CHART: ['DES', 'DAY', 'LAB', 'DESK', 'RISK', 'DRV', 'CORR', 'ALRT', 'NEWS'], MON: ['WEI', 'IMAP', 'MOST', 'GLCO', 'CRYP', 'GEO', 'ECO', 'EVTS'],
     WEI: ['MON', 'IMAP', 'GEO', 'FX', 'CURVE', 'GLCO'], GLCO: ['WEI', 'GEO', 'FX', 'CURVE'], CRYP: ['CRX', 'FUT', 'WEI', 'CORR', 'DES'], IMAP: ['MOST', 'SCRN', 'WEI', 'EVTS', 'CORR'], MOST: ['IMAP', 'SCRN', 'EVTS', 'DES'],
     EVTS: ['ECO', 'MOST', 'DES', 'NEWS'], GEO: ['GSIM', 'HIST', 'CTRY', 'NEWS', 'GLCO', 'WEI', 'FX', 'ALRT'], FA: ['RATIO', 'HDS', 'DVD', 'DCF', 'DES', 'EVTS', 'NEWS', 'CHART'], RATIO: ['FA', 'DCF', 'HDS', 'DVD', 'DES', 'SCRN', 'CORR'], HDS: ['DES', 'FA', 'DVD', 'NEWS'], DVD: ['FA', 'RATIO', 'HDS', 'DES'],
-    GSIM: ['HIST', 'GEO', 'CTRY', 'GLCO', 'PORT', 'FX', 'NEWS'], HIST: ['GSIM', 'GEO', 'CTRY', 'NEWS', 'WEI', 'GLCO'], CTRY: ['GSIM', 'GEO', 'FX', 'WEI', 'ECO', 'HIST'], MENU: ['HELP', 'CALC', 'SET'], CALC: ['YAS', 'PORT', 'DCF'], ALRT: ['DESK', 'MON', 'LP'], CORR: ['PORT', 'CHART', 'IMAP'],
-    NEWS: ['GEO', 'ECO', 'EVTS'], PORT: ['RISK', 'CORR', 'GSIM', 'DES'], DCF: ['DES', 'EVTS', 'SCRN'], OPT: ['DRV', 'DES', 'CHART', 'FUT'], CURVE: ['BMKT', 'YAS', 'ECO', 'FX', 'WEI'], YAS: ['BMKT', 'CURVE', 'ECO', 'FX', 'PORT'], BMKT: ['WIRP', 'CTD', 'BMOD', 'MMKT', 'YAS', 'CURVE', 'ECO', 'FUT', 'NEWS'], WIRP: ['BMKT', 'CURVE', 'ECO', 'FUT'], CTD: ['BMKT', 'FUT', 'YAS', 'CURVE'], BMOD: ['BMKT', 'WIRP', 'MMKT', 'CRVM', 'CURVE', 'ECO'], MMKT: ['WIRP', 'BMKT', 'BMOD', 'CTD', 'FX', 'CURVE'], CRVM: ['CURVE', 'BMOD', 'BMKT', 'YAS', 'MMKT', 'WCRV'], WCRV: ['BMKT', 'CRVM', 'MMKT', 'CURVE', 'FX', 'WEI'], BSTR: ['YAS', 'CRVM', 'BMKT', 'CTD', 'RISK'], FX: ['GEO', 'CURVE', 'WEI'], SCRN: ['IMAP', 'MOST', 'EVTS'],
+    GSIM: ['HIST', 'GEO', 'CTRY', 'GLCO', 'PORT', 'FX', 'NEWS'], HIST: ['GSIM', 'SOVR', 'GEO', 'CTRY', 'NEWS', 'WEI', 'GLCO'], CTRY: ['GSIM', 'SOVR', 'GEO', 'FX', 'WEI', 'ECO', 'HIST'], MENU: ['HELP', 'CALC', 'SET'], CALC: ['YAS', 'PORT', 'DCF'], ALRT: ['DESK', 'MON', 'LP'], CORR: ['PORT', 'CHART', 'IMAP'],
+    NEWS: ['GEO', 'ECO', 'EVTS'], PORT: ['RISK', 'CORR', 'GSIM', 'DES'], DCF: ['DES', 'EVTS', 'SCRN'], OPT: ['DRV', 'DES', 'CHART', 'FUT'], CURVE: ['BMKT', 'YAS', 'ECO', 'FX', 'WEI'], YAS: ['BMKT', 'CURVE', 'ECO', 'FX', 'PORT'], BMKT: ['SOVR', 'WIRP', 'CTD', 'BMOD', 'MMKT', 'YAS', 'CURVE', 'ECO', 'FUT', 'NEWS'], WIRP: ['BMKT', 'CURVE', 'ECO', 'FUT'], CTD: ['BMKT', 'FUT', 'YAS', 'CURVE'], BMOD: ['BMKT', 'WIRP', 'MMKT', 'CRVM', 'CURVE', 'ECO'], MMKT: ['WIRP', 'BMKT', 'BMOD', 'CTD', 'FX', 'CURVE'], CRVM: ['CURVE', 'BMOD', 'BMKT', 'YAS', 'MMKT', 'WCRV'], WCRV: ['SOVR', 'BMKT', 'CRVM', 'MMKT', 'CURVE', 'FX', 'WEI'], BSTR: ['YAS', 'CRVM', 'BMKT', 'CTD', 'RISK', 'SOVR'], SOVR: ['WCRV', 'BMKT', 'HIST', 'CTRY', 'CTD', 'BSTR', 'MMKT', 'GEO'], FX: ['GEO', 'CURVE', 'WEI'], SCRN: ['IMAP', 'MOST', 'EVTS'],
     ECO: ['EVTS', 'CURVE', 'NEWS'], LP: ['MON', 'DESK', 'GEO'],
   };
 
@@ -13261,6 +14089,7 @@ const GEOWORLD = {"w":960,"h":470,"k":176.1324,"tx":480,"ty":270.72,"countries":
         ['SCRN', 'Screener of 65 US large caps with filter expressions, factor score and scatter plot'],
         ['WIRP', 'Fed meeting odds from 30-day fed funds futures: implied rate, cut/hold/hike probabilities and target-range distribution for each FOMC decision (also FEDWATCH, FOMC)'],
         ['CTD', 'Treasury futures basis (ZT/ZF/ZN/ZB/UB): conversion factors, gross and net basis, carry, implied repo, cheapest-to-deliver, futures DV01; model basket or paste the real one'],
+        ['SOVR', 'Sovereign research lab: atlas of 38 sovereign and rates shocks (1979–2026) with country situation, causes, geopolitics, reaction, policy, lessons and the short-seller\'s angle; measured yield and spread reactions from 10-year yields back to 1960 for ~33 countries; episode comparison; country dossiers with a vulnerability score; Markov regime switching, flight-to-quality quadrants and correlation flips; tail statistics, half-lives, cointegration and lead–lag contagion; historical analogs of today; sovereign short lab with carry, breakevens, scenario grid and rule backtests (aliases SOVSHORT, REGIMES, ANALOGS, CONTAGION, CRISES)'],
         ['BSTR', 'Bond portfolio stress lab: build a bond portfolio priced off the Treasury curve; duration, convexity and key-rate DV01s; parallel shifts (full repricing vs duration / convexity), twists, PCA shocks, credit-spread widening; replays of 2008, 2013, 2020, 2022, 2023 and 2025; worst historical windows; historical and PCA Monte Carlo VaR / ES; level-slope-curvature and DV01 hedges (aliases BSTRESS, BVAR, KRD, IRRBB)'],
         ['WCRV', 'World government curves: US, euro area (AAA and all issuers), UK, Japan, Canada and Australia from official sources, Nelson–Siegel level / slope / curvature by region, 2s10s and 5s30s, 10-year spreads and spillover betas to US yields, a correlation matrix, euro-area and EU sovereign spreads to Bunds, and FX-hedged 10-year yields for USD, EUR, GBP and JPY investors (aliases JGB, GILTS, BUNDS, EUSOV, HEDGED)'],
         ['CRVM', 'Curve factors & short-rate simulation: PCA of the Treasury curve (level, slope, curvature loadings, factor history, rich / cheap tenors), PCA scenario shocks, Vasicek and CIR fitted to the 3-month bill, Hull–White fitted to today\'s curve, and Monte Carlo fan charts of the short rate and of future 2- and 10-year yields (aliases PCA, CIR, HW, HULLWHITE, SHORTRATE)'],
@@ -18852,6 +19681,351 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
 })();
 
 /* ============================================================================
+   Agula Terminal — SOVR: sovereign bond research lab
+   One place for sovereign risk research, built on monthly 10-year yields back to 1960 (OECD) and
+   1990 (ECB) for ~33 countries:
+   - Shock atlas: 38 sovereign and rates shocks (1979–2026) on a timeline, each with the country's situation,
+     causes, geopolitics, trigger, narrative, reaction, policy, aftermath, lesson, short-seller angle and research
+     questions, plus the measured yield and spread reaction and (after 2003) daily equity / FX / Treasury moves.
+   - Compare episodes, country dossiers, market switching (Markov regimes, flight-to-quality quadrants, correlation
+     flips), narrow statistics (tails, Hill index, AR(1) half-life, ADF, Engle–Granger, lead–lag), historical analogs
+     and a sovereign short lab (carry, breakevens, scenario grid, rule-based backtests, vulnerability score).
+   Sources: ECB long-term interest rates (convergence criteria), OECD Main Economic Indicators long-term rates,
+   World Bank indicators (vulnerability), Yahoo Finance (daily event study). No FRED.
+   ========================================================================== */
+'use strict';
+
+(() => {
+  const { panel, $, $$ } = APP;
+  const esc = U.esc, E = SOVE, D = SOVDATA;
+  const TABS = [['atlas', 'Shock atlas'], ['cmp', 'Compare episodes'], ['ctry', 'Country dossier'], ['reg', 'Market switching'], ['stat', 'Statistics'], ['ana', 'Analogs'], ['short', 'Short lab'], ['guide', 'Methods']];
+  const ISO3 = { US: 'USA', DE: 'DEU', FR: 'FRA', IT: 'ITA', ES: 'ESP', PT: 'PRT', GR: 'GRC', IE: 'IRL', NL: 'NLD', BE: 'BEL', AT: 'AUT', FI: 'FIN', PL: 'POL', HU: 'HUN', CZ: 'CZE', RO: 'ROU', SE: 'SWE', DK: 'DNK', GB: 'GBR', JP: 'JPN', CA: 'CAN', AU: 'AUS', NZ: 'NZL', CH: 'CHE', NO: 'NOR', KR: 'KOR', MX: 'MEX', ZA: 'ZAF', TR: 'TUR', IS: 'ISL', IL: 'ISR', CL: 'CHL', CO: 'COL' };
+  const S = { tab: U.store.get('sovTab', 'atlas'), sel: U.store.get('sovSel', 'italy11'), types: new Set(), q: '', cmp: U.store.get('sovCmp', ['greece10', 'italy11', 'gilt22', 'france24']), c: U.store.get('sovC', 'IT'), c2: U.store.get('sovC2', 'ES'),
+    kind: U.store.get('sovKind', 'spr'), L: U.store.get('sovL', 18), sh: U.store.get('sovSh', { mode: 'spread', rule: 'z', thr: 1, costBp: 2, repo: null, roll: 10, term: 1 }) };
+  const bp = (x, d = 0) => x == null || !isFinite(x) ? '—' : (x > 0 ? '+' : x < 0 ? '−' : '') + Math.abs(x).toFixed(d) + 'bp';
+  const bpl = (x, d = 0) => x == null || !isFinite(x) ? '—' : Math.round(x).toFixed(d) + 'bp';
+  const pc = (x, d = 2) => x == null || !isFinite(x) ? '—' : x.toFixed(d) + '%';
+  const f2 = (x, d = 2) => x == null || !isFinite(x) ? '—' : x.toFixed(d);
+  const mt = m => E.mTime(m), ymFmt = t => new Date(t).toISOString().slice(0, 7), yFmt = t => new Date(t).toISOString().slice(0, 4);
+  const stars = n => '●'.repeat(n) + '<span class="dim">' + '●'.repeat(5 - n) + '</span>';
+  const seg = (id, opts, cur) => `<div class="seg" id="${id}">${opts.map(([k, l]) => `<button data-v="${k}" class="${String(cur) === String(k) ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+
+  APP.register('SOVR', {
+    title: 'Sovereign research lab · shocks, regimes, statistics, analogs, shorts', global: true,
+    async render(root) {
+      if (!TABS.some(t => t[0] === S.tab)) S.tab = 'atlas';
+      root.innerHTML = `<div class="toolbar"><div class="seg" id="svTabs">${TABS.map(([k, l]) => `<button data-t="${k}" class="${S.tab === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+        <span class="muted small" id="svSrc">Loading long-run 10-year yields from the ECB and OECD…</span></div><div id="svBody"><div class="empty"><span class="spin"></span> Loading…</div></div>`;
+      $('#svTabs').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (!b) return; this.go(b.dataset.t); });
+      try { this.d = await HUB.sovLongrun(); } catch (e) { this.d = { series: {}, src: {}, errors: [e.message], asOf: '' }; }
+      if (!$('#svBody')) return;
+      const n = Object.keys(this.d.series).length;
+      $('#svSrc').textContent = n ? `${n} countries · monthly 10-year yields · ECB ${Object.values(this.d.src).filter(s => s === 'ECB').length}, OECD ${Object.values(this.d.src).filter(s => s === 'OECD').length}${this.d.errors.length ? ` · ${this.d.errors.length} source note(s)` : ''}` : 'Yield history did not load: the narratives still work, measured reactions do not.';
+      this.show();
+    },
+    destroy() {},
+    go(t) { S.tab = t; U.store.set('sovTab', t); $$('#svTabs button').forEach(x => x.classList.toggle('on', x.dataset.t === t)); this.show(); },
+    show() {
+      const body = $('#svBody'); if (!body) return;
+      try { this[S.tab](body); } catch (e) { body.innerHTML = `<div class="empty err">${esc(e.message)}</div>`; console.error(e); }
+    },
+    // ------------------------------------------------------------ data helpers
+    y(c) { return (this.d && this.d.series[c]) || []; },
+    has(c) { return this.y(c).length > 0; },
+    name(c) { return (D.COUNTRIES[c] || {}).name || c; },
+    bench(c) { const b = (D.COUNTRIES[c] || {}).bench; return b && this.has(b) ? b : c === 'US' ? null : this.has('US') ? 'US' : null; },
+    // the series used for risk: spread to benchmark in bp, or the yield in bp for a benchmark
+    risk(c, kind = 'spr') { const b = this.bench(c); return kind === 'spr' && b ? E.spread(this.y(c), this.y(b)) : E.clean(this.y(c)).map(p => [p[0], p[1] * 100]); },
+    riskLabel(c, kind = 'spr') { const b = this.bench(c); return kind === 'spr' && b ? `${c}–${b} spread` : `${c} 10y yield`; },
+    countries() { return Object.keys(D.COUNTRIES).filter(c => this.has(c)); },
+    ctrySel(id, cur, all) { const list = all ? Object.keys(D.COUNTRIES) : this.countries(); return `<select id="${id}">${list.map(c => `<option value="${c}" ${c === cur ? 'selected' : ''}>${esc(this.name(c))} (${c})${this.has(c) ? '' : ' · no data'}</option>`).join('')}</select>`; },
+    errNote() { return this.d.errors.length ? `<p class="hint">Source notes: ${this.d.errors.map(esc).join(' · ')}</p>` : ''; },
+    evFor(c) { return D.events.filter(e => e.countries.includes(c)); },
+    measure(e, pre = 6, post = 24) {   // reaction of the first affected country with data
+      const c = e.countries.find(x => this.has(x) && (e.bench ? x !== e.bench : true)) || e.countries.find(x => this.has(x)); if (!c) return null;
+      const b = e.bench && this.has(e.bench) && c !== e.bench ? e.bench : null;
+      const s = b ? E.spread(this.y(c), this.y(b)) : E.clean(this.y(c)).map(p => [p[0], p[1] * 100]);
+      const w = E.window(s, e.m, pre, post); if (!w) return null;
+      const half = w.peak[1] > 0 ? w.path.find(p => p[0] > w.peak[0] && p[1] <= w.peak[1] / 2) : null;
+      return { c, b, w, label: b ? `${c}–${b} spread` : `${c} 10y yield`, halfBack: half ? half[0] - w.peak[0] : null };
+    },
+
+    // ------------------------------------------------------------ 1. shock atlas
+    atlas(body) {
+      const types = Object.keys(D.TYPES);
+      body.innerHTML = `${panel('History of sovereign and rates shocks, 1979–2026', `<div class="row wrap">${types.map(t => `<button class="svchip ${S.types.has(t) ? 'on' : ''}" data-ty="${esc(t)}"><span class="hdot" style="background:${D.TYPES[t]}"></span>${esc(t)}</button>`).join('')}
+          <input id="svQ" placeholder="Search country, cause, policy…" value="${esc(S.q)}" style="min-width:220px"></div>
+          <div class="cv" style="height:250px"><canvas id="svTl"></canvas></div>
+          <p class="hint">Line: ${esc(this.name(this.atlasLine()))} 10-year yield (monthly). Dots: episodes, coloured by type, sized by severity; click one. The narratives are short, sourced summaries for orientation; the reaction numbers are measured from the data below.</p>`)}
+        <div class="grid g2"><div>${panel('Episodes', '<div id="svList"></div>')}</div><div id="svDetP">${panel('Episode', '<div id="svDet"></div>')}</div></div>${this.errNote()}`;
+      $$('[data-ty]', body).forEach(b => b.addEventListener('click', () => { const t = b.dataset.ty; S.types.has(t) ? S.types.delete(t) : S.types.add(t); this.atlas(body); }));
+      $('#svQ').addEventListener('input', e => { S.q = e.target.value.toLowerCase(); this.drawTl(); this.drawList(); });
+      this.drawTl(); this.drawList(); this.drawDet();
+    },
+    atlasLine() { const e = D.byId[S.sel]; const c = e && e.countries.find(x => this.has(x)); return c || (this.has('US') ? 'US' : this.countries()[0]); },
+    filtered() { return D.events.filter(e => (!S.types.size || S.types.has(e.type)) && (!S.q || [e.title, e.region, e.type, e.situation, e.causes.join(' '), e.geo, e.narrative, e.policy, e.countries.map(c => this.name(c)).join(' ')].join(' ').toLowerCase().includes(S.q))); },
+    drawTl() {
+      const el = $('#svTl'); if (!el) return; const c = this.atlasLine();
+      VIZ.timeline(el, { points: E.clean(this.y(c)).map(p => [mt(p[0]), p[1]]), events: this.filtered().map(e => ({ id: e.id, t: e.t, label: e.title, color: D.TYPES[e.type], sev: e.sev })), log: false, t0: Date.UTC(1978, 0, 1), t1: Date.now(), lanes: 4, selected: S.sel, onPick: ev => this.select(ev.id) });
+    },
+    drawList() {
+      const box = $('#svList'); if (!box) return; const rows = this.filtered();
+      box.innerHTML = `<div class="tblwrap short tall"><table class="tbl hist"><thead><tr><th>Date</th><th>Episode</th><th>Size</th><th class="r" title="Largest move of the measured series within 24 months after the event, from the month before">Peak move</th><th class="r" title="Months from the event to that peak">To peak</th><th class="r" title="Months from the peak until half of the move was given back">Half back</th></tr></thead><tbody>
+        ${rows.map(e => { const m = this.measure(e); return `<tr class="clk ${e.id === S.sel ? 'self' : ''}" data-id="${e.id}"><td class="mono">${e.m}</td><td><span class="hdot" style="background:${D.TYPES[e.type]}"></span>${esc(e.title)}</td><td class="hsev">${stars(e.sev)}</td>
+          <td class="r" title="${m ? esc(m.label) : ''}">${m ? bp(m.w.peak[1]) : '—'}</td><td class="r">${m ? m.w.peak[0] + 'm' : '—'}</td><td class="r">${m && m.halfBack != null ? m.halfBack + 'm' : '—'}</td></tr>`; }).join('') || '<tr><td colspan="6" class="muted">No episodes match.</td></tr>'}</tbody></table></div>
+        <p class="hint">${rows.length} episodes. The measured series is the first affected country's spread to its benchmark (or its 10-year yield where there is no benchmark), monthly.</p>`;
+      $$('tr[data-id]', box).forEach(tr => tr.addEventListener('click', () => this.select(tr.dataset.id)));
+    },
+    select(id) { S.sel = id; U.store.set('sovSel', id); this.drawTl(); this.drawList(); this.drawDet(); const d = $('#svDetP'); if (d && d.scrollIntoView && !window.matchMedia('(min-width: 1100px)').matches) d.scrollIntoView({ block: 'nearest' }); },
+    drawDet() {
+      const box = $('#svDet'); if (!box) return; const e = D.byId[S.sel];
+      if (!e) { box.innerHTML = '<div class="empty small">Pick an episode on the timeline or in the list.</div>'; return; }
+      const m = this.measure(e), sec = (t, v) => v ? `<div class="subh">${t}</div><p>${esc(v)}</p>` : '';
+      const daily = e.t >= Date.UTC(2003, 11, 1);
+      box.innerHTML = `<div class="hdh"><span class="hdot big" style="background:${D.TYPES[e.type]}"></span><div><b class="hdt">${esc(e.title)}</b><div class="muted small">${e.date} → ${e.end} · ${esc(e.type)} · ${esc(e.region)} · <span class="hist"><span class="hsev">${stars(e.sev)}</span></span></div></div></div>
+        <div class="row wrap">${e.countries.map(c => `<button class="btn ghost sm" data-ctry="${c}">${esc(this.name(c))} dossier</button>`).join('')}</div>
+        <div class="grid g2 mt"><div><div class="subh">Yields of the countries involved (change from the month before, bp)</div><div class="cv"><canvas id="svD1"></canvas></div></div>
+          <div><div class="subh">${m && m.b ? `Spreads to ${esc(this.name(m.b))} (bp)` : 'Measured series (bp)'}</div><div class="cv"><canvas id="svD2"></canvas></div></div></div>
+        ${m ? `<p class="hint">Measured on ${esc(m.label)}: ${bpl(m.w.base * (m.b ? 1 : 1))} the month before; peak move ${bp(m.w.peak[1])} after ${m.w.peak[0]} months; largest fall ${bp(m.w.trough[1])}${m.halfBack != null ? `; half of the peak move was given back ${m.halfBack} months after the peak` : ''}. Monthly averages smooth intra-month spikes.</p>` : '<p class="hint">No monthly yield data for the countries involved (emerging markets before OECD coverage); the narrative stands on its own.</p>'}
+        ${sec('Situation before', e.situation)}
+        <div class="subh">Causes</div><ul>${e.causes.map(x => `<li>${esc(x)}</li>`).join('')}</ul>
+        ${sec('Geopolitics', e.geo)}${sec('Trigger', e.trigger)}${sec('What happened', e.narrative)}${sec('Market reaction', e.reaction)}${sec('Policy response', e.policy)}${sec('Aftermath', e.aftermath)}
+        <div class="callout">${sec('Practical lesson', e.lesson)}${sec('The short-seller\'s angle', e.short)}</div>
+        <div class="subh">Research questions</div><ul>${e.questions.map(x => `<li>${esc(x)}</li>`).join('')}</ul>
+        <div class="row wrap mt"><button class="btn sm" id="svToCmp">${S.cmp.includes(e.id) ? 'In comparison ✓' : 'Add to comparison'}</button><button class="btn ghost sm" id="svToShort">Backtest a short on ${m ? esc(m.c) : 'this country'} →</button><button class="btn ghost sm" id="svToAna">Analogs of today →</button>${daily ? '<button class="btn ghost sm" id="svDaily">Daily stocks / FX / Treasuries reaction</button>' : ''}<button class="btn ghost sm" data-open="HIST">Equity shocks (HIST)</button><button class="btn ghost sm" data-open="WCRV">World curves</button><button class="btn ghost sm" data-open="BMKT">Bond monitor</button></div>
+        <div id="svDly"></div>`;
+      $$('[data-ctry]', box).forEach(b => b.addEventListener('click', () => { S.c = b.dataset.ctry; U.store.set('sovC', S.c); this.go('ctry'); }));
+      $$('[data-open]', box).forEach(b => b.addEventListener('click', () => APP.open(b.dataset.open)));
+      $('#svToCmp').addEventListener('click', () => { if (!S.cmp.includes(e.id)) { S.cmp = [...S.cmp, e.id].slice(-6); U.store.set('sovCmp', S.cmp); } $('#svToCmp').textContent = 'In comparison ✓'; });
+      $('#svToShort').addEventListener('click', () => { if (m) { S.c = m.c; U.store.set('sovC', S.c); } this.go('short'); });
+      $('#svToAna').addEventListener('click', () => { if (m) { S.c = m.c; U.store.set('sovC', S.c); } this.go('ana'); });
+      if (daily) $('#svDaily').addEventListener('click', () => this.daily(e));
+      const col = CK.colors(), xo = { xFmt: v => (v >= 0 ? '+' : '') + Math.round(v) + 'm', xmin: -6, xmax: 24, vlines: [{ x: 0, label: 'event', color: col.warn }], hlines: [{ y: 0 }], yFmt: v => v.toFixed(0) };
+      const ys = e.countries.filter(c => this.has(c)).slice(0, 8).map((c, i) => { const w = E.window(this.y(c), e.m, 6, 24); return w && { name: c, color: col.series[i % 8], data: w.path.map(p => [p[0], p[1] * 100]) }; }).filter(Boolean);
+      if (ys.length) CK.xy($('#svD1'), { series: ys, ...xo }); else $('#svD1').parentElement.innerHTML = '<div class="empty small">No data.</div>';
+      const b = m && m.b;
+      const sp = b ? e.countries.filter(c => c !== b && this.has(c)).slice(0, 8).map((c, i) => { const s = E.spread(this.y(c), this.y(b)), w = E.window(s, e.m, 6, 24); return w && { name: `${c}–${b}`, color: col.series[i % 8], data: w.path.map(p => [p[0], p[1] + w.base]) }; }).filter(Boolean) : m ? [{ name: m.label, color: col.accent, data: m.w.path.map(p => [p[0], p[1] + m.w.base]) }] : [];
+      if (sp.length) CK.xy($('#svD2'), { series: sp, ...xo, hlines: [] }); else $('#svD2').parentElement.innerHTML = '<div class="empty small">No data.</div>';
+    },
+    async daily(e) {
+      const box = $('#svDly'); if (!box) return; box.innerHTML = '<div class="empty small"><span class="spin"></span> Loading daily prices…</div>';
+      const syms = ['^GSPC', '^TNX', ...(e.fx ? [e.fx] : []), '^STOXX50E', 'GC=F'];
+      try {
+        const r = await HUB.eventStudy(syms, [e.date], 10, 63), res = r.results[e.date] || {}, col = CK.colors();
+        const lbl = { '^GSPC': 'S&P 500 (%)', '^TNX': 'US 10y (bp)', '^STOXX50E': 'Euro Stoxx 50 (%)', 'GC=F': 'Gold (%)' }; if (e.fx) lbl[e.fx] = e.fx.replace('=X', '') + ' (%)';
+        const ser = syms.map((s, i) => { const x = res[s]; return x && { name: lbl[s], color: col.series[i % 8], data: x.path.map((v, k) => [x.start + k, s === '^TNX' ? v * 100 : v]) }; }).filter(Boolean);
+        if (!$('#svDly')) return;
+        box.innerHTML = `<div class="subh">Daily reaction around ${e.date} (from the close before; trading days)</div><div class="cv"><canvas id="svDlyC"></canvas></div><p class="hint">Yahoo Finance daily closes. FX quoted as Yahoo quotes it (e.g. EURUSD up = euro stronger; USDMXN up = peso weaker).</p>`;
+        CK.xy($('#svDlyC'), { series: ser, xFmt: v => (v >= 0 ? '+' : '') + Math.round(v) + 'd', xmin: -10, xmax: 63, vlines: [{ x: 0, color: col.warn }], hlines: [{ y: 0 }], yFmt: v => v.toFixed(0) });
+      } catch (err) { if ($('#svDly')) box.innerHTML = `<div class="empty small err">${esc(err.message)}</div>`; }
+    },
+
+    // ------------------------------------------------------------ 2. compare episodes
+    cmp(body) {
+      const evs = S.cmp.map(id => D.byId[id]).filter(Boolean), col = CK.colors();
+      const ms = evs.map(e => ({ e, m: this.measure(e, 12, 36) }));
+      const stat = x => { if (!x.m) return null; const p = x.m.w.path, pre = p.filter(q => q[0] < 0), post = p.filter(q => q[0] >= 0), d = post.slice(1).map((q, i) => q[1] - post[i][1]);
+        return { preTrend: pre.length ? -pre[0][1] : null, peak: x.m.w.peak, trough: x.m.w.trough, vol: d.length > 2 ? E.sd(d) : null, jump: d.length ? Math.max(...d) : null, at12: (p.find(q => q[0] === 12) || [])[1], at36: (p.find(q => q[0] === 36) || [])[1], half: x.m.halfBack }; };
+      const byType = {}; D.events.forEach(e => { const m = this.measure(e, 6, 24); if (!m) return; (byType[e.type] = byType[e.type] || []).push(m.w.path); });
+      body.innerHTML = `<div class="grid g2">${panel('Episodes side by side', `<div class="row wrap">${D.events.map(e => `<button class="svchip ${S.cmp.includes(e.id) ? 'on' : ''}" data-ev="${e.id}" title="${esc(e.title)}">${e.m.slice(0, 4)} ${esc(e.title.length > 26 ? e.title.slice(0, 24) + '…' : e.title)}</button>`).join('')}</div>
+          <div class="cv tall"><canvas id="svCmpC"></canvas></div><p class="hint">Each line is the measured series of an episode (spread or yield, monthly) relative to the month before the event. Pick up to six.</p>`)}
+        ${panel('How they compare', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Episode</th><th>Series</th><th class="r" title="Move over the 12 months before the event">Run-in</th><th class="r">Peak</th><th class="r">Month</th><th class="r" title="Largest single-month widening after the event">Max jump</th><th class="r" title="Standard deviation of monthly changes after the event">Vol</th><th class="r">+12m</th><th class="r">+36m</th><th class="r">Half back</th></tr></thead><tbody>
+          ${ms.map(x => { const s = stat(x); return `<tr><td>${esc(x.e.title)} <small class="muted">${x.e.m}</small></td><td class="muted small">${x.m ? esc(x.m.label) : 'no data'}</td><td class="r">${s ? bp(s.preTrend) : '—'}</td><td class="r key">${s ? bp(s.peak[1]) : '—'}</td><td class="r">${s ? '+' + s.peak[0] : '—'}</td><td class="r">${s ? bp(s.jump) : '—'}</td><td class="r">${s ? f2(s.vol, 0) : '—'}</td><td class="r">${s ? bp(s.at12) : '—'}</td><td class="r">${s ? bp(s.at36) : '—'}</td><td class="r">${s && s.half != null ? s.half + 'm' : '—'}</td></tr>`; }).join('') || '<tr><td colspan="10" class="muted">Pick episodes on the left.</td></tr>'}</tbody></table></div>
+          <p class="hint">Run-in shows whether the market moved before the trigger (a warning signal) or was surprised. Half back measures how quickly policy or fundamentals reversed the move: fast for backstopped euro crises after 2012, slow for inflation shocks.</p>
+          <div class="subh">Average path by type of episode (median across episodes, bp)</div><div class="cv"><canvas id="svTyC"></canvas></div>`)}</div>`;
+      $$('[data-ev]', body).forEach(b => b.addEventListener('click', () => { const id = b.dataset.ev; S.cmp = S.cmp.includes(id) ? S.cmp.filter(x => x !== id) : [...S.cmp, id].slice(-6); U.store.set('sovCmp', S.cmp); this.cmp(body); }));
+      const xo = { xFmt: v => (v >= 0 ? '+' : '') + Math.round(v) + 'm', vlines: [{ x: 0, label: 'event', color: col.warn }], hlines: [{ y: 0 }], yFmt: v => v.toFixed(0) };
+      const ser = ms.filter(x => x.m).map((x, i) => ({ name: x.e.m.slice(0, 4) + ' ' + x.m.label, color: col.series[i % 8], data: x.m.w.path }));
+      if (ser.length) CK.xy($('#svCmpC'), { series: ser, ...xo, xmin: -12, xmax: 36 });
+      const ty = Object.entries(byType).filter(([, v]) => v.length >= 2).map(([t, paths]) => ({ name: `${t} (${paths.length})`, color: D.TYPES[t], data: Array.from({ length: 31 }, (_, i) => { const k = i - 6, vals = paths.map(p => (p.find(q => q[0] === k) || [])[1]).filter(E.isNum); return vals.length ? [k, E.quant(vals, 0.5)] : null; }).filter(Boolean) }));
+      if (ty.length) CK.xy($('#svTyC'), { series: ty, ...xo, xmin: -6, xmax: 24 });
+    },
+
+    // ------------------------------------------------------------ 3. country dossier
+    async ctry(body) {
+      const c = S.c, info = D.COUNTRIES[c] || { name: c, story: '' }, b = this.bench(c), col = CK.colors();
+      const y = E.clean(this.y(c)), r = this.risk(c, 'spr'), last = y.length ? y[y.length - 1] : null, rl = r.length ? r[r.length - 1] : null;
+      const z = E.zscore(r, 36), zl = z.length ? z[z.length - 1][1] : null, eps = E.episodes(r, b ? 100 : 150), evs = this.evFor(c);
+      const rg = E.regimes(r);
+      body.innerHTML = `<div class="toolbar"><label class="muted small">Country</label>${this.ctrySel('svCtry', c, true)}<button class="btn ghost sm" data-open="CTRY">World Bank profile (CTRY)</button><button class="btn ghost sm" data-open="WCRV">World curves</button></div>
+        <div class="grid g2">${panel(`${esc(info.name)} · sovereign profile`, `<p>${esc(info.story || 'No dossier text yet.')}</p>
+            <div class="kvs">${[['Currency', info.ccy === 'euro' ? 'Euro (no own central bank)' : info.ccy === 'reserve' ? 'Own, reserve / safe-haven currency' : info.ccy === 'peg' ? 'Own, pegged' : 'Own, floating'], ['Backstop', info.backstop || '—'], ['Benchmark', b ? this.name(b) : 'is a benchmark'], ['Data', last ? `${y[0][0]} → ${last[0]} (${this.d.src[c] || '—'})` : 'none'], ['10y yield', last ? pc(last[1]) : '—'], [b ? `Spread to ${b}` : 'Level', rl ? bpl(rl[1]) : '—'], ['Percentile (all history)', rl ? E.pctRank(r, rl[1]).toFixed(0) : '—'], ['36-month z-score', f2(zl)], ['Stress-regime probability', rg ? (rg.filtered[rg.filtered.length - 1] * 100).toFixed(0) + '%' : '—']].map(([k, v]) => `<div><span class="muted">${k}</span><b>${esc(String(v))}</b></div>`).join('')}</div>
+            <div class="subh">Episodes in the atlas</div>${evs.length ? `<ul>${evs.map(e => `<li><a href="#" data-ev="${e.id}">${e.m} · ${esc(e.title)}</a></li>`).join('')}</ul>` : '<p class="muted">None yet.</p>'}`)}
+          ${panel('Vulnerability to a buyers\' strike', '<div id="svVul"><div class="empty small"><span class="spin"></span> Loading World Bank data…</div></div>')}</div>
+        ${panel(`${esc(info.name)}: 10-year yield${b ? ` and spread to ${esc(this.name(b))}` : ''} with episodes`, '<div class="grid g2"><div class="cv tall"><canvas id="svCy"></canvas></div><div class="cv tall"><canvas id="svCs"></canvas></div></div><p class="hint">Dashed lines mark atlas episodes for this country; shaded bands are months the Markov model puts in the stress regime (smoothed probability above 50%).</p>')}
+        ${panel('Widening episodes found in the data', `<div class="tblwrap"><table class="tbl"><thead><tr><th>Start</th><th>Peak</th><th class="r">From</th><th class="r">To</th><th class="r">Rise</th><th class="r">Months</th><th class="r">Half back</th><th>Nearest atlas episode</th></tr></thead><tbody>${eps.slice().reverse().map(p => { const near = D.events.filter(e => Math.abs(E.mIdx(e.m) - E.mIdx(p.start)) <= 18 || (e.m >= p.start && e.m <= p.peak)).sort((a, q) => Math.abs(E.mIdx(a.m) - E.mIdx(p.start)) - Math.abs(E.mIdx(q.m) - E.mIdx(p.start)))[0];
+            return `<tr><td class="mono">${p.start}</td><td class="mono">${p.peak}${p.open ? ' (open)' : ''}</td><td class="r">${bpl(p.from)}</td><td class="r">${bpl(p.to)}</td><td class="r key">${bp(p.rise)}</td><td class="r">${p.months}</td><td class="r">${p.halfBack != null ? p.halfBack + 'm' : '—'}</td><td>${near ? `<a href="#" data-ev="${near.id}">${esc(near.title)}</a>` : '<span class="muted">—</span>'}</td></tr>`; }).join('') || '<tr><td colspan="8" class="muted">No run-up above the threshold.</td></tr>'}</tbody></table></div>
+          <p class="hint">A run-up starts at a trough and ends when at least half of the rise is given back. Threshold: ${b ? '100bp of spread' : '150bp of yield'}. This finds episodes the atlas does not yet cover: a research lead list.</p>`)}`;
+      $('#svCtry').addEventListener('change', ev => { S.c = ev.target.value; U.store.set('sovC', S.c); this.ctry(body); });
+      $$('[data-open]', body).forEach(x => x.addEventListener('click', () => { if (x.dataset.open === 'CTRY' && ISO3[c]) U.store.set('ctry', ISO3[c]); APP.open(x.dataset.open); }));
+      $$('[data-ev]', body).forEach(a => a.addEventListener('click', ev => { ev.preventDefault(); S.sel = a.dataset.ev; U.store.set('sovSel', S.sel); this.go('atlas'); }));
+      const vl = evs.map(e => ({ x: mt(e.m), color: D.TYPES[e.type] + 'aa' }));
+      const bands = []; if (rg) { let st = null; rg.smooth.forEach(([m, p], i) => { if (p > 0.5 && st == null) st = m; if ((p <= 0.5 || i === rg.smooth.length - 1) && st != null) { bands.push({ x0: mt(st), x1: mt(m), color: col.down + '22' }); st = null; } }); }
+      if (y.length) CK.xy($('#svCy'), { series: [{ name: `${c} 10y`, data: y.map(p => [mt(p[0]), p[1]]), color: col.accent }, ...(b ? [{ name: `${b} 10y`, data: E.clean(this.y(b)).filter(p => p[0] >= y[0][0]).map(p => [mt(p[0]), p[1]]), color: col.muted }] : [])], xFmt: yFmt, yFmt: v => v.toFixed(1) + '%', vlines: vl, vbands: bands });
+      if (r.length) CK.xy($('#svCs'), { series: [{ name: this.riskLabel(c), data: r.map(p => [mt(p[0]), p[1]]), color: col.key }], xFmt: yFmt, yFmt: v => v.toFixed(0), vlines: vl, vbands: bands, hlines: [{ y: 0 }] });
+      this.vuln(c);
+    },
+    async vuln(c, target = '#svVul') {
+      const box = $(target); if (!box) return; const info = D.COUNTRIES[c] || {}, b = this.bench(c);
+      let wb = null; try { if (ISO3[c]) wb = await HUB.country(ISO3[c]); } catch (e) { /* shown below */ }
+      if (!$(target)) return;
+      const lv = id => { const s = wb && wb.indicators[id]; if (!s || !s.series.length) return null; return s.series[s.series.length - 1]; };
+      const get = id => { const l = lv(id); return l ? l[1] : null; }, yr = id => { const l = lv(id); return l ? l[0] : ''; };
+      const y = E.clean(this.y(c)), r = b ? E.spread(this.y(c), this.y(b)) : [];
+      const res = E.vulnerability({ debt: get('GC.DOD.TOTL.GD.ZS'), deficit: get('GC.BAL.CASH.GD.ZS'), ca: get('BN.CAB.XOKA.GD.ZS'), extDebt: get('DT.DOD.DECT.GN.ZS'), cpi: get('FP.CPI.TOTL.ZG'), y10: y.length ? y[y.length - 1][1] : null, spread: r.length ? r[r.length - 1][1] : null }, { ccy: info.ccy, backstop: info.backstop });
+      const ids = { 'Government debt, % of GDP': 'GC.DOD.TOTL.GD.ZS', 'Budget balance, % of GDP': 'GC.BAL.CASH.GD.ZS', 'Current account, % of GDP': 'BN.CAB.XOKA.GD.ZS', 'External debt, % of GNI': 'DT.DOD.DECT.GN.ZS', Inflation: 'FP.CPI.TOTL.ZG' };
+      box.innerHTML = `<div class="big ${res.score > 60 ? 'down' : res.score > 35 ? 'warn' : 'up'}">${res.score == null ? '—' : res.score.toFixed(0)}<small class="muted"> / 100</small></div>
+        <div class="tblwrap"><table class="tbl"><thead><tr><th>Factor</th><th class="r">Value</th><th class="r">Score</th><th class="r">Weight</th></tr></thead><tbody>${res.parts.map(p => `<tr><td>${esc(p.name)}${ids[p.name] ? ` <small class="muted">${yr(ids[p.name])}</small>` : ''}</td><td class="r">${p.fmt === 'txt' ? esc(p.v) : p.fmt === 'bp' ? bpl(p.v) : f2(p.v, 1) + '%'}</td><td class="r"><span class="bar" style="display:inline-block;width:${Math.round(p.score * 60)}px;height:6px;background:${CK.divergingColor(-p.score, 1)}"></span> ${(p.score * 100).toFixed(0)}</td><td class="r muted">${p.w}</td></tr>`).join('')}</tbody></table></div>
+        <p class="hint">A transparent rule of thumb, not a rating: each factor is scaled between a comfortable and a dangerous level and weighted. What it cannot see matters as much: who holds the debt (domestic savers vs foreign funds), debt maturity, and the politics of the central bank. ${wb ? 'World Bank data are annual and often one to two years old; central-government debt differs from general-government (IMF/Eurostat) figures.' : 'World Bank data did not load, so only market factors are scored.'}</p>`;
+    },
+
+    // ------------------------------------------------------------ 4. market switching
+    reg(body) {
+      const c = S.c, kind = S.kind, r = this.risk(c, kind), rg = E.regimes(r), b = this.bench(c), col = CK.colors();
+      const all = this.countries().map(k => { const s = this.risk(k, 'spr'), m = E.regimes(s); return m && { k, p: m.filtered[m.filtered.length - 1], lbl: this.riskLabel(k), d: m.dur, sg: m.sigma, last: s[s.length - 1] }; }).filter(Boolean).sort((a, q) => q.p - a.p);
+      const core = b || 'DE', qd = b ? E.quadrants(this.y(b), this.y(c)) : [], rc = b ? E.rollingCorr(E.diff(this.y(c)), E.diff(this.y(b)), 24) : [];
+      const recent = qd.slice(-24), cnt = k => recent.filter(q => q.k === k).length;
+      body.innerHTML = `<div class="toolbar"><label class="muted small">Country</label>${this.ctrySel('svRc', c)}${seg('svRk', [['spr', 'Spread'], ['yld', 'Yield']], kind)}</div>
+        <div class="grid g2">${panel(`Two-regime Markov switching on monthly changes of the ${esc(this.riskLabel(c, kind))}`, rg ? `<div class="cv tall"><canvas id="svRg"></canvas></div>
+            <div class="tblwrap"><table class="tbl"><thead><tr><th>Regime</th><th class="r">Mean change / month</th><th class="r">Volatility / month</th><th class="r">Stay probability</th><th class="r">Expected length</th></tr></thead><tbody>
+              <tr><td>Calm</td><td class="r">${bp(rg.mu[0], 1)}</td><td class="r">${f2(rg.sigma[0], 1)}bp</td><td class="r">${(rg.P[0][0] * 100).toFixed(1)}%</td><td class="r">${f2(rg.dur[0], 0)} months</td></tr>
+              <tr><td class="down">Stress</td><td class="r">${bp(rg.mu[1], 1)}</td><td class="r">${f2(rg.sigma[1], 1)}bp</td><td class="r">${(rg.P[1][1] * 100).toFixed(1)}%</td><td class="r">${f2(rg.dur[1], 0)} months</td></tr></tbody></table></div>
+            <p class="hint">Hamilton (1989) model estimated by EM: each month is drawn from a calm or a stress distribution and the regime follows a Markov chain. Filtered probability (solid) uses only data up to that month (what you could have known); smoothed (dashed) uses the full sample. Long-run share of time in stress: ${(rg.ergodic * 100).toFixed(0)}%. Latest filtered stress probability: <b>${(rg.filtered[rg.filtered.length - 1] * 100).toFixed(0)}%</b>.</p>` : '<div class="empty">Not enough data.</div>')}
+          ${panel('Which markets are in the stress regime now', `<div class="tblwrap short tall"><table class="tbl"><thead><tr><th>Country</th><th>Series</th><th class="r">Latest</th><th class="r">Stress prob.</th><th class="r">Stress vol</th><th class="r">Calm vol</th></tr></thead><tbody>${all.map(x => `<tr class="clk" data-c="${x.k}"><td>${esc(this.name(x.k))}</td><td class="muted small">${esc(x.lbl)}</td><td class="r">${x.last ? bpl(x.last[1]) : '—'}</td><td class="r ${x.p > 0.5 ? 'down' : ''}" style="background:${CK.divergingColor(-x.p, 1, 0.4)}">${(x.p * 100).toFixed(0)}%</td><td class="r">${f2(x.sg[1], 0)}</td><td class="r muted">${f2(x.sg[0], 0)}</td></tr>`).join('')}</tbody></table></div>
+            <p class="hint">Each country's own model on its spread to benchmark (benchmarks on their yield). Switching across many markets at once signals a global shock; a single market in stress signals a local story. Click a row to study it.</p>`)}</div>
+        ${b ? `<div class="grid g2">${panel(`Cross-market switching: ${esc(this.name(c))} vs ${esc(this.name(core))}`, `<div class="cv"><canvas id="svRq"></canvas></div>
+            <div class="kvs">${[['Flight to quality', cnt('ff')], ['Joint sell-off', cnt('ru')], ['Joint rally', cnt('rr')], ['Convergence', cnt('cv')]].map(([k, v]) => `<div><span class="muted">${k} (last 24m)</span><b>${v}</b></div>`).join('')}</div>
+            <p class="hint">Each month is classified by the sign of the two yield moves. "Flight to quality" (${esc(c)} up, ${esc(core)} down) is the signature of a credit or redenomination scare; "joint sell-off" is a global rates shock; "convergence" is the risk-on trade. Bars: ${esc(c)} minus ${esc(core)} monthly change, coloured by quadrant.</p>`)}
+          ${panel(`Rolling 24-month correlation of monthly yield changes, ${esc(c)} vs ${esc(core)}`, `<div class="cv"><canvas id="svRr"></canvas></div><p class="hint">The clearest "market switch" in sovereign history: until 2009 periphery yields moved almost one-for-one with Bunds (correlation near 1); in 2010–12 the correlation turned negative as they became credit instruments. Watch for the same flip in France, the UK or Japan.</p>`)}</div>` : ''}`;
+      $('#svRc').addEventListener('change', e => { S.c = e.target.value; U.store.set('sovC', S.c); this.reg(body); });
+      $$('#svRk button').forEach(x => x.addEventListener('click', () => { S.kind = x.dataset.v; U.store.set('sovKind', S.kind); this.reg(body); }));
+      $$('tr[data-c]', body).forEach(tr => tr.addEventListener('click', () => { S.c = tr.dataset.c; U.store.set('sovC', S.c); this.reg(body); }));
+      if (rg) {
+        const vl = this.evFor(c).map(e => ({ x: mt(e.m), color: D.TYPES[e.type] + '88' })), mx = Math.max(...r.map(p => Math.abs(p[1]))) || 1;
+        CK.xy($('#svRg'), { series: [{ name: this.riskLabel(c, kind) + ' (scaled)', data: r.map(p => [mt(p[0]), p[1] / mx]), color: col.muted, width: 1.2 }, { name: 'Stress prob. (filtered)', data: rg.filt.map(p => [mt(p[0]), p[1]]), color: col.down }, { name: 'smoothed', data: rg.smooth.map(p => [mt(p[0]), p[1]]), color: col.warn, dash: [4, 3], width: 1.2 }], xFmt: yFmt, yFmt: v => v.toFixed(1), vlines: vl, hlines: [{ y: 0.5 }] });
+      }
+      if (b && qd.length) {
+        const qc = { ff: col.down, ru: col.warn, rr: col.up, cv: col.accent };
+        CK.xy($('#svRq'), { series: [{ type: 'bar', data: qd.slice(-120).map(q => [mt(q.m), (q.dp - q.dc) * 100, qc[q.k]]) }], xFmt: ymFmt, yFmt: v => v.toFixed(0), legend: false, hlines: [{ y: 0 }] });
+        CK.xy($('#svRr'), { series: [{ name: 'correlation', data: rc.map(p => [mt(p[0]), p[1]]), color: col.key }], xFmt: yFmt, yFmt: v => v.toFixed(1), hlines: [{ y: 0 }, { y: 1, dash: [2, 2] }], ymin: -1, ymax: 1 });
+      }
+    },
+
+    // ------------------------------------------------------------ 5. statistics
+    stat(body) {
+      const c = S.c, c2 = S.c2, kind = S.kind, r = this.risk(c, kind), d = E.diff(r).map(p => p[1]), st = E.stats(d), col = CK.colors();
+      const h = E.hill(d, Math.max(8, Math.floor(d.length * 0.05))), lb = E.ljungBox(d, 12), ar = E.ar1(r.map(p => p[1])), ad = E.adf(r.map(p => p[1]), 1), ac = E.acf(d, 12);
+      const r2 = this.risk(c2, kind), al = E.align(r, r2), eg = al.length > 40 ? E.engleGranger(al.map(p => p[1]), al.map(p => p[2])) : null;
+      const dal = E.align(E.diff(r), E.diff(r2)), cc = dal.length > 30 ? E.crossCorr(dal.map(p => p[1]), dal.map(p => p[2]), 6) : [], best = cc.length ? cc.reduce((a, q) => (Math.abs(q[1]) > Math.abs(a[1]) ? q : a)) : null;
+      const recent = E.diff(r.filter(p => p[0] >= E.mStr(E.mIdx(r.length ? r[r.length - 1][0] : '2000-01') - 60))).map(p => p[1]), sr = E.stats(recent);
+      body.innerHTML = `<div class="toolbar"><label class="muted small">Series</label>${this.ctrySel('svSc', c)}<label class="muted small">Pair with</label>${this.ctrySel('svSc2', c2)}${seg('svSk', [['spr', 'Spread'], ['yld', 'Yield']], kind)}</div>
+        <div class="grid g2">${panel(`Distribution of monthly changes: ${esc(this.riskLabel(c, kind))}`, st ? `<div class="cv"><canvas id="svSh"></canvas></div>
+            <div class="tblwrap"><table class="tbl"><thead><tr><th>Statistic</th><th class="r">Full sample</th><th class="r">Last 5 years</th><th>Reading</th></tr></thead><tbody>
+              ${[['Months', st.n, sr && sr.n, ''], ['Mean', bp(st.mean, 1), sr && bp(sr.mean, 1), 'drift per month'], ['Std deviation', f2(st.sd, 1) + 'bp', sr && f2(sr.sd, 1) + 'bp', 'typical monthly move'], ['Skewness', f2(st.skew), sr && f2(sr.skew), st.skew > 0.3 ? 'widenings larger than tightenings' : 'roughly symmetric'], ['Excess kurtosis', f2(st.kurt, 1), sr && f2(sr.kurt, 1), st.kurt > 3 ? 'fat tails: crises' : 'moderate tails'], ['Jarque–Bera', f2(st.jb, 0), sr && f2(sr.jb, 0), st.jb > 5.99 ? 'not normal (5%)' : 'normality not rejected'],
+                ['1% / 99% quantile', `${bp(st.q01)} / ${bp(st.q99)}`, sr && `${bp(sr.q01)} / ${bp(sr.q99)}`, 'monthly VaR for long / short'], ['Expected shortfall 95% (widening)', bp(st.es95), sr && bp(sr.es95), 'average of the worst 5% of months for a long'], ['Hill tail index (widening)', h ? f2(h.alpha) : '—', '', h ? (h.alpha < 3 ? 'very fat right tail' : 'moderate tail') : ''], ['Ljung–Box Q(12)', f2(lb, 1), '', lb > 21 ? 'changes are autocorrelated: momentum or mean reversion' : 'no significant autocorrelation']].map(([k, a, bb, t]) => `<tr><td>${k}</td><td class="r">${a}</td><td class="r muted">${bb || ''}</td><td class="muted small">${t}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">Not enough data.</div>')}
+          ${panel('Persistence and mean reversion of the level', `<div class="kvs">${[['AR(1) coefficient', ar ? f2(ar.phi, 3) : '—'], ['Half-life of a shock', ar && ar.halfLife != null ? (isFinite(ar.halfLife) ? ar.halfLife.toFixed(1) + ' months' : 'no reversion') : '—'], ['Long-run level', ar && ar.longRun != null ? bpl(ar.longRun) : '—'], ['ADF t-statistic (1 lag)', ad ? f2(ad.t) : '—'], ['Stationary at 5%?', ad ? (ad.stationary ? 'yes' : 'no (unit root not rejected)') : '—']].map(([k, v]) => `<div><span class="muted">${k}</span><b>${v}</b></div>`).join('')}</div>
+            <div class="subh">Autocorrelation of monthly changes (lags 1–12)</div><div class="cv"><canvas id="svSa"></canvas></div>
+            <p class="hint">A half-life of a few months means spread shocks revert quickly (a relative-value trade); a unit root means they can trend for years (a macro trade). Bars outside ±${(1.96 / Math.sqrt(d.length || 1)).toFixed(2)} are significant at 5%.</p>`)}</div>
+        <div class="grid g2">${panel(`Pair: ${esc(this.riskLabel(c, kind))} vs ${esc(this.riskLabel(c2, kind))}`, `<div class="kvs">${[['Common months', al.length], ['Hedge ratio (levels)', eg ? f2(eg.beta) : '—'], ['Engle–Granger t', eg ? f2(eg.t) : '—'], ['Cointegrated (5%)?', eg ? (eg.cointegrated ? 'yes: the gap mean-reverts' : 'no') : '—'], ['Half-life of the gap', eg && eg.halfLife != null && isFinite(eg.halfLife) ? eg.halfLife.toFixed(1) + ' months' : '—'], ['Strongest lead–lag', best ? (best[0] === 0 ? `same month (${f2(best[1])})` : best[0] > 0 ? `${esc(c)} leads by ${best[0]}m (${f2(best[1])})` : `${esc(c2)} leads by ${-best[0]}m (${f2(best[1])})`) : '—']].map(([k, v]) => `<div><span class="muted">${k}</span><b>${v}</b></div>`).join('')}</div>
+            <div class="subh">Cross-correlation of monthly changes (k &gt; 0: ${esc(c)} leads)</div><div class="cv"><canvas id="svSx"></canvas></div>
+            <p class="hint">Lead–lag is how contagion is studied: in 2010–11 Greek and Irish spreads led Portuguese and Spanish ones. Monthly data only catch slow contagion; same-month correlation absorbs fast spillovers.</p>`)}
+          ${panel('Rolling 36-month beta of monthly changes', `<div class="cv"><canvas id="svSb"></canvas></div><p class="hint">How many bp ${esc(c)} moves per 1bp move in ${esc(c2)}. A rising beta means the two are being traded as the same risk (for example France drifting towards Italy).</p>`)}</div>`;
+      $('#svSc').addEventListener('change', e => { S.c = e.target.value; U.store.set('sovC', S.c); this.stat(body); });
+      $('#svSc2').addEventListener('change', e => { S.c2 = e.target.value; U.store.set('sovC2', S.c2); this.stat(body); });
+      $$('#svSk button').forEach(x => x.addEventListener('click', () => { S.kind = x.dataset.v; U.store.set('sovKind', S.kind); this.stat(body); }));
+      if (st) CK.hist($('#svSh'), { values: d, bins: 50, xFmt: v => v.toFixed(0), vlines: [{ x: st.q01, label: '1%', color: col.up }, { x: st.q99, label: '99%', color: col.down }], colorFn: v => (v > 0 ? col.down : col.up) });
+      CK.xy($('#svSa'), { series: [{ type: 'bar', data: ac.map((v, i) => [i + 1, v]), signColor: true }], legend: false, xFmt: v => Math.round(v), yFmt: v => v.toFixed(2), hlines: [{ y: 1.96 / Math.sqrt(d.length || 1), dash: [2, 2] }, { y: -1.96 / Math.sqrt(d.length || 1), dash: [2, 2] }, { y: 0 }] });
+      if (cc.length) CK.xy($('#svSx'), { series: [{ type: 'bar', data: cc.map(p => [p[0], p[1]]), color: col.accent }], legend: false, xFmt: v => Math.round(v), yFmt: v => v.toFixed(2), hlines: [{ y: 0 }] });
+      const rb = E.rollingBeta(E.diff(r), E.diff(r2), 36);
+      if (rb.length) CK.xy($('#svSb'), { series: [{ name: 'beta', data: rb.map(p => [mt(p[0]), p[1]]), color: col.key }], xFmt: yFmt, yFmt: v => v.toFixed(2), hlines: [{ y: 0 }, { y: 1, label: 'one-for-one' }] });
+    },
+
+    // ------------------------------------------------------------ 6. analogs
+    ana(body) {
+      const c = S.c, kind = S.kind, L = S.L, r = this.risk(c, kind), tg = E.tail(r, L), col = CK.colors();
+      const lib = {}; this.countries().forEach(k => { lib[k] = this.risk(k, kind); });
+      const res = tg ? E.analogs(tg.path, lib, { horizon: 12, k: 8, selfKey: c, endMonth: tg.end, gap: 24 }) : null;
+      const nearEv = a => D.events.filter(e => e.countries.includes(a.key) && Math.abs(E.mIdx(e.m) - E.mIdx(a.end)) <= L).sort((x, q) => Math.abs(E.mIdx(x.m) - E.mIdx(a.end)) - Math.abs(E.mIdx(q.m) - E.mIdx(a.end)))[0];
+      body.innerHTML = `<div class="toolbar"><label class="muted small">Today's path of</label>${this.ctrySel('svAc', c)}${seg('svAk', [['spr', 'Spread'], ['yld', 'Yield']], kind)}${seg('svAl', [[12, '12m'], [18, '18m'], [24, '24m'], [36, '36m']], L)}</div>
+        ${!res ? '<div class="empty">Not enough data.</div>' : `<div class="grid g2">${panel(`The last ${L} months of the ${esc(this.riskLabel(c, kind))} vs the closest paths in history`, `<div class="cv tall"><canvas id="svAn"></canvas></div><p class="hint">Search over every ${L}-month window of every country (same kind of series), matching on changes from the start of the window (root-mean-square distance). Windows of the same country in the last 24 months are excluded; at most three non-overlapping windows per country are kept.</p>`)}
+          ${panel('What happened next in the closest analogs (12 months)', `<div class="cv tall"><canvas id="svAf"></canvas></div><p class="hint">Median and 10–90% range of the next 12 months across the top ${res.top.length} analogs, added to today's level (${bpl(tg.level)}). Analogs are a way to ask "when did this happen before and how did it end?", not a forecast: sample sizes are tiny and regimes differ.</p>`)}</div>
+          ${panel('Closest analogs', `<div class="tblwrap"><table class="tbl"><thead><tr><th>#</th><th>Country</th><th>Window ends</th><th class="r">Distance</th><th class="r">Correlation</th><th class="r">Level then</th><th class="r">+3m</th><th class="r">+6m</th><th class="r">+12m</th><th>Nearest atlas episode</th></tr></thead><tbody>${res.top.map((a, i) => { const ev = nearEv(a); return `<tr><td>${i + 1}</td><td>${esc(this.name(a.key))}</td><td class="mono">${a.end}</td><td class="r">${f2(a.d, 0)}</td><td class="r">${f2(a.r)}</td><td class="r">${bpl(a.level)}</td><td class="r ${U.cls(-a.next[2])}">${bp(a.next[2])}</td><td class="r ${U.cls(-a.next[5])}">${bp(a.next[5])}</td><td class="r ${U.cls(-a.next[11])}">${bp(a.next[11])}</td><td>${ev ? `<a href="#" data-ev="${ev.id}">${esc(ev.title)}</a>` : '<span class="muted">—</span>'}</td></tr>`; }).join('')}</tbody></table></div>`)}`}`;
+      $('#svAc').addEventListener('change', e => { S.c = e.target.value; U.store.set('sovC', S.c); this.ana(body); });
+      $$('#svAk button').forEach(x => x.addEventListener('click', () => { S.kind = x.dataset.v; U.store.set('sovKind', S.kind); this.ana(body); }));
+      $$('#svAl button').forEach(x => x.addEventListener('click', () => { S.L = +x.dataset.v; U.store.set('sovL', S.L); this.ana(body); }));
+      $$('[data-ev]', body).forEach(a => a.addEventListener('click', ev => { ev.preventDefault(); S.sel = a.dataset.ev; U.store.set('sovSel', S.sel); this.go('atlas'); }));
+      if (!res) return;
+      const xo = { xFmt: v => Math.round(v) + 'm', yFmt: v => v.toFixed(0) };
+      CK.xy($('#svAn'), { series: [{ name: `${c} now (to ${tg.end})`, data: tg.path.map((v, i) => [i, v]), color: col.text, width: 2.6 }, ...res.top.slice(0, 6).map((a, i) => ({ name: `${a.key} ${a.end}`, data: a.path.map((v, j) => [j, v]), color: col.series[i % 8], width: 1.2 }))], ...xo, hlines: [{ y: 0 }] });
+      const f = res.fan;
+      CK.xy($('#svAf'), { series: [{ name: 'history', data: tg.path.map((v, i) => [i - L + 1, tg.level - tg.path[L - 1] + v]), color: col.text }, { name: '90%', data: [[0, tg.level], ...f.map(p => [p.h, tg.level + p.q90])], color: col.down, dash: [4, 3], width: 1.2 }, { name: 'median', data: [[0, tg.level], ...f.map(p => [p.h, tg.level + p.q50])], color: col.key, width: 2 }, { name: '10%', data: [[0, tg.level], ...f.map(p => [p.h, tg.level + p.q10])], color: col.up, dash: [4, 3], width: 1.2 }], ...xo, vlines: [{ x: 0, label: 'now', color: col.warn }] });
+    },
+
+    // ------------------------------------------------------------ 7. short lab
+    short(body) {
+      const c = S.c, b = this.bench(c), sh = S.sh, col = CK.colors(), y = E.clean(this.y(c)), yb = b ? E.clean(this.y(b)) : [];
+      const yl = y.length ? y[y.length - 1][1] : 4, ybl = yb.length ? yb[yb.length - 1][1] : null;
+      const mode = b ? sh.mode : 'outright', repo = sh.repo != null ? sh.repo : Math.max(0, yl - (sh.term || 1));
+      const car = E.shortCarry({ y: yl, repo, rollBp: sh.roll }), spc = b ? E.spreadCarry({ yX: yl, yB: ybl }) : null;
+      const dur = car.modDur, conv = car.conv, carry = mode === 'spread' && spc ? spc.carry : car.total;
+      const moves = [-100, -50, -25, 0, 25, 50, 100, 200, 300], hs = [0.25, 0.5, 1];
+      const bt = E.backtest(this.y(c), b ? this.y(b) : null, { mode, rule: sh.rule, thr: +sh.thr, costBp: +sh.costBp, term: +sh.term });
+      const evIn = (s, e) => D.events.filter(v => v.countries.includes(c) && v.m >= E.mStr(E.mIdx(s) - 3) && v.m <= e);
+      body.innerHTML = `<div class="toolbar"><label class="muted small">Short</label>${this.ctrySel('svKc', c)}${b ? seg('svKm', [['spread', `vs ${b} (spread)`], ['outright', 'Outright']], mode) : '<span class="muted small">outright (benchmark issuer)</span>'}</div>
+        <div class="grid g2">${panel('Cost of carry and breakeven', `<div class="row wrap fatool"><label>Repo rate % <input id="svKr" type="number" step="0.05" value="${repo.toFixed(2)}" style="width:80px"></label><label>Curve roll-down bp/yr <input id="svKl" type="number" step="1" value="${sh.roll}" style="width:70px"></label></div>
+            <div class="kvs">${[['10-year yield', pc(yl)], ...(b ? [[`${b} 10-year`, pc(ybl)], ['Spread', bpl((yl - ybl) * 100)]] : []), ['Modified duration', f2(dur)], ['Convexity', f2(conv, 0)], ['Carry (outright short, %/yr)', pc(car.carry)], ['Roll-down cost (%/yr)', pc(car.roll)], ...(spc ? [['Carry (spread short, %/yr)', pc(spc.carry)], [`Hedge: ${b} notional per 1 of ${c}`, f2(spc.hedge)]] : []), ['Breakeven move per year', bp(mode === 'spread' && spc ? spc.breakevenBp : car.breakevenBp)]].map(([k, v]) => `<div><span class="muted">${k}</span><b>${v}</b></div>`).join('')}</div>
+            <p class="hint">A cash short borrows the bond in repo and sells it: you earn the repo rate on the cash and pay the bond's coupon (≈ its yield), and you lose the roll-down as the bond ages on an upward-sloping curve. The breakeven is how far ${mode === 'spread' ? 'the spread' : 'the yield'} must rise per year before the short makes money. A bond that is "special" in repo (hard to borrow) costs more: lower the repo rate to see the effect.</p>`)}
+          ${panel(`Scenario P&L of the ${mode === 'spread' ? 'spread' : 'outright'} short (% of notional)`, `<div class="tblwrap"><table class="tbl"><thead><tr><th>${mode === 'spread' ? 'Spread' : 'Yield'} move</th>${hs.map(h => `<th class="r">${h * 12} months</th>`).join('')}</tr></thead><tbody>${moves.map(mv => `<tr><td>${bp(mv)}</td>${hs.map(h => { const v = E.shortPnl(dur, conv, mv, carry, h); return `<td class="r" style="background:${CK.divergingColor(v, 10, 0.5)}">${f2(v)}%</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>
+            <p class="hint">Full-convexity approximation: P&amp;L = D·Δy − ½·C·Δy² + carry × time. Convexity works against a short: rallies hurt more than sell-offs help. Crisis-size moves from the atlas: Italy +450bp (2011), UK 30-year +130bp in a week (2022), Greece +2,000bp (2010–12); and central-bank squeezes: −100bp in a day (BoE, 28 Sep 2022), −200bp in months (Draghi 2012).</p>`)}</div>
+        ${panel('Rule-based backtest (monthly, no look-ahead)', `<div class="row wrap fatool"><label>Rule <select id="svKu">${[['z', 'Spread z-score (36m) above'], ['mom', 'Momentum: 3m widening above (×25bp)'], ['regime', 'Markov stress regime (filtered) > 50%'], ['combo', 'Stress regime and widening'], ['always', 'Always short']].map(([k, l]) => `<option value="${k}" ${sh.rule === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+            <label>Threshold <input id="svKt" type="number" step="0.25" value="${sh.thr}" style="width:70px"></label><label>Cost bp/trade <input id="svKx" type="number" step="0.5" value="${sh.costBp}" style="width:60px"></label>${mode === 'outright' ? `<label>Yield − repo, pp <input id="svKf" type="number" step="0.25" value="${sh.term}" style="width:60px"></label>` : ''}</div>
+          ${bt ? `<div class="grid g2"><div class="cv tall"><canvas id="svKe"></canvas></div><div><div class="kvs">${[['Total', pc(bt.stats.total)], ['Annualised', pc(bt.stats.ann)], ['Volatility', pc(bt.stats.vol)], ['Sharpe', f2(bt.stats.sharpe)], ['Max drawdown', pc(bt.stats.maxDD)], ['Hit rate (months short)', isFinite(bt.stats.hit) ? (bt.stats.hit * 100).toFixed(0) + '%' : '—'], ['Time in market', (bt.stats.exposure * 100).toFixed(0) + '%'], ['Trades', bt.stats.nTrades], ['Best / worst month', `${pc(bt.stats.best)} / ${pc(bt.stats.worst)}`]].map(([k, v]) => `<div><span class="muted">${k}</span><b>${v}</b></div>`).join('')}</div>
+            <div class="tblwrap short"><table class="tbl"><thead><tr><th>From</th><th>To</th><th class="r">P&amp;L</th><th>Episodes during</th></tr></thead><tbody>${bt.trades.slice().sort((a, q) => Math.abs(q.pnl) - Math.abs(a.pnl)).slice(0, 12).map(t => `<tr><td class="mono">${t.start}</td><td class="mono">${t.end}${t.open ? ' (open)' : ''}</td><td class="r ${U.cls(t.pnl)}">${pc(t.pnl)}</td><td class="small">${evIn(t.start, t.end).map(e => esc(e.title)).join('; ') || '<span class="muted">—</span>'}</td></tr>`).join('')}</tbody></table></div></div></div>
+          <p class="hint">Signal measured at the end of each month, position held over the next month. Monthly return of the short ≈ ${mode === 'spread' ? `−spread/12 + D·(Δy<sub>${esc(c)}</sub> − Δy<sub>${esc(b)}</sub>)` : '−(yield − repo)/12 + D·Δy'}, minus costs on each switch. Monthly averages hide intra-month squeezes, so real drawdowns were deeper. The largest trades are listed with the atlas episodes they overlapped.</p>` : '<div class="empty">Not enough data for a backtest.</div>'}`)}
+        <div class="grid g2">${panel('Vulnerability score', '<div id="svKv"><div class="empty small"><span class="spin"></span></div></div>')}
+          ${panel('How sovereign shorts are actually put on, and what kills them', `<ul>
+            <li><b>Cash short via repo</b>: borrow the bond, sell it; cost = coupon minus repo, higher when the issue is "special".</li>
+            <li><b>Futures</b>: sell Bund, BTP, OAT, Bono, gilt, JGB or Treasury futures: no borrowing, but watch the cheapest-to-deliver and roll (see CTD).</li>
+            <li><b>Spread trades</b>: short the weak issuer against the benchmark with matched DV01: isolates credit and redenomination risk from global rates.</li>
+            <li><b>CDS</b>: buy protection; the EU has banned uncovered (naked) sovereign CDS since November 2012, so it is mainly a hedge for bond holders.</li>
+            <li><b>Currency</b>: for own-currency issuers the crisis often shows up in FX, not bonds (UK 1992, 2016; Turkey 2018).</li>
+            <li><b>What kills shorts</b>: central-bank backstops (OMT 2012, BoE 2022, PEPP 2020, TPI 2022), short-selling bans (Germany May 2010, EU 2012), negative carry over long waits (Japan 1998–2021), flight-to-quality rallies in reserve issuers (US 2011).</li></ul>
+            <div class="row wrap"><button class="btn ghost sm" data-open="CTD">Futures basis (CTD)</button><button class="btn ghost sm" data-open="BSTR">Portfolio stress (BSTR)</button><button class="btn ghost sm" data-open="MMKT">Repo & money markets</button></div>`)}</div>`;
+      const save = () => U.store.set('sovSh', S.sh);
+      $('#svKc').addEventListener('change', e => { S.c = e.target.value; U.store.set('sovC', S.c); S.sh.repo = null; save(); this.short(body); });
+      $$('#svKm button').forEach(x => x.addEventListener('click', () => { S.sh.mode = x.dataset.v; save(); this.short(body); }));
+      const num = (id, k) => { const el = $(id); if (el) el.addEventListener('change', e => { const v = parseFloat(e.target.value); if (isFinite(v)) { S.sh[k] = v; save(); this.short(body); } }); };
+      num('#svKr', 'repo'); num('#svKl', 'roll'); num('#svKt', 'thr'); num('#svKx', 'costBp'); num('#svKf', 'term');
+      $('#svKu').addEventListener('change', e => { S.sh.rule = e.target.value; save(); this.short(body); });
+      $$('[data-open]', body).forEach(x => x.addEventListener('click', () => APP.open(x.dataset.open)));
+      if (bt) { const r = this.risk(c, mode === 'spread' ? 'spr' : 'yld'), mx = Math.max(...r.map(p => Math.abs(p[1]))) || 1, emx = Math.max(...bt.eq.map(p => Math.abs(p[1]))) || 1;
+        const bands = []; let st = null; bt.pos.forEach((p, i) => { if (p && st == null) st = bt.months[i]; if ((!p || i === bt.pos.length - 1) && st != null) { bands.push({ x0: mt(st), x1: mt(bt.months[i]), color: col.down + '1c' }); st = null; } });
+        CK.xy($('#svKe'), { series: [{ name: 'Cumulative P&L (%)', data: bt.eq.map(p => [mt(p[0]), p[1]]), color: col.key, width: 2 }, { name: `${this.riskLabel(c, mode === 'spread' ? 'spr' : 'yld')} (scaled)`, data: r.filter(p => p[0] >= bt.months[0]).map(p => [mt(p[0]), p[1] / mx * emx]), color: col.muted, width: 1 }], xFmt: yFmt, yFmt: v => v.toFixed(0), vbands: bands, hlines: [{ y: 0 }] }); }
+      this.vuln(c, '#svKv');
+    },
+
+    // ------------------------------------------------------------ 8. methods
+    guide(body) {
+      body.innerHTML = `<div class="grid g2">${panel('What this screen is for', `<p>Sovereign risk research in one place: <b>what happened</b> (the atlas of 38 episodes from the Volcker shock to the 2026 long-end sell-off, each with the country's situation, causes, geopolitics, trigger, reaction, policy response, aftermath and the short-seller's angle), <b>how it looked in the data</b> (measured reactions, comparisons, regimes, statistics), <b>whether today resembles it</b> (analogs) and <b>what a position would have done</b> (short lab).</p>
+          <p>Workflow: pick an episode → read the narrative → open the country dossier → check the regime and statistics → run analogs on today's path → test a short with the same rule across history.</p>`)}
+        ${panel('Data', `<ul><li><b>ECB</b> long-term interest rates for convergence purposes (IRS dataset): monthly average 10-year government yields for all EU members, mostly from 1993 or later.</li><li><b>OECD</b> Main Economic Indicators long-term interest rates (DF_FINMARK, IRLT): monthly 10-year yields for non-EU members, often back to the 1950s–60s.</li><li><b>World Bank</b> WDI for the vulnerability score (annual).</li><li><b>Yahoo Finance</b> daily closes for the event study of episodes after 2003.</li></ul><p class="hint">Monthly averages smooth intra-month spikes: Greek yields above 35% and the 2022 gilt spike look smaller here than in daily data. Data are cached for a day. ${esc(this.d.asOf ? 'Loaded ' + this.d.asOf.slice(0, 16).replace('T', ' ') + ' UTC.' : '')}</p>`)}
+        ${panel('Methods', `<ul>
+          <li><b>Markov switching</b> (Hamilton 1989): two Gaussian regimes for monthly changes, EM estimation with Kim smoother. Filtered probabilities use only past data and are what the backtest uses.</li>
+          <li><b>Quadrants</b>: sign of periphery vs core yield moves (flight to quality, joint sell-off, joint rally, convergence), and rolling correlation to find the moment a bond stops trading as a rates instrument and starts trading as credit.</li>
+          <li><b>Tails</b>: quantiles, expected shortfall, Jarque–Bera, Hill estimator of the tail index on the largest 5% of widenings.</li>
+          <li><b>Persistence</b>: AR(1) half-life, augmented Dickey–Fuller (critical value −2.86 at 5%), Engle–Granger cointegration (−3.34), Ljung–Box Q.</li>
+          <li><b>Contagion</b>: cross-correlation of monthly changes at leads and lags; rolling betas.</li>
+          <li><b>Episodes</b>: trough-to-peak run-ups that give back at least half of the rise.</li>
+          <li><b>Analogs</b>: nearest neighbours on change paths (RMSE), across all countries; the fan is the distribution of the next 12 months.</li>
+          <li><b>Short P&amp;L</b>: par-bond duration and convexity; carry = repo − yield (outright) or −spread (DV01-neutral spread trade); monthly backtest with switching costs.</li></ul>`)}
+        ${panel('Further reading', `<ul><li>Reinhart &amp; Rogoff, <i>This Time Is Different</i> (2009): 800 years of sovereign defaults.</li><li>De Grauwe &amp; Ji (2013), self-fulfilling crises in a monetary union.</li><li>Hamilton (1989), regime switching; Kim &amp; Nelson (1999).</li><li>Longstaff, Pan, Pedersen &amp; Singleton (2011), how sovereign credit risk is driven by global factors.</li><li>Krishnamurthy, Nagel &amp; Vissing-Jorgensen (2018), ECB policies and euro spreads.</li><li>Arslanalp &amp; Tsuda, IMF investor-base datasets (who holds sovereign debt).</li></ul>
+          <div class="row wrap"><button class="btn ghost sm" data-open="WCRV">World curves</button><button class="btn ghost sm" data-open="BMKT">Bond monitor</button><button class="btn ghost sm" data-open="HIST">Equity shocks</button><button class="btn ghost sm" data-open="CTRY">Country macro</button><button class="btn ghost sm" data-open="GEO">Geopolitical map</button></div>`)}</div>`;
+      $$('[data-open]', body).forEach(x => x.addEventListener('click', () => APP.open(x.dataset.open)));
+    },
+  });
+})();
+
+/* ============================================================================
    Agula Terminal — GSIM: geopolitical scenario simulator
    A causal graph (events → energy / shipping / sanctions / fear channels → prices, rates, FX → markets)
    with editable assumptions, Monte-Carlo ranges, sensitivity, 3D visuals and a portfolio stress test.
@@ -20658,7 +21832,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AGENTS;
 'use strict';
 
 const MENUS = [
-  ['Markets', [['MON', 'Market monitor', 'World indices, yields, FX, commodities, crypto, heatmap'], ['WEI', 'World indices', 'By region with 1W / 1M / YTD / 1Y'], ['IMAP', 'Equity heatmap', 'S&P sectors sized by market cap'], ['MOST', 'Movers and volume', 'Most active, gainers, losers, 52-week highs and lows'], ['GLCO', 'Commodities', 'Energy, metals, grains, softs, livestock'], ['CRYP', 'Crypto', 'Crypto monitor'], ['CRX', 'Crypto analytics', 'Cycle, stretch, drawdown, vol cone, correlation', true], ['FX', 'Currencies', 'Cross rates, converter, carry, forwards'], ['CURVE', 'Treasury curve', 'Fitted, zero and forward curves'], ['BMKT', 'Bond market monitor', 'Sovereigns, credit spreads, inflation, orientation, trade lab'], ['WIRP', 'Fed meeting odds', 'Cut / hold / hike probabilities from fed funds futures'], ['CTD', 'Treasury futures basis', 'Cheapest-to-deliver, net basis, implied repo'], ['BMOD', 'Rates models', 'Yield cone, curve forecast, recession odds, Vasicek'], ['MMKT', 'Money markets', 'SOFR, €STR, SONIA, TONA, funding stress, simulations'], ['CRVM', 'Curve factors & short rates', 'PCA, Vasicek, CIR, Hull–White Monte Carlo'], ['BSTR', 'Bond stress lab', 'Portfolio scenarios, historical episodes, VaR, factor hedges'], ['WCRV', 'World government curves', 'US, euro area, UK, Japan, Canada, Australia; EU spreads; hedged yields'], ['YAS', 'Bond analytics', 'Yield, duration, convexity, spreads'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['EVTS', 'Earnings calendar', 'Reports and estimates']]],
+  ['Markets', [['MON', 'Market monitor', 'World indices, yields, FX, commodities, crypto, heatmap'], ['WEI', 'World indices', 'By region with 1W / 1M / YTD / 1Y'], ['IMAP', 'Equity heatmap', 'S&P sectors sized by market cap'], ['MOST', 'Movers and volume', 'Most active, gainers, losers, 52-week highs and lows'], ['GLCO', 'Commodities', 'Energy, metals, grains, softs, livestock'], ['CRYP', 'Crypto', 'Crypto monitor'], ['CRX', 'Crypto analytics', 'Cycle, stretch, drawdown, vol cone, correlation', true], ['FX', 'Currencies', 'Cross rates, converter, carry, forwards'], ['CURVE', 'Treasury curve', 'Fitted, zero and forward curves'], ['BMKT', 'Bond market monitor', 'Sovereigns, credit spreads, inflation, orientation, trade lab'], ['WIRP', 'Fed meeting odds', 'Cut / hold / hike probabilities from fed funds futures'], ['CTD', 'Treasury futures basis', 'Cheapest-to-deliver, net basis, implied repo'], ['BMOD', 'Rates models', 'Yield cone, curve forecast, recession odds, Vasicek'], ['MMKT', 'Money markets', 'SOFR, €STR, SONIA, TONA, funding stress, simulations'], ['CRVM', 'Curve factors & short rates', 'PCA, Vasicek, CIR, Hull–White Monte Carlo'], ['BSTR', 'Bond stress lab', 'Portfolio scenarios, historical episodes, VaR, factor hedges'], ['SOVR', 'Sovereign research lab', 'Shock atlas 1979–2026, regimes, statistics, analogs, short backtests'], ['WCRV', 'World government curves', 'US, euro area, UK, Japan, Canada, Australia; EU spreads; hedged yields'], ['YAS', 'Bond analytics', 'Yield, duration, convexity, spreads'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['EVTS', 'Earnings calendar', 'Reports and estimates']]],
   ['Equity', [['DES', 'Security overview', 'Quote, statistics, profile, news', true], ['FA', 'Financial statements', 'Income, balance sheet, cash flow, annual / quarterly / TTM', true], ['RATIO', 'Ratio analysis', 'Margins, returns, leverage, DuPont, Altman Z, Piotroski', true], ['DCF', 'DCF valuation', 'Cost of capital, drivers, scenarios, Excel model', true], ['OPT', 'Options chain', 'Chains, Greeks, smile and surface', true], ['DRV', 'Option strategy lab', 'Optimal strategies under your view, payoff graphs, P&L grid', true], ['FUT', 'Futures & perpetuals', 'Curve vs 1W/1M, calendar spreads, carry + trend scan, seasonality, CFTC positioning, hedge, crypto funding'], ['HDS', 'Holders and insiders', 'Institutions, funds, insider transactions', true], ['DVD', 'Dividends and splits', 'History, growth, yield, payout', true], ['SCRN', 'Screener', 'Filter 65 US large caps'], ['CORR', 'Correlation', 'Matrix, clustering, rolling'], ['NEWS', 'News', 'By theme next to the prices it moves']]],
   ['Technical analysis', [['CHART', 'Technical analysis', 'Chart, 23-indicator summary, pivots, support/resistance, Fibonacci, patterns, timeframes', true], ['DAY', 'Day trading playbook', 'VWAP bands, opening-range backtest, gaps, relative volume', true], ['LAB', 'Strategy lab', 'Backtest rules out of sample, walk-forward, bootstrap', true], ['MOST', 'Scanner', 'Movers, unusual volume, 52-week highs and lows'], ['IMAP', 'Sector heatmap', 'Relative strength by sector, 1D to 1Y'], ['CORR', 'Correlation', 'Matrix, clustering, rolling correlation'], ['RISK', 'Risk and beta', 'Volatility cone, drawdowns, VaR', true], ['ALRT', 'Alerts', 'Price and move alerts on your levels']]],
   ['Macro & geopolitics', [['GEO', 'Geopolitical risk map', 'Countries, sea lanes and themes from the news'], ['GSIM', 'Scenario simulator', 'Causal model with 3D network, ranges, sensitivity, portfolio stress'], ['HIST', 'History of shocks', '45 events and the measured market reaction'], ['CTRY', 'Country profile', 'World Bank macro data and shock exposure'], ['ECO', 'Economic calendar', 'Releases and macro dashboard'], ['CURVE', 'Treasury curve', 'Rates backdrop'], ['NEWS', 'News', 'Wire by theme']]],
